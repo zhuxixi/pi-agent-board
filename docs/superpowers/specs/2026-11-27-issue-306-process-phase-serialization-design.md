@@ -281,4 +281,4 @@ c=1 消除的是**跨文件**争抢，不消除单文件内部的墙钟等待（
 7. `test/attach-entry-22-instrumentation.test.mjs`（改，正向 pattern）
 8. spec 落 worktree `docs/superpowers/specs/2026-11-27-issue-306-process-phase-serialization-design.md`（首个 commit）
 9. plan 落 worktree `docs/superpowers/plans/2026-11-27-issue-306-process-phase-serialization.md`
-10. issue #306 评论：交付对账（机械形状：`git diff --name-only <base>..HEAD` 恰为交付物 1–7 的七个文件 + 交付物 8/9 的两个 docs 文件）+ U1/U2 观察起点 + D7 的恢复归属声明
+10. issue #306 评论：交付对账（机械形状：`git diff --name-only <base>..HEAD` 恰为**八个代码文件**——交付物 1–7 的七个文件 **加上 `test/run-tests-wrapper.test.mjs`**（Task 3 要求的 append-only 编排单测，终审 R-Final-3 更正了本清单原写的“七个”）+ 交付物 8/9 的两个 docs 文件）+ U1/U2 观察起点 + D7 的恢复归属声明
