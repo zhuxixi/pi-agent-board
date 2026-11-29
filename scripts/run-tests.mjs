@@ -8,6 +8,13 @@
  * that fails to step down stays alive forever and pins its root, so leaks
  * accumulate on a developer box instead of showing up as a test failure.
  *
+ * Since issue #306 the suite runs in two phases (classification lives in
+ * test-support/test-partition.mjs): unit-class files first at default
+ * concurrency, then process-class files serially with --test-concurrency=1 so
+ * their spawned coordinators do not race each other. Each phase's output is
+ * captured by the piped spawn and forwarded line-by-line through runPhases'
+ * injected log.
+ *
  * Design (spec §3.3):
  * - Snapshot the matching coordinators BEFORE the run. Pre-existing ones are
  *   warn-only: they are not this run's fault and are never killed.
@@ -38,10 +45,12 @@
  * the bottom of this file may call `main()`.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { aggregatePhaseResults, buildPhaseArgs, classifyTestFile } from "../test-support/test-partition.mjs";
 
 /** The only coordinator script this checkout's suite spawns. */
 const COORDINATOR_RELATIVE_SCRIPT = "runner/state-coordinator.mjs";
@@ -286,6 +295,65 @@ export async function runSuite(deps) {
 }
 
 /**
+ * Run the phases in order, forwarding each phase's captured output verbatim
+ * (line by line) through `log`. Pure orchestration: spawn and log are injected
+ * so the unit tests drive every branch without spawning anything; the real
+ * shell lives in `main()`.
+ * @param {{
+ *   nodeVersion: string,
+ *   phases: Array<{name: string, files: string[], serial?: boolean}>,
+ *   spawnPhase: (args: string[]) => Promise<{code: number|null, stdout: string, stderr: string}>,
+ *   log: (line: string) => void,
+ * }} deps
+ * @returns {Promise<{exitCode: number, passTotal: number}>}
+ */
+export async function runPhases(deps) {
+	const { nodeVersion, phases, spawnPhase, log } = deps;
+	const results = [];
+	let passTotal = 0;
+	for (const phase of phases) {
+		if (phase.files.length === 0) continue;
+		// The process phase is the serial one; `serial` lets a caller override.
+		const serial = phase.serial ?? phase.name === "process";
+		const built = serial ? buildPhaseArgs(nodeVersion, phase.files) : { args: ["--test", ...phase.files], warning: null };
+		if (built.warning) log(built.warning);
+		log(`== ${phase.name} phase (${phase.files.length} files${serial ? ", serial" : ""}) :: node ${built.args.join(" ")} ==`);
+		const result = await spawnPhase(built.args);
+		for (const line of outputLines(result.stdout)) log(line);
+		for (const line of outputLines(result.stderr)) log(line);
+		results.push({ code: result.code });
+		passTotal += countPass(result.stdout);
+	}
+	return { exitCode: aggregatePhaseResults(results), passTotal };
+}
+
+/**
+ * Split captured child output into the lines `runPhases` forwards. The final
+ * empty piece of a trailing newline is dropped so each logged line plus the
+ * logger's own newline reproduces the captured text exactly.
+ * @param {string} text
+ * @returns {string[]}
+ */
+function outputLines(text) {
+	const value = String(text ?? "");
+	if (value === "") return [];
+	const lines = value.split("\n");
+	if (lines.at(-1) === "") lines.pop();
+	return lines;
+}
+
+/**
+ * Count the `# pass N` (TAP) or `ℹ pass N` (spec) summary line each phase run
+ * emits — one per phase. Which reporter `node --test` picks for piped output
+ * varies by Node version, so both spellings count.
+ */
+function countPass(stdout) {
+	let total = 0;
+	for (const m of String(stdout ?? "").matchAll(/^[#ℹ] pass (\d+)\s*$/gm)) total += Number(m[1]);
+	return total;
+}
+
+/**
  * Enumerate node processes with their command lines. Throws when the platform's
  * enumeration tool is unavailable; `runSuite` turns that into a warning and
  * skips the residue check (fail-open).
@@ -315,31 +383,47 @@ function listNodeProcesses() {
 }
 
 /**
- * Run the suite files through `node --test` with inherited stdio.
+ * Run one phase through `node --test` and capture its output. Nothing is
+ * written here: `runPhases` forwards the captured text through its injected
+ * log, which is what keeps that forwarding testable.
  * @param {string} repoRoot
- * @param {string[]} files repoRoot-relative test paths
- * @returns {Promise<{exitCode: number|null, signal: string|null}>}
+ * @param {string[]} args full argument vector after the node executable
+ * @returns {Promise<{code: number|null, stdout: string, stderr: string}>}
  */
-function spawnSuite(repoRoot, files) {
+function spawnPhase(repoRoot, args) {
 	return new Promise((settle) => {
-		let settled = false;
-		const finish = (value) => {
-			if (settled) return;
-			settled = true;
-			settle(value);
-		};
-		const child = spawn(process.execPath, ["--test", ...files], { cwd: repoRoot, stdio: "inherit", windowsHide: true });
+		const child = spawn(process.execPath, args, { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => { stdout += chunk; });
+		child.stderr.on("data", (chunk) => { stderr += chunk; });
 		child.on("error", (error) => {
-			console.error(`run-tests: failed to spawn the test runner: ${describeError(error)}`);
-			finish({ exitCode: 1, signal: null });
+			console.error(`run-tests: failed to spawn a phase: ${describeError(error)}`);
+			settle({ code: 1, stdout, stderr });
 		});
-		child.on("exit", (code, signal) => finish({ exitCode: code, signal: signal ?? null }));
+		child.on("close", (code, signal) => settle({ code: signal ? null : (code ?? 1), stdout, stderr }));
 	});
 }
 
 /**
- * Real shell: derive this checkout from the module location, enumerate the test
- * files, run the suite, grade the residue, and set `process.exitCode`.
+ * Map `--phase=unit|process|all` from an argv array to the phase selection. An
+ * absent or unrecognized value selects every phase.
+ * @param {string[]} argv
+ * @returns {"unit"|"process"|"all"}
+ */
+function phaseSelection(argv) {
+	for (const arg of argv) {
+		if (arg === "--phase=unit") return "unit";
+		if (arg === "--phase=process") return "process";
+		if (arg === "--phase=all") return "all";
+	}
+	return "all";
+}
+
+/**
+ * Real shell: derive this checkout from the module location, split the test
+ * files into unit/process phases, run them through the suite gate, and set
+ * `process.exitCode`.
  * @returns {Promise<{exitCode: number, survivors: number[]}>}
  */
 export async function main() {
@@ -349,11 +433,32 @@ export async function main() {
 		.filter((name) => name.endsWith(".test.mjs"))
 		.sort()
 		.map((name) => join("test", name));
+	const unitFiles = [];
+	const processFiles = [];
+	for (const relPath of files) {
+		const source = readFileSync(join(repoRoot, relPath), "utf8");
+		(classifyTestFile(relPath, source) === "process" ? processFiles : unitFiles).push(relPath);
+	}
+	const selection = phaseSelection(process.argv);
+	const phases = [];
+	if (selection === "all" || selection === "unit") phases.push({ name: "unit", files: unitFiles });
+	if (selection === "all" || selection === "process") phases.push({ name: "process", files: processFiles });
+	// Written by the orchestrator inside spawnTest, read after runSuite returns:
+	// runSuite grades {exitCode, signal}, so the pass total travels through here.
+	let phaseRun = { exitCode: 0, passTotal: 0 };
 	const result = await runSuite({
 		repoRoot,
 		tmpRoot: tmpdir(),
 		platform: process.platform,
-		spawnTest: () => spawnSuite(repoRoot, files),
+		spawnTest: async () => {
+			phaseRun = await runPhases({
+				nodeVersion: process.versions.node,
+				phases,
+				spawnPhase: (args) => spawnPhase(repoRoot, args),
+				log: (line) => console.log(line),
+			});
+			return { exitCode: phaseRun.exitCode, signal: null };
+		},
 		listProcesses: () => listNodeProcesses(),
 		kill: (pid, signal) => {
 			try {
@@ -363,6 +468,7 @@ export async function main() {
 		sleep: (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
 		log: (line) => console.log(line),
 	});
+	console.log(`run-tests: pass total = ${phaseRun.passTotal}`);
 	process.exitCode = result.exitCode;
 	return result;
 }
