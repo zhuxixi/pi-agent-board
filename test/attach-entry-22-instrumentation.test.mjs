@@ -15,8 +15,10 @@ function runTarget(env) {
 	return new Promise((resolve, reject) => {
 		// Node 24's default reporter is spec even when piped; the guard parses TAP
 		// result rows, so the child must be told to emit TAP (Node 22 piped TAP by
-		// default — same output, now explicit).
-		const child = spawn(process.execPath, ["--test", "--test-reporter=tap", TARGET], {
+		// default — same output, now explicit). --test-name-pattern must precede
+		// TARGET: node drops args after the first positional path in --test mode, so
+		// a trailing pattern would be silently ignored and all 4 cases would run.
+		const child = spawn(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern", "step 22/24 (B|Q)", TARGET], {
 			cwd: PACKAGE_ROOT,
 			env,
 			stdio: ["ignore", "pipe", "pipe"],
@@ -36,7 +38,7 @@ function resultRows(stdout) {
 		.filter((line) => /^(?:not )?ok \d+ - /.test(line));
 }
 
-test("A4: B/Q run clean and skip only under instrumentation", { timeout: 120_000 }, async () => { // budget: spawns the 4-case file twice (~20s clean + ~1s skipped); 2 min = 6x headroom
+test("A4: B/Q run clean and skip only under instrumentation", { timeout: 120_000 }, async () => { // budget: the pattern narrows both spawns to B/Q; 2 min also absorbs a misordered pattern's full 4-case file
 	// Node re-injects NODE_V8_COVERAGE into spawned children while coverage is
 	// active in THIS process — even when the explicit env omits it — so deleting it
 	// here is the only way the clean child is actually plain (design D3: the guard
@@ -53,6 +55,8 @@ test("A4: B/Q run clean and skip only under instrumentation", { timeout: 120_000
 		assert.match(row, /^ok \d+ - /);
 		assert.doesNotMatch(row, /# SKIP/i);
 	}
+	// Only B/Q (plus the two non-budget cases of the file) may appear as result rows; pattern must not be ignored.
+	assert.ok(resultRows(clean.stdout).length <= 4, `pattern did not narrow the run\n${clean.stdout}`);
 
 	const covDir = mkdtempSync(join(tmpdir(), "issue305-cov-"));
 	try {
