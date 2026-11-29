@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { aggregatePhaseResults, buildPhaseArgs, classifyTestFile, hasProcessCallSite, supportsTestConcurrency } from "../test-support/test-partition.mjs";
@@ -20,6 +21,9 @@ test("A1: each of the five process families is detected", () => {
 	assert.equal(hasProcessCallSite(`import { startCoordinator } from "../test-support/${F.helper}";`), true);
 	assert.equal(hasProcessCallSite(`spawn(node, [${F.nested}, file])`), true);
 	assert.equal(hasProcessCallSite(`import { attach } ${F.ui}.js";`), true);
+	// Single-quote citation coverage (spec 3.4); concatenated so it cannot match this file.
+	const single = "import x from './s-" + "scenario.ts'";
+	assert.equal(hasProcessCallSite(single), true);
 });
 
 // The A3 expected tokens are also family literals, so they are concatenated too.
@@ -62,4 +66,34 @@ test("A3: any failed or abnormal phase fails the whole run", () => {
 test("A1: this test file classifies itself as unit", () => {
 	const self = readFileSync(fileURLToPath(import.meta.url), "utf8");
 	assert.equal(hasProcessCallSite(self), false);
+});
+
+const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const TEST_DIR = join(PACKAGE_ROOT, "test");
+
+// Independent second implementation: substring includes over double-quoted
+// string literals and comment text — a different mechanism from the regex
+// list in test-partition.mjs. Fragments are concatenated so this file stays
+// classified as unit.
+function secondImplementation(source) {
+	const literals = [...source.matchAll(/"([^"\n]+)"/g)].map((m) => m[1]);
+	const comments = [...source.matchAll(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g)].map((m) => m[0]);
+	const has = (frag) => literals.some((t) => t.includes(frag)) || comments.some((t) => t.includes(frag));
+	return (
+		has("pty-" + "runner.mjs") || has("job-" + "runner.mjs") || has("state-" + "coordinator.mjs") ||
+		has("-sce" + "nario.ts") || has("ensure-coordinator-" + "helper.mjs") ||
+		source.includes('"' + "--te" + 'st"') || /from\s+"\.\.\/src\/ui\/pty-attach/.test(source)
+	);
+}
+
+test("A4: the partition predicate agrees with an independent implementation on the real tree", () => {
+	const files = readdirSync(TEST_DIR).filter((n) => n.endsWith(".test.mjs")).sort();
+	const processFiles = [];
+	for (const name of files) {
+		const source = readFileSync(join(TEST_DIR, name), "utf8");
+		assert.equal(hasProcessCallSite(source), secondImplementation(source), `disagreement on ${name}`);
+		if (hasProcessCallSite(source)) processFiles.push(name);
+	}
+	assert.ok(processFiles.length > 0, "the process phase must not be empty");
+	assert.equal(files.length, 186 + 1, "one new test file (this one) is added by issue #306");
 });
