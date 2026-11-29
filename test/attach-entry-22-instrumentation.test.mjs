@@ -55,8 +55,9 @@ test("A4: B/Q run clean and skip only under instrumentation", { timeout: 120_000
 		assert.match(row, /^ok \d+ - /);
 		assert.doesNotMatch(row, /# SKIP/i);
 	}
-	// Only B/Q (plus the two non-budget cases of the file) may appear as result rows; pattern must not be ignored.
-	assert.ok(resultRows(clean.stdout).length <= 4, `pattern did not narrow the run\n${clean.stdout}`);
+	// Exactly the B and Q rows are expected: the two non-budget cases of the file
+	// do not match the pattern, so 4 rows would mean the pattern was ignored.
+	assert.equal(resultRows(clean.stdout).length, 2, `pattern did not narrow the run\n${clean.stdout}`);
 
 	const covDir = mkdtempSync(join(tmpdir(), "issue305-cov-"));
 	try {
