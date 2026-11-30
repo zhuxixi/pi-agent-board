@@ -176,7 +176,10 @@ export function aggregatePhaseResults(results)
   退出码由 `aggregatePhaseResults` 决定；
 - 跑完在汇总行打印 `pass total = <N>`（两相位通过数之和），供守恒对账；
   **输出机制变更（R3-D2）**：现 `spawnSuite` 用 `stdio: "inherit"`，父进程看不到子进程计数。本切片须改为**管道捕获
-  → 原样转发（保持 CI 日志原形）→ 解析汇总**；解析用与两个守卫同款的 TAP 结果行口径（`^(?:not )?ok \d+ - `）。
+  → 原样转发（保持 CI 日志原形）→ 解析汇总**；**解析口径（实现期更正）**：统计各相位的 reporter 汇总行 `^[#ℹ] pass (\d+)$`
+  （TAP 为 `# pass`，Node 24 管道下默认 spec reporter 为 `ℹ pass`），**而不是**原拟的 TAP 结果行 `^(?:not )?ok \d+ - `——
+  后者在 Node 24 的 spec 输出下匹配零行，会让 `pass total` 恒为 0。汇总行口径只计 pass、排除 skipped，
+  与守恒对账的语义一致；已实证不重复计数且忽略缩进的子测试汇总。
 - 泄漏检查语义不变（跑完统一评分）；参数 `--phase=unit|process|all`（默认 `all`）。
 
 ### 3.3 `package.json`（改）与 `AGENTS.md`（改一行）
@@ -282,3 +285,9 @@ c=1 消除的是**跨文件**争抢，不消除单文件内部的墙钟等待（
 8. spec 落 worktree `docs/superpowers/specs/2026-11-27-issue-306-process-phase-serialization-design.md`（首个 commit）
 9. plan 落 worktree `docs/superpowers/plans/2026-11-27-issue-306-process-phase-serialization.md`
 10. issue #306 评论：交付对账（机械形状：`git diff --name-only <base>..HEAD` 恰为**八个代码文件**——交付物 1–7 的七个文件 **加上 `test/run-tests-wrapper.test.mjs`**（Task 3 要求的 append-only 编排单测，终审 R-Final-3 更正了本清单原写的“七个”）+ 交付物 8/9 的两个 docs 文件）+ U1/U2 观察起点 + D7 的恢复归属声明
+
+## 8. 已知残留补充（CR round 1，issue-4）
+
+串行相位的输出在相位结束后一次性回放：CI 若因超时/取消杀掉 job，**已缓冲的输出全部丢失**（旧 `stdio:"inherit"`
+会一直流到挂起为止）。这是「无实时输出」残留的一条具体后果，记录在此；修法见终审建议（`setEncoding("utf8")` +
+逐 chunk 单次 tee 到对应父流 + 保留 stdout 供解析）。
