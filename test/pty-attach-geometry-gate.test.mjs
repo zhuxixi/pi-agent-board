@@ -354,6 +354,40 @@ test("reconnect-before-deadline: expiry must not publish the pre-reconnect parse
 	assert.equal(byLabel.rehydrated.committed?.identityConnectionToken, byLabel.rehydrated.connectionToken, "the commit belongs to the current connection");
 });
 
+test("reconnect-rearms-deadline: a same-geometry post-reconnect snapshot re-arms the pending intent's deadline", () => {
+	// budgetMs is read from a trivial probe run first (same pattern as A7/A8).
+	const { budgetMs } = readouts({ terminal: { cols: 157, rows: 40 }, steps: [{ op: "noop" }] });
+	const { byLabel } = readouts({
+		terminal: { cols: 157, rows: 40 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", beginCols: 157, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
+			{ op: "noop", label: "stable" },
+			// Spend the attach budget BEFORE the resize (a settled attach never
+			// records it), so only the per-intent deadline can open the gate later.
+			{ op: "advance", ms: budgetMs + 50 },
+			{ op: "geometry", cols: 156, rows: 38 },
+			{ op: "noop", label: "gate-closed" },
+			// Reconnect before the 250ms intent deadline: the connect handler
+			// clears the old connection's deadline; the intent stays pending.
+			{ op: "reconnect" },
+			// Same-geometry snapshot (begin == target, no F): does not call
+			// noteGeometryIntent — the deadline must be re-armed at the baseline.
+			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 156, text: "Working…", scrollbackLines: 0 },
+			{ op: "noop", label: "rehydrated" },
+			{ op: "advance", ms: budgetMs + 50 },
+			{ op: "noop", label: "degraded" },
+		],
+	});
+	assert.equal(byLabel.rehydrated.resizeIntentRequired, true, "the reconnect kept the pending intent");
+	assert.equal(byLabel.rehydrated.resizeIntentSatisfied, false);
+	assert.equal(byLabel.rehydrated.committed, null, "the gate still holds the fresh hydration before any F");
+	assert.equal(byLabel.degraded.commitGateDeadlineElapsed, true, "the re-armed deadline fired");
+	assert.notEqual(byLabel.degraded.committed, null, "a no-F session still degrades after a reconnect");
+	assert.equal(byLabel.degraded.committed?.sourceCols, 156);
+});
+
 test("quiet-budget: the overflow-capped attach budget publishes the degraded commit with no later output", () => {
 	// A7's overflow-capped program without the final output step (budgetMs probe
 	// pattern as above).

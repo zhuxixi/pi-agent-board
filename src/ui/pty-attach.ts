@@ -2736,8 +2736,20 @@ export class PtyAttachComponent implements Component {
 		// fresh degraded deadline — the attach budget is a per-view fact and must
 		// not let later resizes bypass the gate.
 		this.commitOnOpenPending = false;
-		this.commitGateDeadlineElapsed = false;
 		this.commitGateBlockedEmitted = false;
+		this.armCommitGateDeadline();
+		this.resizeIntentProofSeq = null;
+		this.committedView = null;
+		this.recoveryView = null;
+		this.recoveryGeneration = null;
+		this.invalidateViewProof("geometry-resize");
+	}
+
+	/** Issue #312 C4: arm the per-intent degraded deadline — one shot that opens
+	 *  the gate (degraded) even when no F ever arrives. Clears any existing
+	 *  timer and the elapsed flag. */
+	private armCommitGateDeadline(): void {
+		this.commitGateDeadlineElapsed = false;
 		if (this.commitGateDeadlineTimer !== null) this.clock.clear(this.commitGateDeadlineTimer);
 		this.commitGateDeadlineTimer = this.clock.schedule(() => {
 			this.commitGateDeadlineTimer = null;
@@ -2745,11 +2757,6 @@ export class PtyAttachComponent implements Component {
 			this.commitGateDeadlineElapsed = true;
 			this.requestDegradedCommit();
 		}, ATTACH_RECOVERY_BUDGET_MS);
-		this.resizeIntentProofSeq = null;
-		this.committedView = null;
-		this.recoveryView = null;
-		this.recoveryGeneration = null;
-		this.invalidateViewProof("geometry-resize");
 	}
 
 	private sendResize(cols = this.cols, rows = this.rows): void {
@@ -3120,6 +3127,10 @@ export class PtyAttachComponent implements Component {
 				this.handleParserReplacementFailure();
 				return; // fail-closed: no write to the old parser
 			}
+			// Issue #312: a reconnect keeps the pending intent but dropped its
+			// deadline — re-arm one for the new baseline so a no-F session still
+			// degrades. (parserConnectionToken === connectionToken from here on.)
+			if (this.resizeIntentRequired && !this.resizeIntentSatisfied && this.frameWitnessAvailable) this.armCommitGateDeadline();
 			const records = Array.isArray(snap.viewProofRecords) ? snap.viewProofRecords.slice(0, MAX_VIEW_PROOF_RECORDS) : [];
 			this.viewProofRecords = records;
 			this.viewProofRecordCount = records.length;
