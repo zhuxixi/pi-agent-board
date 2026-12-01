@@ -11,7 +11,7 @@ import { resolveAttachDetachChord } from "../core/attach-detach.mjs";
 import { createAttachScreenOwnerState, installAttachScreenOwnerObservers } from "../core/attach-screen-owner.mjs";
 import { createPtyKittyImages } from "../core/pty-kitty-images.mjs";
 import { findHttpUrlAtCells, findWordRangeAtCells } from "../core/pty-links.mjs";
-import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, isPtyCursorHidden, nextAttachRender, projectPtyCursor, resizeIntentEvidenceFromRecords, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
+import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, resizeIntentEvidenceFromRecords, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
 import { evaluateAttachReconnect, shouldEscapeAttach } from "../core/pty-attach-reconnect.mjs";
 import { installImeCursorCoalesce } from "../core/ime-cursor-coalesce.mjs";
 import { createJiggleRetryController } from "../core/pty-attach-jiggle-controller.mjs";
@@ -105,6 +105,16 @@ export interface AttachWaitExpiredDiagnosticPatch {
 	details: AttachRecoveryFacts & { phase: AttachWaitExpiredPhase };
 }
 
+/** Issue #312: geometry commit-gate facts on the onDiagnostic channel
+ *  (info-level; details are numeric geometry facts only). */
+export interface AttachGeometryDiagnosticPatch {
+	source: string;
+	level: "info";
+	code: "hydrate_resized_to_target" | "hydrate_overflow" | "hydrate_overflow_capped" | "commit_gate_blocked" | "commit_gate_open";
+	message: string;
+	details: Record<string, unknown>;
+}
+
 export interface PtyAttachOptions {
 	socketPath: string;
 	screenLogPath?: string;
@@ -112,7 +122,7 @@ export interface PtyAttachOptions {
 	/** Persisted winning PR/MR reference shown beside the session name. */
 	prLabel?: string;
 	/** Issue #161: receives settle-scheme diagnostic patches. Default: no-op. */
-	onDiagnostic?: (event: AttachSettleDiagnosticPatch | AttachRecoveryDiagnosticPatch | AttachWaitExpiredDiagnosticPatch) => void;
+	onDiagnostic?: (event: AttachSettleDiagnosticPatch | AttachRecoveryDiagnosticPatch | AttachWaitExpiredDiagnosticPatch | AttachGeometryDiagnosticPatch) => void;
 	/** Issue #284: injectable clock for attach-lifecycle deadlines. The default
 	 *  (host clock + global timers) keeps the existing behavior untouched; the
 	 *  component harness injects a virtual time source and timer queue so the
@@ -207,6 +217,10 @@ interface XtermParserLike {
 interface XtermLike {
 	write(data: string, cb?: () => void): void;
 	resize(cols: number, rows: number): void;
+	// Current parser geometry (@xterm/headless Terminal.cols/rows): the #312
+	// hydrate gate reads them to skip a no-op resize to the component target.
+	readonly cols: number;
+	readonly rows: number;
 	parser?: XtermParserLike;
 	dispose?(): void;
 	// Full buffer wipe (@xterm/headless Terminal.reset): the attach client's
@@ -478,6 +492,23 @@ export class PtyAttachComponent implements Component {
 	 *  freshness fact: the evidence must not postdate the covered window). */
 	private resizeIntentProofSeq: number | null = null;
 	private resizeIntentId = 0;
+	/** Issue #312: geometry advertised by the current snapshot_begin (what its
+	 *  frame was synthesized for); null once the snapshot is consumed. */
+	private collectingBeginSize: { cols: number; rows: number } | null = null;
+	/** Issue #312: the resize the authoritative write callback must apply after
+	 *  the frame parsed (begin ≠ target), or null when the frame fits. */
+	private hydrateResizeTo: { cols: number; rows: number } | null = null;
+	/** Issue #312: the current snapshot overflowed at its own geometry; the
+	 *  commit stays skipped until the gate override. Reset per parser. */
+	private hydrateOverflowSkip = false;
+	/** Issue #312: hydrate-overflow resyncs issued on the current connection. */
+	private hydrateOverflowResyncs = 0;
+	/** Issue #312: the resize intent opened while no committed view existed;
+	 *  the next drained write callback commits (commit-on-open). */
+	private commitOnOpenPending = false;
+	/** Issue #312: per-intent degraded deadline (see noteGeometryIntent). */
+	private commitGateDeadlineElapsed = false;
+	private commitGateDeadlineTimer: unknown = null;
 	private pendingEarlySyncTarget: string | null = null;
 	/** Protocol transition facts; timers may mark expiry but never publish. */
 	private deadlineState: "pending" | "expired" = "pending";
@@ -1022,14 +1053,14 @@ export class PtyAttachComponent implements Component {
 	 * same constructor options, observers installed before the first frame write.
 	 * Creation/observer failure is fail-closed (old parser retained, no write).
 	 */
-	private replaceParser(): boolean {
+	private replaceParser(geometry?: { cols: number; rows: number }): boolean {
 		// Preserve the last complete same-generation view before a nonempty
 		// resnapshot replaces the parser. An empty baseline clears it later in
 		// the same snapshotReady event.
 		this.captureRecoveryView();
 		let next: XtermLike;
 		try {
-			next = new Terminal({ cols: this.cols, rows: this.rows, scrollback: 2000, allowProposedApi: true });
+			next = new Terminal({ cols: geometry?.cols ?? this.cols, rows: geometry?.rows ?? this.rows, scrollback: 2000, allowProposedApi: true });
 		} catch {
 			return false;
 		}
@@ -1062,6 +1093,8 @@ export class PtyAttachComponent implements Component {
 		this.parserWritesInFlight = 0;
 		this.committedView = null;
 		this.historyFloor = 0;
+		this.hydrateOverflowSkip = false;
+		this.commitOnOpenPending = false;
 		this.viewportTop = null;
 		this.selection = null;
 		this.selectionDragging = false;
@@ -1792,6 +1825,12 @@ export class PtyAttachComponent implements Component {
 		if (this.attachWaitDiagnosticEmitted[phase]) return;
 		this.attachWaitDiagnosticEmitted[phase] = true;
 		this.opts.onDiagnostic?.(this.buildWaitExpiredDiagnostic(phase));
+	}
+
+	/** Issue #312: geometry-gate facts on the onDiagnostic channel (info). */
+	private emitGeometryDiagnostic(code: AttachGeometryDiagnosticPatch["code"], details: Record<string, unknown>): void {
+		const patch: AttachGeometryDiagnosticPatch = { source: "attach", level: "info", code, message: code, details };
+		this.opts.onDiagnostic?.(patch);
 	}
 
 	private finishAttachTransition(source: AttachReadyReason): void {
@@ -2850,6 +2889,10 @@ export class PtyAttachComponent implements Component {
 			// the true size sooner. Matched sizes send nothing (zero-resize
 			// contract for same-size attach stays intact).
 			const beginSize = (payload ?? {}) as { cols?: number; rows?: number };
+			this.collectingBeginSize =
+				typeof beginSize.cols === "number" && typeof beginSize.rows === "number"
+					? { cols: beginSize.cols, rows: beginSize.rows }
+					: null;
 			if (
 				typeof beginSize.cols === "number" &&
 				typeof beginSize.rows === "number" &&
@@ -2879,7 +2922,15 @@ export class PtyAttachComponent implements Component {
 			// constructor's screen.log warm-start must not outlive the protocol
 			// answer — a gated reset let the dead session's tail render as a
 			// cold-start ghost once the banner lifted (final-review F1).
-			if (!this.replaceParser()) {
+			const target = { cols: this.cols, rows: this.rows };
+			// Issue #312 C1: hydrate at the geometry the frame was synthesized for
+			// (snapshot_begin), never at the component target; a frame wider than
+			// the target would wrap and a taller one would scroll, and the
+			// snapshot commit would publish that misaligned viewport.
+			const geometry = parserGeometryForHydrate(typeof snap.frame === "string" ? this.collectingBeginSize : null, target);
+			this.collectingBeginSize = null;
+			this.hydrateResizeTo = geometry.resizeTo;
+			if (!this.replaceParser(geometry.hydrate)) {
 				this.handleParserReplacementFailure();
 				return; // fail-closed: no write to the old parser
 			}
@@ -3128,6 +3179,18 @@ export class PtyAttachComponent implements Component {
 			// has no buffer binding — re-read it. Rows past the runner-vouched
 			// scrollback are overflow the hydration itself scrolled out.
 			if (opts.authoritative) {
+				// Issue #312 C2: the frame parsed at its own geometry; move to the
+				// component target BEFORE any commit so no render can observe the
+				// A-sized viewport as a committed view, then re-derive the #205
+				// floor from the post-resize baseY — the rows the reflow pushed into
+				// scrollback are manufactured and the wheel must skip them (the live
+				// `floor > 0` re-base rule would leave a zero floor at zero).
+				const resizeTo = this.hydrateResizeTo;
+				this.hydrateResizeTo = null;
+				if (resizeTo !== null && (term.cols !== resizeTo.cols || term.rows !== resizeTo.rows)) {
+					term.resize(resizeTo.cols, resizeTo.rows);
+					this.emitGeometryDiagnostic("hydrate_resized_to_target", { cols: term.cols, rows: term.rows, scrollbackLines: opts.scrollbackLines ?? null });
+				}
 				this.historyFloor = historyFloorAfterHydrate(term.buffer.active.baseY, opts.scrollbackLines);
 				this.localHydrationState = "complete";
 				if (this.screenOwnerResyncPending) {
