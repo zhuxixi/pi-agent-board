@@ -26,7 +26,7 @@
 
 1. A #284 latched session that lost the reporter capability (`frameWitnessAvailable=false`, `witnessLatched=true`) is resized: the gate must not freeze it — Task 5 case `latch-after-capability-loss`.
 2. A view whose attach budget already expired is resized again and an `F` is pending: the reflowed buffer must still not be committed before the `F` — Task 5 case `override-is-per-intent`.
-3. A begin-without-sizes runner: overflow must resync exactly once, then wait for the deadline, never loop — Task 4 cases `A6` and `A7`.
+3. An upstream anomaly — begin advertises the target size but the frame is wider: overflow must resync exactly once, then wait for the deadline, never loop — Task 4 cases `A6` and `A7`. (A truly sizeless `snapshot_begin` never reaches the component — the client drops it, terminal-attach-client.mjs:524 — and stays an uncovered client-contract follow-up.)
 4. A same-geometry attach must emit no resize, no resync, no gate diagnostics — Task 3 case `A10-same-geometry`.
 5. The production 65-row frame topology must keep the #205 floor pins at 27/27 and forward the first wheel notch — Task 3 step "Run A9", re-run in Task 5 after the gate lands.
 

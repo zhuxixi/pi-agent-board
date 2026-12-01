@@ -3,6 +3,7 @@ Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T02:30:07+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T03:40:00+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T05:13:19+08:00
+Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T06:01:45+08:00
 
 # Spec — issue #312: a commit must never publish a frame consumed at the wrong geometry
 
@@ -85,9 +86,9 @@ A committed view is built from the local xterm buffer's viewport rows (`commitCo
 | A3 | 溢出判定与现有 floor 等价 | 自动化验证（unit） | `node --test test/pty-scroll.test.mjs`（新增 `hydrateOverflowed` + 等价用例） | `baseY > scrollbackLines` 为 true；`historyFloorAfterHydrate` 对全部既有用例结果不变 |
 | A4 | 错配 attach：gate 期间无脏 commit，目标 F 后 commit 干净 | 自动化验证（integration） | `node --test test/pty-attach-geometry-gate.test.mjs`（新场景，真实组件 + fake TUI + 脚本化 attach client，子进程帧 157 宽、目标 156） | `F@target` 前每次 sync-close 后 `committedView` 为 null 或不含重复行；`F@target` 且写队列排空后 `committedView` 行数 == body 高度且无 `Working` 重复 |
 | A5 | commit-on-open 时序：帧字节与 F record 同一 flush 到达 | 自动化验证（integration） | 同 A4 文件（新用例：output 字节与 F record 背靠背投递，record 先于 xterm 写回调被处理） | record 到达瞬间不 commit；写回调排空后才 commit，且 commit 的 grid 与该帧一致（无 reflow 残留、非空） |
-| A6 | 自身几何溢出 → 不 commit、`requestResync("hydrate-overflow")` 恰一次 | 自动化验证（integration） | 同 A4 文件（新用例：`snapshot_begin` 不带尺寸模拟 older runner → parser 回退目标 156 → 灌 157 宽帧折行） | `requestResync` 收到该 reason 恰 1 次；`committedView` 保持 null；diagnostics 含 `hydrate_overflow` |
+| A6 | 自身几何溢出 → 不 commit、`requestResync("hydrate-overflow")` 恰一次 | 自动化验证（integration） | 同 A4 文件（新用例：begin 尺寸等于目标（156x38）但帧比声明的更宽（157）—— 上游异常子情形；无尺寸 begin 经当前 client 不可达（terminal-attach-client.mjs:524），记为未覆盖的后续项） | `requestResync` 收到该 reason 恰 1 次；`committedView` 保持 null；diagnostics 含 `hydrate_overflow` |
 | A7 | 溢出重试上限：第二次溢出不再 resync，预算到期后降级 commit | 自动化验证（integration） | 同 A4 文件（新用例：连续两次溢出快照 + fake clock 推过预算） | 第二次无 `requestResync`；diagnostics 含 `hydrate_overflow_capped`；预算到期后的下一次写回调产生 commit |
-| A8 | 无 F 子进程 + 截止到期 → gate 打开 | 自动化验证（integration） | 同 A4 文件（新用例：intent required、无 proof、推进 fake clock 过 250ms） | 截止到期前 sync-close 不产生 commit；到期后下一次写回调产生 commit |
+| A8 | 无 F 子进程 + 截止到期 → gate 打开 | 自动化验证（integration） | 同 A4 文件（新用例：intent required、无 proof、推进 fake clock 过 250ms） | 截止到期前 sync-close 不产生 commit；到期后无需后续输出即产生 commit |
 | A9 | 行错配拓扑保持：#205 的滚轮 floor 钉值不变 | 自动化验证（integration） | `node --test test/pty-attach-frame-overflow.test.mjs`（既有测试，不修改断言） | `attachBaseY === 27`、`historyFloor === 27`、`firstForwardAt === 1`、`resizeCase`/`missingFieldCase` 全部原样通过 |
 | A10 | 同几何 attach 行为不变 + 全量回归 | 自动化验证（integration） | `npm test`（canonical 入口，含泄漏 coordinator 门禁；覆盖所有 `pty-attach-*.test.mjs` 与 recovery/frame-overflow 场景） | 全部通过；同几何场景下不多发 resize、不多发 resync（在 A4 文件加一条同几何用例断言 `term.resize`/`requestResync` 调用数为 0） |
 | A11 | attach 稳定后的本地 resize：`resizeIfNeeded` 到 B′ 后、`F@B′` 前不 commit，`F@B′` 且排空后 commit（决策表行 4） | 自动化验证（integration） | 同 A4 文件（新用例：attach 已 ready 且 buffer 有内容 → `render(width)` 改宽触发 `resizeIfNeeded` → 投递 sync-close 帧 → 再投递 `F@B′` record + 字节） | 改宽后、`F@B′` 排空前 `committedView` 为 null（不发布 reflow 后内容）；排空后 commit 与 `B′` 几何一致、无重复行 |
