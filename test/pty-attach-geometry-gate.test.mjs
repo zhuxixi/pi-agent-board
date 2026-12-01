@@ -128,11 +128,15 @@ test("A4 (gate): no commit before the target F; the F plus a drained frame commi
 			// A child frame still at 157 lands in the 156 parser: wraps. Must not commit.
 			{ op: "output", width: 157, text: "Working…" },
 			{ op: "noop", label: "wrapped" },
-			{ op: "record", marker: "F" },
-			{ op: "noop", label: "f-arrived" },
-			// The child's repaint at 156 (every row written) drains → commit-on-open.
-			{ op: "output", width: 156, text: "Working…" },
-			{ op: "noop", label: "open" },
+			// Wire order (controller ruling): the F for a frame always follows that
+			// frame's bytes on the one in-order socket, so the record is delivered
+			// while the target frame is still queued (holdDrain; no yields until the
+			// f-arrived readout, so the write timer cannot fire in between).
+			{ op: "output", width: 156, text: "Working…", holdDrain: true },
+			{ op: "record", marker: "F", settle: false },
+			{ op: "noop", label: "f-arrived", settle: false },
+			// The queued 156 frame drains → commit-on-open.
+			{ op: "noop", label: "open", waitDrain: true },
 		],
 	});
 	assert.equal(byLabel.hydrated.committed, null, "the resized (reflowed) buffer is never committed");
@@ -154,10 +158,13 @@ test("A5: an F record processed before the frame bytes are parsed does not commi
 		terminal: { cols: 156, rows: 40 },
 		steps: [
 			...MISMATCH_PREFIX,
-			{ op: "record", marker: "F" },
-			{ op: "noop", label: "f-before-bytes" },
-			{ op: "output", width: 156, text: "Working…" },
-			{ op: "noop", label: "drained" },
+			// Spec §3 A5 ordering: frame bytes and F record back-to-back, the record
+			// processed while the bytes are still queued (controller ruling: the
+			// wire-realistic order — the F for a frame follows that frame's bytes).
+			{ op: "output", width: 156, text: "Working…", holdDrain: true },
+			{ op: "record", marker: "F", settle: false },
+			{ op: "noop", label: "f-before-bytes", settle: false },
+			{ op: "noop", label: "drained", waitDrain: true },
 		],
 	});
 	assert.equal(byLabel["f-before-bytes"].commitOnOpenPending, true);
@@ -253,4 +260,83 @@ test("latch-after-capability-loss: a resize without a reporter must not freeze t
 	});
 	assert.equal(byLabel["after-loss"].resizeIntentRequired, true);
 	assert.ok(byLabel["after-loss"].committed !== null || byLabel["after-loss"].usesCommittedProjection === false, "either a commit happened or the live buffer is projected — never a frozen committed path");
+});
+
+test("queued-old-then-F: frames queued behind the F publish no intermediate old-geometry commit", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 156, rows: 40 },
+		steps: [
+			...MISMATCH_PREFIX,
+			// Both frames are queued behind the F; the old-geometry (157) frame
+			// parses FIRST after the gate opened and must not be published — the
+			// drained write callback performs the one commit (final-review C1).
+			{ op: "output", width: 157, text: "Working…", holdDrain: true },
+			{ op: "output", width: 156, text: "Working…", holdDrain: true },
+			{ op: "record", marker: "F", settle: false },
+			{ op: "noop", label: "opened", settle: false },
+			{ op: "noop", label: "drained", waitDrain: true },
+		],
+	});
+	assert.equal(byLabel.opened.commitOnOpenPending, true);
+	assert.equal(byLabel.opened.committed, null, "nothing parsed yet — the queued frames must not have committed");
+	const commits = byLabel.drained.commitsWhilePending;
+	assert.equal(commits.length, 1, `exactly one commit (the drained F frame), no intermediate/double commit; got ${JSON.stringify(commits)}`);
+	assert.equal(commits[0].sourceCols, 156);
+	assert.ok(commits[0].firstRow?.startsWith("row0") === true, `the only commit is the clean 156 frame, not the wrapped 157 one: ${JSON.stringify(commits)}`);
+	assert.equal(byLabel.drained.committed?.sourceCols, 156);
+	assert.equal(byLabel.drained.workingRows, 1);
+});
+
+test("drained-target-then-F: an F arriving after its frame drained commits without further output", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 156, rows: 40 },
+		steps: [
+			...MISMATCH_PREFIX,
+			{ op: "output", width: 156, text: "Working…" },
+			{ op: "noop", label: "still-gated" },
+			{ op: "record", marker: "F" },
+			{ op: "noop", label: "opened" },
+		],
+	});
+	assert.equal(byLabel["still-gated"].committed, null, "the drained target frame is gated until its F");
+	assert.equal(byLabel.opened.committed?.sourceCols, 156, "the F commits the already-drained frame immediately — no later output");
+	assert.equal(byLabel.opened.workingRows, 1);
+	assert.equal(byLabel.opened.commitOnOpenPending, false);
+});
+
+test("quiet-deadline: the per-intent deadline publishes the degraded commit with no later output", () => {
+	// budgetMs is read from a trivial probe run first (same pattern as A7/A8).
+	const { budgetMs } = readouts({ terminal: { cols: 156, rows: 40 }, steps: [{ op: "noop" }] });
+	const { byLabel } = readouts({
+		terminal: { cols: 156, rows: 40 },
+		steps: [
+			...MISMATCH_PREFIX,
+			{ op: "advance", ms: budgetMs + 50 },
+			{ op: "noop", label: "expired" },
+		],
+	});
+	assert.equal(byLabel.expired.commitGateDeadlineElapsed, true);
+	assert.notEqual(byLabel.expired.committed, null, "the deadline override commits without waiting for later output");
+});
+
+test("quiet-budget: the overflow-capped attach budget publishes the degraded commit with no later output", () => {
+	// A7's overflow-capped program without the final output step (budgetMs probe
+	// pattern as above).
+	const { budgetMs } = readouts({ terminal: { cols: 156, rows: 40 }, steps: [{ op: "noop" }] });
+	const { byLabel } = readouts({
+		terminal: { cols: 156, rows: 40 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
+			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
+			{ op: "noop", label: "capped" },
+			{ op: "advance", ms: budgetMs + 50 },
+			{ op: "noop", label: "degraded" },
+		],
+	});
+	assert.ok(byLabel.capped.diagnostics.includes("hydrate_overflow_capped"), byLabel.capped.diagnostics.join(","));
+	assert.equal(byLabel.capped.committed, null, "nothing published before the override");
+	assert.equal(byLabel.degraded.budgetElapsed, true);
+	assert.notEqual(byLabel.degraded.committed, null, "the budget override commits without waiting for later output");
 });

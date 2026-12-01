@@ -69,7 +69,26 @@ function createHarness(clockStart: number, terminal: { cols: number; rows: numbe
 		resyncs.push(reason ?? "requested");
 		return originalRequestResync(reason);
 	};
-	return { clock, component, c, tuiTerminal, diagnostics, resyncs };
+	// Spy on commitCommittedView: record every commit that actually produced a
+	// view, so a test can assert that no intermediate old-geometry commit was
+	// published while a commit-on-open was pending (issue #312 C4). sourceCols
+	// is the parser geometry at commit time; firstRow distinguishes a wrapped
+	// (scrolled) frame from a clean one. The instance property shadows the
+	// prototype method, so internal `this.commitCommittedView` calls hit it.
+	const commitsWhilePending: Array<{ source: string; sourceCols: number | null; firstRow: string | null }> = [];
+	const originalCommit = c.commitCommittedView.bind(c);
+	c.commitCommittedView = (term: never, epoch: number, source: "snapshot" | "sync-close") => {
+		const before = c.committedView;
+		originalCommit(term, epoch, source);
+		if (c.committedView !== null && c.committedView !== before) {
+			commitsWhilePending.push({
+				source,
+				sourceCols: c.committedView.sourceCols ?? null,
+				firstRow: c.committedView.rows.length > 0 ? c.committedView.rows[0].cells.translateToString(true).trim() : null,
+			});
+		}
+	};
+	return { clock, component, c, tuiTerminal, diagnostics, resyncs, commitsWhilePending };
 }
 
 type Harness = ReturnType<typeof createHarness>;
@@ -167,8 +186,10 @@ async function applyOutput(h: Harness, step: Record<string, any>, state: { lastS
 	c.onSocketData(`${JSON.stringify({ type: "output", seq: state.lastSeq, data })}\n`);
 	if (step.holdDrain !== true) {
 		await waitFor(() => c.parserWritesInFlight === 0, "output parse drain", 1000);
+		await settleTicks();
 	}
-	await settleTicks();
+	// holdDrain: return without any macrotask yield, so a following record step
+	// is guaranteed to be processed while the frame's bytes are still queued.
 }
 
 function applyRecord(h: Harness, step: Record<string, any>, state: { lastSeq: number }): void {
@@ -219,6 +240,7 @@ function readout(h: Harness, step: Record<string, any>): Record<string, unknown>
 		hydrateOverflowSkip: c.hydrateOverflowSkip === true,
 		hydrateOverflowResyncs: c.hydrateOverflowResyncs,
 		resyncs: h.resyncs.slice(),
+		commitsWhilePending: h.commitsWhilePending.slice(),
 		parserWritesInFlight: c.parserWritesInFlight,
 		attaching: c.attaching === true,
 		diagnostics: h.diagnostics.map((event) => event.code),
@@ -256,11 +278,17 @@ async function applyStep(h: Harness, step: Record<string, any>, state: { lastSeq
 			h.component.dispose();
 			break;
 		case "noop":
+			// waitDrain: deterministic alternative to settleTicks for observing a
+			// drained queue (xterm parses on real timers; setImmediate ticks race
+			// them).
+			if (step.waitDrain === true) await waitFor(() => h.c.parserWritesInFlight === 0, "noop drain", 2000);
 			break;
 		default:
 			throw new Error(`unknown op: ${String(step.op)}`);
 	}
-	await settleTicks();
+	// settle:false (and held drains) skip the post-step settleTicks so no xterm
+	// write timer can fire between this step and the next readout.
+	if (step.settle !== false && !(step.op === "output" && step.holdDrain === true)) await settleTicks();
 }
 
 async function runProgram(program: Record<string, any>): Promise<Record<string, unknown>> {

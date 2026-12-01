@@ -1332,6 +1332,18 @@ export class PtyAttachComponent implements Component {
 		if (!this.budgetArmed || !this.attaching || this.closed) return;
 		this.budgetElapsed = true;
 		this.budgetElapsedRevision = this.geometryRevision;
+		// Issue #312 C4: the budget override actively requests the degraded
+		// commit when the gate is actually holding one back — a quiet,
+		// gate-blocked attach must not wait for later output to publish. The
+		// guard keeps the #284 chain untouched otherwise (no intent pending, no
+		// overflow held: expiry alone still publishes nothing).
+		if (
+			this.modernCommittedMode() &&
+			this.frameWitnessAvailable &&
+			(this.hydrateOverflowSkip || (this.resizeIntentRequired && !this.resizeIntentSatisfied))
+		) {
+			this.requestDegradedCommit();
+		}
 		// Issue #288 D2: the budget expiry leaves on-disk wait evidence — emitted
 		// BEFORE the policy re-evaluation so a settle it triggers always follows
 		// the budget record (A4 ordering).
@@ -1459,6 +1471,18 @@ export class PtyAttachComponent implements Component {
 		if (this.committedView === null) this.commitOnOpenPending = true;
 	}
 
+	/** Issue #312 C4 (final-review Important 2): service a pending commit-on-open
+	 *  at the moment the LIVE F arrives — when the F's frame was already fully
+	 *  consumed (drained queue, no open frame) no write callback remains to
+	 *  service the flag, so commit now; an F whose bytes are still queued stays
+	 *  pending for the drained callback. (Wire order guarantees the F follows
+	 *  its frame's bytes, so an empty queue means consumed.) Live path only:
+	 *  at the snapshot flip the parser was just recreated empty and the
+	 *  authoritative hydration write's drained callback services the flag. */
+	private serviceCommitOnOpenNow(): void {
+		if (this.commitOnOpenPending && this.term !== null) this.maybeCommitOnOpen(this.term, this.parserEpoch);
+	}
+
 	/** Issue #312 C4: commit-on-open — only once the write queue drained and no
 	 *  frame is open, so the committed grid is the F frame (or later), never the
 	 *  reflowed content that preceded it. */
@@ -1466,14 +1490,27 @@ export class PtyAttachComponent implements Component {
 		if (!this.commitOnOpenPending) return;
 		if (this.closed || this.term !== term || this.parserEpoch !== epoch) return;
 		if (this.parserSyncOpen || this.parserWritesInFlight > 0 || this.localHydrationState === "hydrating") return;
-		if (this.resizeIntentRequired && !this.resizeIntentSatisfied) {
-			// A newer intent closed the gate again; the flag is stale.
+		if (!this.commitGateOverride() && this.resizeIntentRequired && !this.resizeIntentSatisfied) {
+			// A newer intent closed the gate again; the flag is stale. An active
+			// override (deadline or budget) may still commit, degraded, with the
+			// intent unsatisfied.
 			this.commitOnOpenPending = false;
 			return;
 		}
 		this.commitOnOpenPending = false;
 		this.emitGeometryDiagnostic("commit_gate_open", { geometryRevision: this.geometryRevision });
 		this.commitCommittedView(term, epoch, "sync-close");
+	}
+
+	/** Issue #312 C4: an override expiry (the per-intent deadline or the attach
+	 *  budget) actively requests the degraded commit — commit at the next
+	 *  drained boundary (immediately when the queue is already drained), then
+	 *  repaint. Without the request a quiet session would keep the cleared view
+	 *  blank until the next output arrives. */
+	private requestDegradedCommit(): void {
+		this.commitOnOpenPending = true;
+		if (this.term !== null) this.maybeCommitOnOpen(this.term, this.parserEpoch);
+		this.scheduleRender();
 	}
 
 	/** Snapshot the visible complete grid at a real close boundary. Only
@@ -1487,6 +1524,12 @@ export class PtyAttachComponent implements Component {
 		// Issue #312 C3: an overflowing hydrate never publishes; only the gate
 		// override (attach budget or per-intent deadline) degrades past it.
 		if (this.hydrateOverflowSkip && !this.commitGateOverride()) return;
+		// Issue #312 C4: while a gate-open is pending, the sync-close observer
+		// must not publish — a frame rendered at the previous geometry may still
+		// be ahead of the F frame in xterm's write queue; the drained write
+		// callback (maybeCommitOnOpen) performs the publish. (The snapshot
+		// source is never suppressed.)
+		if (source === "sync-close" && this.commitOnOpenPending) return;
 		// Issue #312 C4: a pending resize intent gates every commit — the buffer
 		// may hold a frame consumed at the wrong geometry. One diagnostic per
 		// gate window (the flag resets when the gate closes or opens).
@@ -2677,7 +2720,7 @@ export class PtyAttachComponent implements Component {
 			this.commitGateDeadlineTimer = null;
 			if (this.closed) return;
 			this.commitGateDeadlineElapsed = true;
-			if (this.term !== null) this.maybeCommitOnOpen(this.term, this.parserEpoch);
+			this.requestDegradedCommit();
 		}, ATTACH_RECOVERY_BUDGET_MS);
 		this.resizeIntentProofSeq = null;
 		this.committedView = null;
@@ -3154,6 +3197,7 @@ export class PtyAttachComponent implements Component {
 						this.resizeIntentSatisfied = true;
 						this.resizeIntentProofSeq = evidence.proofSeq;
 						this.noteCommitGateOpened();
+						this.serviceCommitOnOpenNow();
 					}
 				}
 				this.evaluateAttachReady();

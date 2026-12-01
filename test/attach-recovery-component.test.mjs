@@ -1509,7 +1509,11 @@ test("A3-1 (#294): snapshot-carried wrong-dims/revision/intent F records keep th
 		});
 		assertScenarioOk("i294-a3n", run);
 		const [atBudget, atCap, afterRescueF, afterDrained, afterRescue] = readouts(run.parsed).slice(5);
-		assert.equal(afterRescueF.attaching, true, `bad=${JSON.stringify(bad)}: the flip alone never publishes`);
+		// Issue #312: the per-intent commit-gate deadline (250ms) pre-publishes the
+		// degraded hydrated view while readiness still waits on the resize-intent
+		// gate (hidden behind the loading banner); the rescue F settles.
+		assert.equal(afterRescueF.attaching, false, `bad=${JSON.stringify(bad)}: the rescue F settles readiness over the degraded view`);
+		assert.equal(afterRescueF.committedView.present, true, `bad=${JSON.stringify(bad)}: the deadline override pre-published the hydrated view`);
 		assert.equal(afterDrained.committedView.present, true, `bad=${JSON.stringify(bad)}: the drained frame commits on open`);
 		assert.equal(atBudget.attaching, true, `bad=${JSON.stringify(bad)} waits at budget`);
 		assert.equal(atBudget.notReadyReason, "resize-intent", `bad=${JSON.stringify(bad)} names the intent gate at 250ms`);
