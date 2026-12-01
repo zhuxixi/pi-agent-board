@@ -95,5 +95,12 @@ test("A4: the partition predicate agrees with an independent implementation on t
 		if (hasProcessCallSite(source)) processFiles.push(name);
 	}
 	assert.ok(processFiles.length > 0, "the process phase must not be empty");
-	assert.equal(files.length, 186 + 1, "one new test file (this one) is added by issue #306");
+	// Dynamic, not a literal: every file on disk must be accounted for by exactly one
+	// phase. A hard-coded count is stale the moment any PR adds a test file (it broke
+	// when the #311 hygiene test landed); the invariant is completeness, not a number.
+	assert.ok(files.length >= 186, `test tree unexpectedly shrank: ${files.length} files`);
+	for (const name of files) {
+		const isProcess = classifyTestFile(`test/${name}`, readFileSync(join(TEST_DIR, name), "utf8")) === "process";
+		assert.equal(isProcess, processFiles.includes(name), `${name} must land in exactly one phase`);
+	}
 });
