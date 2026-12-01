@@ -1,6 +1,7 @@
 Drafted: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T00:33:41+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T02:13:36+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T02:30:07+08:00
+Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T03:40:00+08:00
 
 # Spec — issue #312: a commit must never publish a frame consumed at the wrong geometry
 
@@ -34,7 +35,7 @@ A committed view is built from the local xterm buffer's viewport rows (`commitCo
 | same-geometry attach (begin A == target B) | B throughout | yes (unchanged) | today's behaviour |
 | mismatch attach, before target `F` | A for the snapshot frame, then resized to B | **no** | last committed/recovery view, else blank — never a wrapped frame |
 | mismatch attach, target `F` arrived **and** the write queue drained | B | yes (commit-on-open) | clean repaint |
-| local `resizeIfNeeded` to B′, before `F@B′` | B′ | **no** | previous view frozen, else blank |
+| local `resizeIfNeeded` to B′, before `F@B′` | B′ | **no** | blank — `noteGeometryIntent` already clears the old view today; the window ends with a clean commit instead of a possibly dirty one |
 | snapshot frame overflowed *at its own geometry* (first time) | target B (begin absent → fallback) or A (upstream anomaly) | **no** + one `requestResync` (C3) | blank, then a fresh snapshot |
 | overflow again after the resync cap, budget not expired | same | **no** (C3 skip; C4 gate may be open) | blank until budget expiry |
 | overflow after the cap **or** no `F` will ever come, budget expired | B | yes (degraded) | today's degraded behaviour, never a hang |
@@ -57,10 +58,10 @@ A committed view is built from the local xterm buffer's viewport rows (`commitCo
 - Known blind spot: `scrollbackLines ≥ 2000` (parser scrollback cap) clamps `baseY` and hides the overflow. Acceptable: it only misses detection, never false-alarms. Documented, not fixed here.
 
 **C4 — Geometry gate on commits** (`src/core/pty-attach-render.mjs` + component)
-- New pure `shouldCommitCommittedView({ modern, resizeIntentRequired, resizeIntentSatisfied, gateOverride }) → boolean`: `modern && (!resizeIntentRequired || resizeIntentSatisfied || gateOverride)`.
+- New pure `shouldCommitCommittedView({ gateApplies, resizeIntentRequired, resizeIntentSatisfied, gateOverride }) → boolean`: `!gateApplies || gateOverride || !resizeIntentRequired || resizeIntentSatisfied`. The component passes `gateApplies: this.frameWitnessAvailable` (see Degradation).
 - `commitCommittedView` consults it right after the existing `modernCommittedMode()` / hydrating guards. Both sources (`snapshot`, `sync-close`) are gated.
 - **Commit-on-open, only on a drained parser:** the intent is considered "open" when `resizeIntentSatisfied` flips to `true` (snapshot records path `pty-attach.ts:2903`, live single-record path `pty-attach.ts:2982`). A flip does **not** commit by itself: at the live flip the `F` frame's bytes are usually still in xterm's write queue (buffer = reflowed content), and at the snapshot flip the parser was just recreated empty (`localHydrationState` becomes `"hydrating"` only at `pty-attach.ts:2918`, so the hydrating guard does not cover it). Instead the flip only records `commitOnOpenPending = true` when `committedView === null`; the commit is performed at the **end of a write callback** (the same place that already handles the snapshot commit) when `commitOnOpenPending && !parserSyncOpen && parserWritesInFlight === 0 && !hydrating`, then the flag clears. The buffer is clean at that point by construction: the parser has been at target geometry since before the child received the resize, and the drained queue means the `F` frame (and anything after it) has been consumed at that geometry.
-- **Degradation:** `gateOverride` is set when the attach budget expires (`budgetElapsed` / the `attach_wait_expired phase=budget` path already used by `decideAttachPresentation`'s degraded chain, #284/#289). Legacy mode never enters the gate (commits already return early when `!modernCommittedMode()`).
+- **Degradation:** `gateOverride` is `this.budgetElapsed || this.commitGateDeadlineElapsed`. `budgetElapsed` is the attach-budget fact (#284/#289; set once per attach view by `handleAttachRecoveryBudgetTimeout`, never reset — `pty-attach.ts:599/1283`). `commitGateDeadlineElapsed` is a **per-intent** deadline: `noteGeometryIntent` arms a one-shot `commitGateDeadlineTimer = clock.schedule(…, ATTACH_RECOVERY_BUDGET_MS)` when it closes the gate and clears the flag; the timer sets the flag and runs `maybeCommitOnOpen`; the flag and timer are cleared when the gate opens and on detach. This bounds the wait for a post-attach local resize that never receives an `F`, and a view whose attach budget expired once does not bypass the gate for every later resize. Legacy mode never enters the gate (commits already return early when `!modernCommittedMode()`). The gate also does **not** apply to a #284 latched session after capability loss (`frameWitnessAvailable === false`, `witnessLatched === true`): with no reporter there will never be an `F`, so the gate would freeze the view; in that state commits behave as today. Encoded as `gateApplies: this.frameWitnessAvailable` in the predicate call.
 
 ### 2.3 Non-goals
 - Host spawn geometry (`COLUMNS/LINES`) stays as is — follow-up issue; C1–C4 make the mismatch harmless.
@@ -79,16 +80,16 @@ A committed view is built from the local xterm buffer's viewport rows (`commitCo
 | ID | 功能点 | 验收方式 | 具体验证 | 通过标准 |
 |----|--------|----------|----------|----------|
 | A1 | 水合几何取自 `snapshot_begin`；几何不同则水合后 resize 到目标 | 自动化验证（unit） | `node --test test/pty-attach-render.test.mjs`（新增 `parserGeometryForHydrate` 用例） | A==B 返回 `resizeTo:null`；A≠B 返回 `hydrate:A, resizeTo:B`；缺省/非法 begin 回退 target |
-| A2 | 几何 gate 谓词四象限 | 自动化验证（unit） | `node --test test/pty-attach-render.test.mjs`（新增 `shouldCommitCommittedView` 用例） | required&&!satisfied&&!override → false；其余 → true；!modern → false |
+| A2 | 几何 gate 谓词真值表 | 自动化验证（unit） | `node --test test/pty-attach-render.test.mjs`（新增 `shouldCommitCommittedView` 用例） | gateApplies&&required&&!satisfied&&!override → false；!gateApplies → true；!required → true；satisfied → true；override → true |
 | A3 | 溢出判定与现有 floor 等价 | 自动化验证（unit） | `node --test test/pty-scroll.test.mjs`（新增 `hydrateOverflowed` + 等价用例） | `baseY > scrollbackLines` 为 true；`historyFloorAfterHydrate` 对全部既有用例结果不变 |
 | A4 | 错配 attach：gate 期间无脏 commit，目标 F 后 commit 干净 | 自动化验证（integration） | `node --test test/pty-attach-geometry-gate.test.mjs`（新场景，真实组件 + fake TUI + 脚本化 attach client，子进程帧 157 宽、目标 156） | `F@target` 前每次 sync-close 后 `committedView` 为 null 或不含重复行；`F@target` 且写队列排空后 `committedView` 行数 == body 高度且无 `Working` 重复 |
 | A5 | commit-on-open 时序：帧字节与 F record 同一 flush 到达 | 自动化验证（integration） | 同 A4 文件（新用例：output 字节与 F record 背靠背投递，record 先于 xterm 写回调被处理） | record 到达瞬间不 commit；写回调排空后才 commit，且 commit 的 grid 与该帧一致（无 reflow 残留、非空） |
 | A6 | 自身几何溢出 → 不 commit、`requestResync("hydrate-overflow")` 恰一次 | 自动化验证（integration） | 同 A4 文件（新用例：`snapshot_begin` 不带尺寸模拟 older runner → parser 回退目标 156 → 灌 157 宽帧折行） | `requestResync` 收到该 reason 恰 1 次；`committedView` 保持 null；diagnostics 含 `hydrate_overflow` |
 | A7 | 溢出重试上限：第二次溢出不再 resync，预算到期后降级 commit | 自动化验证（integration） | 同 A4 文件（新用例：连续两次溢出快照 + fake clock 推过预算） | 第二次无 `requestResync`；diagnostics 含 `hydrate_overflow_capped`；预算到期后的下一次写回调产生 commit |
-| A8 | 无 F 子进程 + 预算到期 → gate 打开 | 自动化验证（integration） | 同 A4 文件（新用例：intent required、无 proof、推进 fake clock 过预算） | 预算到期后下一次 sync-close 产生 commit；到期前不产生 |
+| A8 | 无 F 子进程 + 截止到期 → gate 打开 | 自动化验证（integration） | 同 A4 文件（新用例：intent required、无 proof、推进 fake clock 过 250ms） | 截止到期前 sync-close 不产生 commit；到期后下一次写回调产生 commit |
 | A9 | 行错配拓扑保持：#205 的滚轮 floor 钉值不变 | 自动化验证（integration） | `node --test test/pty-attach-frame-overflow.test.mjs`（既有测试，不修改断言） | `attachBaseY === 27`、`historyFloor === 27`、`firstForwardAt === 1`、`resizeCase`/`missingFieldCase` 全部原样通过 |
 | A10 | 同几何 attach 行为不变 + 全量回归 | 自动化验证（integration） | `npm test`（canonical 入口，含泄漏 coordinator 门禁；覆盖所有 `pty-attach-*.test.mjs` 与 recovery/frame-overflow 场景） | 全部通过；同几何场景下不多发 resize、不多发 resync（在 A4 文件加一条同几何用例断言 `term.resize`/`requestResync` 调用数为 0） |
-| A11 | attach 稳定后的本地 resize：`resizeIfNeeded` 到 B′ 后、`F@B′` 前不 commit，`F@B′` 且排空后 commit（决策表行 4） | 自动化验证（integration） | 同 A4 文件（新用例：attach 已 ready 且 buffer 有内容 → `render(width)` 改宽触发 `resizeIfNeeded` → 投递 sync-close 帧 → 再投递 `F@B′` record + 字节） | 改宽后、`F@B′` 排空前 `committedView` 保持改宽前的旧 view（frozen）而非 reflow 后内容；排空后 commit 与 `B′` 几何一致 |
+| A11 | attach 稳定后的本地 resize：`resizeIfNeeded` 到 B′ 后、`F@B′` 前不 commit，`F@B′` 且排空后 commit（决策表行 4） | 自动化验证（integration） | 同 A4 文件（新用例：attach 已 ready 且 buffer 有内容 → `render(width)` 改宽触发 `resizeIfNeeded` → 投递 sync-close 帧 → 再投递 `F@B′` record + 字节） | 改宽后、`F@B′` 排空前 `committedView` 为 null（不发布 reflow 后内容）；排空后 commit 与 `B′` 几何一致、无重复行 |
 | A12 | 全量门禁 | 自动化验证（build） | `npm run verify` | typecheck、perf gate、tests、coverage 阈值（lines 85 / funcs 80 / branches 70）、pack:dry 全部通过 |
 | U1 | 真实 pi 子进程、流式 tool block、首次 attach | 用户实测 | **前置（实现 PR 就绪后、合并前执行）：** `git fetch && git checkout <impl-branch>`；`npm install && pi install "$(pwd)"`（或刷新 `~/.pi/agent/extensions/agent-board` symlink）；重启 pi；`/agent-board` 面板标题/版本确认加载的是本地 checkout 而非 npm 0.14.0。**步骤：** 1) 全屏 `pi` → `/agent-board`；2) 新建 session 并让它跑一个多工具 turn；3) 回 board，Enter attach；4) 观察底部 5–8 行直到 turn 结束 | 全程只有一条 `Working…`、一条 `Running (…)`；无 `7 ?2026l` / `%` 裸字符；树形前缀列完整；不需要 detach/reattach |
 | U2 | 真实 pi 子进程、attach 过渡期宽度振荡 | 用户实测 | **前置同 U1。步骤：** 1) 同 U1 步骤 1–2；2) 在 board 里 attach 的瞬间缩放外层终端 1 列再复原；3) 观察底部 | 终端尺寸稳定后的第一帧起无重复状态块；若有空白窗口，不超过子进程一帧 |
@@ -97,6 +98,7 @@ A committed view is built from the local xterm buffer's viewport rows (`commitCo
 
 - The post-hydration `term.resize()` must happen **before** any commit and **after** the overflow check, inside the same write callback, so no render can observe the A-sized viewport as a committed view.
 - `commitOnOpenPending` is cleared on `replaceParser()`, on `noteGeometryIntent()` (a new intent closes the gate again) and on detach.
+- `commitGateDeadlineTimer` is armed only when `noteGeometryIntent` actually closes the gate (`resizeIntentRequired` was false or a new revision), cleared when `resizeIntentSatisfied` flips to true, in `detach()`, and in `dispose()`.
 - `hydrateOverflowResyncs` is per connection token; reset in `replaceParser()` is wrong (it runs on every resnapshot) — reset on reconnect/`connectionToken` change only.
 - Diagnostics: `hydrate_overflow`, `hydrate_overflow_capped`, `commit_gate_{open|blocked}` (reason-carrying) to `diagnostics.jsonl` for field triage.
 - Keep the zero-resize contract: when `begin == target`, no early size-sync, no post-hydration resize, no gate — identical to today (asserted by A10).
