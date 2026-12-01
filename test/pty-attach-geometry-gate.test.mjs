@@ -61,3 +61,52 @@ test("A4 (hydrate): a wider snapshot frame is hydrated at the begin geometry and
 	assert.ok(hydrated.diagnostics.includes("hydrate_resized_to_target"), hydrated.diagnostics.join(","));
 	assert.equal(hydrated.resyncs.length, 0, "a frame that fits its own geometry never overflows");
 });
+
+test("A6: a frame wider than its advertised begin geometry skips the commit and resyncs exactly once", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 156, rows: 40 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			// Upstream anomaly: begin advertises the target (156) but the frame is
+			// 157 wide and wraps in the parser. (The sizeless-begin variant of this
+			// row is unreachable: the client only emits snapshotBegin when the
+			// begin carries numeric sizes — terminal-attach-client.mjs:524 — so a
+			// sizeless begin is dropped by the collecting-identity gate; follow-up.)
+			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
+			{ op: "noop", label: "overflowed" },
+		],
+	});
+	const overflowed = byLabel.overflowed;
+	assert.deepEqual(overflowed.resyncs, ["hydrate-overflow"]);
+	assert.equal(overflowed.committed, null, "an overflowing hydrate never commits");
+	assert.equal(overflowed.hydrateOverflowSkip, true);
+	assert.ok(overflowed.diagnostics.includes("hydrate_overflow"), overflowed.diagnostics.join(","));
+});
+
+test("A7: a second overflow does not resync again; the deadline override lets the degraded commit through", () => {
+	// budgetMs is read from a trivial probe run first: it is needed to build
+	// the program (the advance step), so it cannot come from the same run.
+	const { budgetMs } = readouts({ terminal: { cols: 156, rows: 40 }, steps: [{ op: "noop" }] });
+	const { byLabel } = readouts({
+		terminal: { cols: 156, rows: 40 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
+			{ op: "noop", label: "first" },
+			// The client is "resyncing" after requestResync: a fresh begin is accepted.
+			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
+			{ op: "noop", label: "second" },
+			{ op: "advance", ms: budgetMs + 50 },
+			{ op: "output", width: 157, text: "Working…" },
+			{ op: "noop", label: "degraded" },
+		],
+	});
+	assert.deepEqual(byLabel.first.resyncs, ["hydrate-overflow"]);
+	assert.deepEqual(byLabel.second.resyncs, ["hydrate-overflow"], "no second resync");
+	assert.ok(byLabel.second.diagnostics.includes("hydrate_overflow_capped"), byLabel.second.diagnostics.join(","));
+	assert.equal(byLabel.second.committed, null, "still nothing published before the override");
+	assert.equal(byLabel.degraded.budgetElapsed, true);
+	assert.notEqual(byLabel.degraded.committed, null, "the degraded path publishes after the budget");
+});

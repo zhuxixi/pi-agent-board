@@ -11,7 +11,7 @@ import { resolveAttachDetachChord } from "../core/attach-detach.mjs";
 import { createAttachScreenOwnerState, installAttachScreenOwnerObservers } from "../core/attach-screen-owner.mjs";
 import { createPtyKittyImages } from "../core/pty-kitty-images.mjs";
 import { findHttpUrlAtCells, findWordRangeAtCells } from "../core/pty-links.mjs";
-import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, resizeIntentEvidenceFromRecords, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
+import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, resizeIntentEvidenceFromRecords, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
 import { evaluateAttachReconnect, shouldEscapeAttach } from "../core/pty-attach-reconnect.mjs";
 import { installImeCursorCoalesce } from "../core/ime-cursor-coalesce.mjs";
 import { createJiggleRetryController } from "../core/pty-attach-jiggle-controller.mjs";
@@ -21,7 +21,7 @@ import { createSafeTrailingClassifier } from "../core/attach-view-proof.mjs";
 import { backgroundRgbFromTerminalColors, buildSettleSchemePatch, colorSchemeForBackgroundRgb, extractOscQuerySequences, resolveProbeApi, toColorSchemeReport } from "../core/terminal-query-sequences.mjs";
 import { REPLY_GUARD_WINDOW_MS, createReplyGuard, isReplyGuardEnabled } from "../core/terminal-reply-guard.mjs";
 import { createFullscreenSelectionSettler } from "../core/fullscreen-selection.mjs";
-import { clampInt, encodeWheelReport, fullscreenMouseEnableSequence, historyFloorAfterHydrate, isFullscreenSelectionEnd, resolveAttachMouseAction, resolveAttachWheelRoute, resolvePasteSelectionSource, resolveWheelLines, sameMousePoint, scrollableHistoryLines, scrollViewportTop, selectionDragScrollLines, selectionReleaseIsDrag, shouldOwnOuterMouseMode, splitAttachInput, wheelScrollLinesUp } from "../core/pty-scroll.mjs";
+import { clampInt, encodeWheelReport, fullscreenMouseEnableSequence, historyFloorAfterHydrate, hydrateOverflowed, isFullscreenSelectionEnd, resolveAttachMouseAction, resolveAttachWheelRoute, resolvePasteSelectionSource, resolveWheelLines, sameMousePoint, scrollableHistoryLines, scrollViewportTop, selectionDragScrollLines, selectionReleaseIsDrag, shouldOwnOuterMouseMode, splitAttachInput, wheelScrollLinesUp } from "../core/pty-scroll.mjs";
 
 export type PtyAttachResult = { action: "detached" } | { action: "closed"; exitCode?: number | null } | { action: "delete" };
 
@@ -1156,6 +1156,7 @@ export class PtyAttachComponent implements Component {
 			this.connected = true;
 			this.everConnected = true;
 			this.connectionToken += 1;
+			this.hydrateOverflowResyncs = 0;
 			this.committedView = null;
 			// Issue #284 view layer (I6): a connection-generation change also
 			// invalidates the old proof facts — only the new connection's
@@ -1413,6 +1414,12 @@ export class PtyAttachComponent implements Component {
 		};
 	}
 
+	/** Issue #312: the degraded override — the attach budget expired, or the
+	 *  per-intent deadline armed when the gate closed elapsed. */
+	private commitGateOverride(): boolean {
+		return this.budgetElapsed || this.commitGateDeadlineElapsed;
+	}
+
 	/** Snapshot the visible complete grid at a real close boundary. Only
 	 *  primitives are copied; no xterm BufferLine/Cell survives this call.
 	 *  `source` records which path captured the grid (spec §3.1 predicate 7):
@@ -1421,6 +1428,9 @@ export class PtyAttachComponent implements Component {
 	private commitCommittedView(term: XtermLike, epoch: number, source: "snapshot" | "sync-close"): void {
 		if (this.closed || this.term !== term || this.parserEpoch !== epoch) return;
 		if (!this.modernCommittedMode() || this.localHydrationState === "hydrating") return;
+		// Issue #312 C3: an overflowing hydrate never publishes; only the gate
+		// override (attach budget or per-intent deadline) degrades past it.
+		if (this.hydrateOverflowSkip && !this.commitGateOverride()) return;
 		const height = this.bodyHeight();
 		const buf = term.buffer.active;
 		const start = Math.max(0, Math.min(this.viewportTop ?? this.liveBottomViewportTop(height), Math.max(0, buf.length - height)));
@@ -1831,6 +1841,22 @@ export class PtyAttachComponent implements Component {
 	private emitGeometryDiagnostic(code: AttachGeometryDiagnosticPatch["code"], details: Record<string, unknown>): void {
 		const patch: AttachGeometryDiagnosticPatch = { source: "attach", level: "info", code, message: code, details };
 		this.opts.onDiagnostic?.(patch);
+	}
+
+	/** Issue #312 C3: fail closed on a wrapped hydrate. The resync is bounded per
+	 *  connection (an older runner without begin sizes never receives an early
+	 *  size-sync, so every resnapshot would overflow again); after the cap the
+	 *  commit simply stays skipped until the gate override opens it. */
+	private handleHydrateOverflow(term: XtermLike, scrollbackLines: number | undefined): void {
+		this.hydrateOverflowSkip = true;
+		const details = { baseY: term.buffer.active.baseY, scrollbackLines: scrollbackLines ?? null, cols: term.cols, rows: term.rows };
+		if (this.hydrateOverflowResyncs < HYDRATE_OVERFLOW_RESYNC_CAP) {
+			this.hydrateOverflowResyncs += 1;
+			this.emitGeometryDiagnostic("hydrate_overflow", details);
+			this.attachClient.requestResync("hydrate-overflow");
+			return;
+		}
+		this.emitGeometryDiagnostic("hydrate_overflow_capped", { ...details, resyncs: this.hydrateOverflowResyncs });
 	}
 
 	private finishAttachTransition(source: AttachReadyReason): void {
@@ -3179,19 +3205,24 @@ export class PtyAttachComponent implements Component {
 			// has no buffer binding — re-read it. Rows past the runner-vouched
 			// scrollback are overflow the hydration itself scrolled out.
 			if (opts.authoritative) {
-				// Issue #312 C2: the frame parsed at its own geometry; move to the
-				// component target BEFORE any commit so no render can observe the
-				// A-sized viewport as a committed view, then re-derive the #205
-				// floor from the post-resize baseY — the rows the reflow pushed into
-				// scrollback are manufactured and the wheel must skip them (the live
-				// `floor > 0` re-base rule would leave a zero floor at zero).
 				const resizeTo = this.hydrateResizeTo;
 				this.hydrateResizeTo = null;
-				if (resizeTo !== null && (term.cols !== resizeTo.cols || term.rows !== resizeTo.rows)) {
-					term.resize(resizeTo.cols, resizeTo.rows);
-					this.emitGeometryDiagnostic("hydrate_resized_to_target", { cols: term.cols, rows: term.rows, scrollbackLines: opts.scrollbackLines ?? null });
+				if (hydrateOverflowed(term.buffer.active.baseY, opts.scrollbackLines)) {
+					// Issue #312 C3: the frame did not fit even at its own geometry —
+					// begin sizes were absent (fallback to target) or upstream is
+					// wrong. No resize on a wrapped hydrate; the floor still follows
+					// the #205 overflow rule so manufactured rows are never
+					// wheel-scrollable. Never publish the manufactured rows; ask once
+					// for a fresh snapshot, then hold the commit until the gate override.
+					this.historyFloor = historyFloorAfterHydrate(term.buffer.active.baseY, opts.scrollbackLines);
+					this.handleHydrateOverflow(term, opts.scrollbackLines);
+				} else {
+					if (resizeTo !== null && (term.cols !== resizeTo.cols || term.rows !== resizeTo.rows)) {
+						term.resize(resizeTo.cols, resizeTo.rows);
+						this.emitGeometryDiagnostic("hydrate_resized_to_target", { cols: term.cols, rows: term.rows, scrollbackLines: opts.scrollbackLines ?? null });
+					}
+					this.historyFloor = historyFloorAfterHydrate(term.buffer.active.baseY, opts.scrollbackLines);
 				}
-				this.historyFloor = historyFloorAfterHydrate(term.buffer.active.baseY, opts.scrollbackLines);
 				this.localHydrationState = "complete";
 				if (this.screenOwnerResyncPending) {
 					// The hydrating frame's wrapper sync window is fully parsed now;

@@ -153,7 +153,9 @@ async function applySnapshot(h: Harness, step: Record<string, any>, state: { las
 		c.onSocketData(`${JSON.stringify({ type: "view_proof", record })}\n`);
 	}
 	c.onSocketData(`${JSON.stringify({ type: "snapshot_end", nextSeq, scrollbackLines: typeof step.scrollbackLines === "number" ? step.scrollbackLines : 0 })}\n`);
-	state.lastSeq = nextSeq;
+	// nextSeq is the NEXT seq the runner will use (terminal-attach-protocol.mjs:249);
+	// the client adopts it as lastSeq = nextSeq - 1 (terminal-attach-client.mjs:610).
+	state.lastSeq = nextSeq - 1;
 	await waitFor(() => c.parserWritesInFlight === 0, "snapshot hydration drain");
 	await settleTicks();
 }
