@@ -115,6 +115,14 @@ function simulateConnect(c: any): void {
 	c.connected = true;
 	c.everConnected = true;
 	c.connectionToken += 1;
+	// Issue #312: mirror the connect handler — the old connection's pending
+	// commit-on-open and per-intent deadline no longer apply.
+	c.commitOnOpenPending = false;
+	if (c.commitGateDeadlineTimer !== null) {
+		c.clock.clear(c.commitGateDeadlineTimer);
+		c.commitGateDeadlineTimer = null;
+	}
+	c.commitGateDeadlineElapsed = false;
 	c.committedView = null;
 	c.latestViewProof = null;
 	c.viewProofIdentity = null;
@@ -224,7 +232,8 @@ function readout(h: Harness, step: Record<string, any>): Record<string, unknown>
 	return {
 		op: step.op,
 		label: step.label ?? null,
-		committed: lines === null ? null : { rows: lines.length, source: c.committedView.source, sourceCols: c.committedView.sourceCols, sourceRows: c.committedView.sourceRows },
+		committed: lines === null ? null : { rows: lines.length, source: c.committedView.source, sourceCols: c.committedView.sourceCols, sourceRows: c.committedView.sourceRows, identityConnectionToken: c.committedView.identity?.connectionToken ?? null },
+		connectionToken: c.connectionToken,
 		workingRows: lines === null ? null : lines.filter((line) => line.includes("Working")).length,
 		firstRow: lines === null ? null : lines[0],
 		lastRows: lines === null ? null : lines.slice(-3),
@@ -282,6 +291,10 @@ async function applyStep(h: Harness, step: Record<string, any>, state: { lastSeq
 			// drained queue (xterm parses on real timers; setImmediate ticks race
 			// them).
 			if (step.waitDrain === true) await waitFor(() => h.c.parserWritesInFlight === 0, "noop drain", 2000);
+			break;
+		case "reconnect":
+			// Same connect-handler simulation as the recovery harness.
+			simulateConnect(h.c);
 			break;
 		default:
 			throw new Error(`unknown op: ${String(step.op)}`);

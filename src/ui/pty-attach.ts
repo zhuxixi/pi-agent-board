@@ -506,6 +506,12 @@ export class PtyAttachComponent implements Component {
 	/** Issue #312: the resize intent opened while no committed view existed;
 	 *  the next drained write callback commits (commit-on-open). */
 	private commitOnOpenPending = false;
+	/** Issue #312: the connection that supplied the bytes the current parser
+	 *  holds (set in replaceParser). A degraded commit must belong to the
+	 *  connection whose bytes the parser holds — after a reconnect the retained
+	 *  parser's content is the OLD connection's and must not be republished
+	 *  under the new identity. */
+	private parserConnectionToken = 0;
 	/** Issue #312: per-intent degraded deadline (see noteGeometryIntent). */
 	private commitGateDeadlineElapsed = false;
 	private commitGateDeadlineTimer: unknown = null;
@@ -1103,6 +1109,7 @@ export class PtyAttachComponent implements Component {
 		this.parserObservers = observers;
 		this.parserEpoch = nextEpoch;
 		this.baselineToken += 1;
+		this.parserConnectionToken = this.connectionToken;
 		this.replacementFailureCount = 0;
 		this.parserObservationSupported = true;
 		this.parserSyncOpen = false;
@@ -1173,6 +1180,15 @@ export class PtyAttachComponent implements Component {
 			this.everConnected = true;
 			this.connectionToken += 1;
 			this.hydrateOverflowResyncs = 0;
+			// Issue #312: a degraded commit must belong to the connection whose
+			// bytes the parser holds — the old connection's pending commit-on-open
+			// and per-intent deadline no longer apply to the new connection.
+			this.commitOnOpenPending = false;
+			if (this.commitGateDeadlineTimer !== null) {
+				this.clock.clear(this.commitGateDeadlineTimer);
+				this.commitGateDeadlineTimer = null;
+			}
+			this.commitGateDeadlineElapsed = false;
 			this.committedView = null;
 			// Issue #284 view layer (I6): a connection-generation change also
 			// invalidates the old proof facts — only the new connection's
@@ -1508,6 +1524,13 @@ export class PtyAttachComponent implements Component {
 	 *  repaint. Without the request a quiet session would keep the cleared view
 	 *  blank until the next output arrives. */
 	private requestDegradedCommit(): void {
+		// Issue #312: a degraded commit must belong to the connection whose bytes
+		// the parser holds — a pre-reconnect parser must never be published under
+		// the new identity.
+		if (this.parserConnectionToken !== this.connectionToken) return;
+		// Simultaneous expiries (budget + per-intent deadline) coalesce: a view
+		// already valid for the current identity has nothing to republish.
+		if (this.committedView !== null && canPublishAttachView(this.committedView.identity, this.currentViewIdentity())) return;
 		this.commitOnOpenPending = true;
 		if (this.term !== null) this.maybeCommitOnOpen(this.term, this.parserEpoch);
 		this.scheduleRender();

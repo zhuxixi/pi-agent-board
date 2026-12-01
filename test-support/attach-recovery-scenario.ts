@@ -141,6 +141,14 @@ function simulateConnect(c: any): void {
 	c.connected = true;
 	c.everConnected = true;
 	c.connectionToken += 1;
+	// Issue #312: mirror the connect handler — the old connection's pending
+	// commit-on-open and per-intent deadline no longer apply.
+	c.commitOnOpenPending = false;
+	if (c.commitGateDeadlineTimer !== null) {
+		c.clock.clear(c.commitGateDeadlineTimer);
+		c.commitGateDeadlineTimer = null;
+	}
+	c.commitGateDeadlineElapsed = false;
 	c.committedView = null;
 	// View layer (I6): the old connection's proof facts are invalidated with
 	// its view; only the new connection's snapshot/records rebuild them.

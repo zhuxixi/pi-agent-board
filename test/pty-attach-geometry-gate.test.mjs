@@ -317,6 +317,41 @@ test("quiet-deadline: the per-intent deadline publishes the degraded commit with
 	});
 	assert.equal(byLabel.expired.commitGateDeadlineElapsed, true);
 	assert.notEqual(byLabel.expired.committed, null, "the deadline override commits without waiting for later output");
+	assert.equal(byLabel.expired.commitsWhilePending.length, 1, `simultaneous budget+deadline expiry coalesces to one degraded commit; got ${JSON.stringify(byLabel.expired.commitsWhilePending)}`);
+});
+
+test("reconnect-before-deadline: expiry must not publish the pre-reconnect parser under the new identity", () => {
+	// budgetMs is read from a trivial probe run first (same pattern as A7/A8).
+	const { budgetMs } = readouts({ terminal: { cols: 157, rows: 40 }, steps: [{ op: "noop" }] });
+	const { byLabel } = readouts({
+		terminal: { cols: 157, rows: 40 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			// Same-geometry attach: stable, committed, no gate.
+			{ op: "snapshot", beginCols: 157, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
+			{ op: "noop", label: "stable" },
+			// A local resize closes the gate (intent 1, revision 1; view cleared).
+			{ op: "geometry", cols: 156, rows: 38 },
+			{ op: "noop", label: "gate-closed" },
+			// Reconnect BEFORE the 250ms intent deadline: the parser still holds
+			// the old connection's bytes.
+			{ op: "reconnect" },
+			{ op: "advance", ms: budgetMs + 50 },
+			{ op: "noop", label: "expired-after-reconnect" },
+			// A fresh snapshot on the new connection (begin matches the target;
+			// the carried F satisfies the pending intent) rehydrates and commits.
+			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 156, text: "Working…", scrollbackLines: 0, records: [
+				{ marker: "F", seq: 2, frameId: 2, metadata: { protocol: 1, cols: 156, rows: 38, mode: "fullscreen", rendererEpoch: 1, sessionEpoch: 1, focusPresent: true, overlayPresent: false, intentId: 1, geometryRevision: 1 } },
+			] },
+			{ op: "noop", label: "rehydrated" },
+		],
+	});
+	assert.equal(byLabel.stable.committed?.identityConnectionToken, 1);
+	assert.equal(byLabel["gate-closed"].committed, null, "the resize intent cleared the view");
+	assert.equal(byLabel["expired-after-reconnect"].committed, null, "the old connection's deadline/budget must not publish its parser under the new identity");
+	assert.notEqual(byLabel.rehydrated.committed, null, "the fresh snapshot commits");
+	assert.equal(byLabel.rehydrated.committed?.identityConnectionToken, byLabel.rehydrated.connectionToken, "the commit belongs to the current connection");
 });
 
 test("quiet-budget: the overflow-capped attach budget publishes the degraded commit with no later output", () => {
