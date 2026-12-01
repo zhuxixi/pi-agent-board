@@ -6,6 +6,7 @@ Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T06:01:45+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T06:23:56+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T06:34:57+08:00
+Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-02T06:46:57+08:00
 
 # Spec — issue #312: a commit must never publish a frame consumed at the wrong geometry
 
@@ -105,7 +106,7 @@ A committed view is built from the local xterm buffer's viewport rows (`commitCo
 - `commitGateBlockedEmitted` (one `commit_gate_blocked` diagnostic per gate window; reset in `noteGeometryIntent` and `noteCommitGateOpened`) replaces an earlier modulo rate-limit idea.
 - `evaluateAttachReady` reports `resize-intent` before `committed-view-missing` when an intent is pending (`frameWitnessAvailable && resizeIntentRequired && !resizeIntentSatisfied`): under the gate the view is empty by design, so the intent is the accurate reason; publish behaviour is unchanged (the policy waits `resize-intent` either way). `noteCommitGateOpened` ignores flips when no intent is pending (the evidence predicate reports `satisfied: true` for every F otherwise).
 - C1's begin-without-sizes fallback is defensive only: the current attach client emits `snapshotBegin` only for begins with numeric `cols/rows` (`src/core/terminal-attach-client.mjs:524`), so a sizeless begin never reaches the component. Follow-up issue, out of scope here.
-- `commitGateDeadlineTimer` is armed only when `noteGeometryIntent` actually closes the gate (`resizeIntentRequired` was false or a new revision), cleared when `resizeIntentSatisfied` flips to true, in `detach()`, and in `dispose()`.
+- `commitGateDeadlineTimer` is armed by `armCommitGateDeadline()` when `noteGeometryIntent` actually closes the gate (`resizeIntentRequired` was false or a new revision) and again at `snapshotReady` after a successful parser replacement while an intent is still pending and witnessed (a reconnect keeps the intent but drops its deadline); it is cleared when `resizeIntentSatisfied` flips to true, on connect, in `detach()`, and in `dispose()`.
 - `hydrateOverflowResyncs` is per connection token; reset in `replaceParser()` is wrong (it runs on every resnapshot) — reset on reconnect/`connectionToken` change only.
 - Diagnostics: `hydrate_overflow`, `hydrate_overflow_capped`, `commit_gate_{open|blocked}` (reason-carrying) to `diagnostics.jsonl` for field triage.
 - Keep the zero-resize contract: when `begin == target`, no early size-sync, no post-hydration resize, no gate — identical to today (asserted by A10).
