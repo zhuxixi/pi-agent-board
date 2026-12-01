@@ -8,7 +8,6 @@
 // objects, intent only on a differing resize with monotonic geometryRevision, and cleanup.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { once } from "node:events";
@@ -20,6 +19,7 @@ import { atomicWriteJson } from "../src/core/atomic.mjs";
 import * as P from "../src/core/paths.mjs";
 import { claimHost, createView, readHost } from "../src/core/store.mjs";
 import { capturePostmortem, formatPostmortem, waitForWithPostmortem } from "../test-support/flake-postmortem.mjs";
+import { openSocket } from "../test-support/runner-socket.mjs";
 
 const CHILD_SCRIPT = `
 const fs = require("node:fs");
@@ -227,11 +227,11 @@ async function startHost(t, { legacy = false, script = CHILD_SCRIPT, scriptIsFil
 		const host = readHost(root, viewId);
 		return host && host.state === "alive" && host.childPid;
 	}, 30000); // 30s timeout for CI/loaded environments
-	const socket = createConnection(socketPath);
+	const socket = openSocket(socketPath);
 	await once(socket, "connect");
 	// A separate real subscriber observes the output stream; the reporter socket is
 	// bookkeeping-only and is removed from terminalSubscriptions by its hello.
-	const subscriber = createConnection(socketPath);
+	const subscriber = openSocket(socketPath);
 	await once(subscriber, "connect");
 	const subscriberMessages = listen(subscriber);
 	send(subscriber, { type: "subscribe_terminal" });
@@ -285,7 +285,7 @@ test("23b1 fix1 F2 (owned main): no-hello identity, token enable, marker strippi
 
 	// Reporter replacement: a new token but the SAME runner generation; the old socket's
 	// capability is retired (F4/F7).
-	const replacement = createConnection(socketPath);
+	const replacement = openSocket(socketPath);
 	await once(replacement, "connect");
 	const replacementMessages = listen(replacement);
 	send(replacement, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -339,7 +339,7 @@ setInterval(() => {
 }, 15);
 `;
 		const { root, viewId, socketPath, tokenFile } = await startHost(t, { legacy, script: childScript });
-		const reporter = createConnection(socketPath);
+		const reporter = openSocket(socketPath);
 		await once(reporter, "connect");
 		const reporterMessages = listen(reporter);
 		send(reporter, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -423,7 +423,7 @@ setInterval(() => {
 }, 15);
 `;
 		const { root, viewId, socketPath, tokenFile } = await startHost(t, { legacy, script: childScript });
-		const reporter = createConnection(socketPath);
+		const reporter = openSocket(socketPath);
 		await once(reporter, "connect");
 		const reporterMessages = listen(reporter);
 		send(reporter, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -509,7 +509,7 @@ setInterval(() => {
 }, 15);
 `;
 		const { root, viewId, socketPath, tokenFile } = await startHost(t, { legacy, script: childScript });
-		const reporter = createConnection(socketPath);
+		const reporter = openSocket(socketPath);
 		await once(reporter, "connect");
 		const reporterMessages = listen(reporter);
 		send(reporter, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -582,7 +582,7 @@ setInterval(() => {
 }, 15);
 `;
 		const { root, viewId, socketPath, tokenFile } = await startHost(t, { legacy, script: childScript });
-		const reporter = createConnection(socketPath);
+		const reporter = openSocket(socketPath);
 		await once(reporter, "connect");
 		const reporterMessages = listen(reporter);
 		send(reporter, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -672,7 +672,7 @@ setInterval(() => {
 }, 15);
 `;
 		const { root, viewId, socketPath, tokenFile } = await startHost(t, { legacy, script: childScript });
-		const reporter = createConnection(socketPath);
+		const reporter = openSocket(socketPath);
 		await once(reporter, "connect");
 		const reporterMessages = listen(reporter);
 		send(reporter, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -761,7 +761,7 @@ setInterval(() => {
 }, 15);
 `;
 		const { root, viewId, socketPath, tokenFile } = await startHost(t, { legacy, script: childScript });
-		const first = createConnection(socketPath);
+		const first = openSocket(socketPath);
 		await once(first, "connect");
 		const firstMessages = listen(first);
 		send(first, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -797,7 +797,7 @@ setInterval(() => {
 		// so the hard arrival lands on the attach's current baseline.
 		await waitFor(() => existsSync(`${tokenFile}.go1`), 15000);
 		const fingerprintBefore = readHost(root, viewId)?.frameWitness?.tokenFingerprint;
-		const replacement = createConnection(socketPath);
+		const replacement = openSocket(socketPath);
 		await once(replacement, "connect");
 		const replacementMessages = listen(replacement);
 		send(replacement, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -900,7 +900,7 @@ test("23b1 fix1 F2: a marker-family lookalike from the child never becomes a pro
 test("23b1 trailing fix: reporter replacement forwards a pending ordinary ESC (old code fails)", async (t) => {
 	const { root, viewId, socketPath, subscriber, subscriberMessages, socket, tokenFile } = await startHost(t, { script: tailScript("\u001b") });
 	await waitFor(() => subscriberMessages.filter((msg) => msg.type === "output").map((msg) => msg.data).join("").includes("TAIL"), 15000);
-	const first = createConnection(socketPath);
+	const first = openSocket(socketPath);
 	await once(first, "connect");
 	const firstMessages = listen(first);
 	send(first, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -912,7 +912,7 @@ test("23b1 trailing fix: reporter replacement forwards a pending ordinary ESC (o
 	assert.equal(beforeReplace.includes("TAIL"), true, "the ordinary prefix reached the subscriber");
 	assert.equal(beforeReplace.includes("\u001b"), false, "the pending ESC has NOT been forwarded yet");
 	// Replace the reporter: the old parser must flush its ordinary trailing byte.
-	const replacement = createConnection(socketPath);
+	const replacement = openSocket(socketPath);
 	await once(replacement, "connect");
 	const replacementMessages = listen(replacement);
 	send(replacement, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -932,14 +932,14 @@ test("23b1 trailing fix: reporter replacement forwards a pending ordinary ESC (o
 test("23b1 trailing fix: a pending marker-family tail is never forwarded on replacement", async (t) => {
 	const { root, viewId, socketPath, subscriber, subscriberMessages, socket, tokenFile } = await startHost(t, { script: tailScript("\u001bP> agent-board-frame/1 ; partial") });
 	await waitFor(() => subscriberMessages.filter((msg) => msg.type === "output").map((msg) => msg.data).join("").includes("TAIL"), 15000);
-	const first = createConnection(socketPath);
+	const first = openSocket(socketPath);
 	await once(first, "connect");
 	const firstMessages = listen(first);
 	send(first, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
 	await waitFor(() => firstMessages.find((msg) => msg.type === "frame_witness_enable"), 15000);
 	writeFileSync(tokenFile, "GO");
 	await new Promise((r) => setTimeout(r, 500));
-	const replacement = createConnection(socketPath);
+	const replacement = openSocket(socketPath);
 	await once(replacement, "connect");
 	const replacementMessages = listen(replacement);
 	send(replacement, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -965,7 +965,7 @@ for (const legacy of [false, true]) {
 		// the one that settles a real attach from a real reporter-emitted S.
 		const { root, viewId, instanceId, socketPath, socket, subscriberMessages, tokenFile, messages } = await startHost(t, { legacy, script: VIEW_PROOF_SCRIPT });
 
-		const live = createConnection(socketPath);
+		const live = openSocket(socketPath);
 		await once(live, "connect");
 		const liveMessages = listen(live);
 		send(live, { type: "subscribe_terminal", viewProof: 1 });
@@ -1018,7 +1018,7 @@ for (const legacy of [false, true]) {
 		assert.equal(screenLog.includes("agent-board-frame"), false, "markers never reach the screen log");
 
 		// A fresh opt-in snapshot after the frames sees the latest covered view.
-		const late = createConnection(socketPath);
+		const late = openSocket(socketPath);
 		await once(late, "connect");
 		const lateMessages = listen(late);
 		send(late, { type: "subscribe_terminal", viewProof: 1, sinceSeq: 999 });
@@ -1032,7 +1032,7 @@ for (const legacy of [false, true]) {
 		assert.equal(lateEnd.viewProof.cursorVisible, true, "the trailing DECTCEM is reflected");
 
 		// Replay uses the output ring + tracker journal; only retained F proofs replay.
-		const replay = createConnection(socketPath);
+		const replay = openSocket(socketPath);
 		await once(replay, "connect");
 		const replayMessages = listen(replay);
 		send(replay, { type: "subscribe_terminal", viewProof: 1, sinceSeq: 1 });
@@ -1049,7 +1049,7 @@ for (const legacy of [false, true]) {
 		assert.equal(replayState.viewProof.status, "covered");
 
 		// Replacement invalidates live negotiated state before any new proof.
-		const replacement = createConnection(socketPath);
+		const replacement = openSocket(socketPath);
 		await once(replacement, "connect");
 		const replacementMessages = listen(replacement);
 		send(replacement, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -1074,14 +1074,14 @@ for (const legacy of [false, true]) {
 
 test("23b2b fix1 (legacy main): reporter-close trailing byte advances lastOutputSeq for the next proof", async (t) => {
 	const { root, viewId, socketPath, subscriber, subscriberMessages, tokenFile } = await startHost(t, { legacy: true, script: LEGACY_CLOSE_SCRIPT });
-	const first = createConnection(socketPath);
+	const first = openSocket(socketPath);
 	await once(first, "connect");
 	const firstMessages = listen(first);
 	send(first, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
 	const firstEnable = await waitFor(() => firstMessages.find((msg) => msg.type === "frame_witness_enable"), 15000);
 	writeFileSync(tokenFile, firstEnable.token);
 
-	const live = createConnection(socketPath);
+	const live = openSocket(socketPath);
 	await once(live, "connect");
 	const liveMessages = listen(live);
 	send(live, { type: "subscribe_terminal", viewProof: 1 });
@@ -1096,7 +1096,7 @@ test("23b2b fix1 (legacy main): reporter-close trailing byte advances lastOutput
 	first.destroy();
 	await waitFor(() => subscriberMessages.filter((msg) => msg.type === "output").map((msg) => msg.data).join("").includes("\u001b"), 15000);
 
-	const second = createConnection(socketPath);
+	const second = openSocket(socketPath);
 	await once(second, "connect");
 	const secondMessages = listen(second);
 	send(second, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -1107,7 +1107,7 @@ test("23b2b fix1 (legacy main): reporter-close trailing byte advances lastOutput
 	writeFileSync(tokenFile, "FRAME");
 	await waitFor(() => liveMessages.some((msg) => msg.type === "view_proof" && msg.record.marker === "F"), 20000);
 
-	const fresh = createConnection(socketPath);
+	const fresh = openSocket(socketPath);
 	await once(fresh, "connect");
 	const freshMessages = listen(fresh);
 	send(fresh, { type: "subscribe_terminal", viewProof: 1, sinceSeq: 999 });
@@ -1136,13 +1136,13 @@ test("23b2b fix1 (legacy main): reporter-close trailing byte advances lastOutput
 
 test("23b2c3a reporter close/replacement: UNKNOWN reset, same generation, re-prove before coverage", async (t) => {
 	const { root, viewId, instanceId, socketPath, subscriberMessages, tokenFile } = await startHost(t, { script: REPORTER_LIFECYCLE_SCRIPT });
-	const live = createConnection(socketPath);
+	const live = openSocket(socketPath);
 	await once(live, "connect");
 	const liveMessages = listen(live);
 	send(live, { type: "subscribe_terminal", viewProof: 1 });
 	await waitFor(() => liveMessages.some((msg) => msg.type === "snapshot_end"), 15000);
 
-	const first = createConnection(socketPath);
+	const first = openSocket(socketPath);
 	await once(first, "connect");
 	const firstMessages = listen(first);
 	send(first, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -1165,7 +1165,7 @@ test("23b2c3a reporter close/replacement: UNKNOWN reset, same generation, re-pro
 	assert.equal(afterClose?.state, "alive", "reporter close does not restart/stop the session");
 	assert.equal(afterClose?.childPid, childPid, "the real child survives reporter close");
 
-	const second = createConnection(socketPath);
+	const second = openSocket(socketPath);
 	await once(second, "connect");
 	const secondMessages = listen(second);
 	send(second, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
@@ -1173,7 +1173,7 @@ test("23b2c3a reporter close/replacement: UNKNOWN reset, same generation, re-pro
 	assert.equal(secondEnable.instanceId, firstEnable.instanceId, "same runner generation");
 	assert.notEqual(secondEnable.token, firstEnable.token, "new reporter token");
 
-	const beforeProof = createConnection(socketPath);
+	const beforeProof = openSocket(socketPath);
 	await once(beforeProof, "connect");
 	const beforeProofMessages = listen(beforeProof);
 	send(beforeProof, { type: "subscribe_terminal", viewProof: 1, sinceSeq: 999 });
@@ -1187,7 +1187,7 @@ test("23b2c3a reporter close/replacement: UNKNOWN reset, same generation, re-pro
 	writeFileSync(tokenFile, "FRAME");
 	await waitFor(() => liveMessages.some((msg) => msg.type === "view_proof" && msg.record.marker === "F" && msg.record.frameId === 2), 20000);
 
-	const afterProof = createConnection(socketPath);
+	const afterProof = openSocket(socketPath);
 	await once(afterProof, "connect");
 	const afterProofMessages = listen(afterProof);
 	send(afterProof, { type: "subscribe_terminal", viewProof: 1, sinceSeq: 999 });
@@ -1209,21 +1209,21 @@ test("23b2c3a reporter close/replacement: UNKNOWN reset, same generation, re-pro
 test("23b2c3a epoch negotiation: absent=1, invalid rejected, reported epoch2 accepted and preserved on replacement", async (t) => {
 	const { root, viewId, socketPath, socket } = await startHost(t);
 
-	const invalid = createConnection(socketPath);
+	const invalid = openSocket(socketPath);
 	await once(invalid, "connect");
 	const invalidMessages = listen(invalid);
 	send(invalid, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1, sessionEpoch: 0 } });
 	await new Promise((r) => setTimeout(r, 400));
 	assert.equal(invalidMessages.some((msg) => msg.type === "frame_witness_enable"), false, "zero epoch is rejected without enabling");
 
-	const absent = createConnection(socketPath);
+	const absent = openSocket(socketPath);
 	await once(absent, "connect");
 	const absentMessages = listen(absent);
 	send(absent, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
 	const enableAbsent = await waitFor(() => absentMessages.find((msg) => msg.type === "frame_witness_enable"), 15000);
 	assert.equal(enableAbsent.sessionEpoch, 1, "legacy absent epoch defaults to 1");
 
-	const epoch2 = createConnection(socketPath);
+	const epoch2 = openSocket(socketPath);
 	await once(epoch2, "connect");
 	const epoch2Messages = listen(epoch2);
 	send(epoch2, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1, sessionEpoch: 2 } });
@@ -1239,7 +1239,7 @@ test("23b2c3a epoch negotiation: absent=1, invalid rejected, reported epoch2 acc
 	});
 	assert.equal(summary2.sessionEpoch, 2);
 
-	const invalidReplacement = createConnection(socketPath);
+	const invalidReplacement = openSocket(socketPath);
 	await once(invalidReplacement, "connect");
 	const invalidReplacementMessages = listen(invalidReplacement);
 	send(invalidReplacement, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1, sessionEpoch: -2 } });
@@ -1249,7 +1249,7 @@ test("23b2c3a epoch negotiation: absent=1, invalid rejected, reported epoch2 acc
 	assert.equal(unchanged.sessionEpoch, 2, "invalid replacement does not change the active epoch");
 	assert.equal(unchanged.tokenFingerprint, summary2.tokenFingerprint, "invalid replacement does not replace the active reporter");
 
-	const replacement = createConnection(socketPath);
+	const replacement = openSocket(socketPath);
 	await once(replacement, "connect");
 	const replacementMessages = listen(replacement);
 	send(replacement, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1, sessionEpoch: 2 } });
@@ -1272,7 +1272,7 @@ test("23b2c3a epoch negotiation: absent=1, invalid rejected, reported epoch2 acc
 
 test("23b2c3a legacy summary: replacement and child-exit write the actual epoch/token summary", async (t) => {
 	const { root, viewId, socketPath, socket, tokenFile } = await startHost(t, { legacy: true, script: VIEW_PROOF_SCRIPT });
-	const first = createConnection(socketPath);
+	const first = openSocket(socketPath);
 	await once(first, "connect");
 	const firstMessages = listen(first);
 	send(first, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1, sessionEpoch: 1 } });
@@ -1285,7 +1285,7 @@ test("23b2c3a legacy summary: replacement and child-exit write the actual epoch/
 	}, 20000);
 	assert.equal(oldSummary.sessionEpoch, 1);
 
-	const replacement = createConnection(socketPath);
+	const replacement = openSocket(socketPath);
 	await once(replacement, "connect");
 	const replacementMessages = listen(replacement);
 	send(replacement, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1, sessionEpoch: 2 } });
