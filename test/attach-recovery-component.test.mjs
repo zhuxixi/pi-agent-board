@@ -1305,6 +1305,12 @@ test("T8 A09 b) the geometry gate survives wrong F/A/loss and every timer; only 
 			{ op: "hello", witness: true, generation: "gen-1" },
 			{ op: "snapshot", proof: "unavailable-candidate-open", text: "GATE 80" },
 			{ op: "geometry", cols: 100, rows: 30 },
+			// Issue #312 C4: the commit gate holds the resnapshot's commit while the
+			// intent is unsatisfied. Advancing past the per-intent deadline (and the
+			// attach budget, same tick) opens the degraded override, so the
+			// resnapshot commits — the READINESS gate this test exercises stays shut
+			// until the real target F below.
+			{ op: "advance", ms: 250 },
 			{ op: "snapshot", resnapshot: true, proof: "unavailable-candidate-open", generation: "gen-2", text: "GATE 100" },
 			// Wrong-size F: right revision/intent, geometry the target can never accept.
 			{ op: "record", marker: "F", metadata: { ...target, cols: 140 } },
@@ -1319,18 +1325,19 @@ test("T8 A09 b) the geometry gate survives wrong F/A/loss and every timer; only 
 			// path). The generation matches the resnapshot baseline — a wrong generation
 			// would trip the separate generation-change fence instead.
 			{ op: "status", witness: false, generation: "gen-2" },
-			{ op: "advance", ms: 2250 },
+			{ op: "advance", ms: 2000 },
 			// The real target F is the only key.
 			{ op: "record", marker: "F", metadata: target },
 		],
 	});
 	assertScenarioOk("t8-geometry-gate", run);
 	const readoutsAll = readouts(run.parsed);
-	const [afterGeometry, afterResnapshot, afterWrongSize, afterWrongRevision, afterWrongIntent, afterA, atBudget, afterLoss, atCap, afterRealF] = readoutsAll.slice(3);
+	const [afterGeometry, afterDeadline, afterResnapshot, afterWrongSize, afterWrongRevision, afterWrongIntent, afterA, atBudget, afterLoss, atCap, afterRealF] = readoutsAll.slice(3);
 	assert.equal(afterGeometry.identity.geometryRevision, 1, "one differing resize = exactly one revision");
 	assert.equal(afterGeometry.identity.resizeIntentRequired, true, "the differing resize raises the intent gate");
 	assert.equal(afterGeometry.committedView, null, "the differing resize invalidates the old-geometry view");
-	assert.equal(afterResnapshot.committedView.present, true, "a resnapshot at the target rebuilds a committed view");
+	assert.equal(afterDeadline.attaching, true, "the per-intent deadline/budget expiry does not settle the intent gate");
+	assert.equal(afterResnapshot.committedView.present, true, "a resnapshot at the target rebuilds a committed view once the degraded override opened");
 	assert.equal(afterResnapshot.committedView.sourceCols, 100);
 	assert.equal(afterResnapshot.committedView.sourceRows, 30);
 	assert.equal(afterResnapshot.committedViewValid, true);
@@ -1493,10 +1500,17 @@ test("A3-1 (#294): snapshot-carried wrong-dims/revision/intent F records keep th
 				// is dropped as view_proof_future — same record-at-lastSeq pattern
 				// as A3-4/T8.
 				{ op: "record", marker: "F", seq: 2, metadata: i294Target },
+				// Issue #312 C4: the flip only records commit-on-open — the view the
+				// gate held back is filled by the next DRAINED frame, and coverage
+				// must then catch up to that frame's seq before the F chain publishes.
+				{ op: "output", seq: 3, text: "RESCUED AT TARGET" },
+				{ op: "record", marker: "F", seq: 3, metadata: i294Target },
 			],
 		});
 		assertScenarioOk("i294-a3n", run);
-		const [atBudget, atCap, afterRescue] = readouts(run.parsed).slice(5);
+		const [atBudget, atCap, afterRescueF, afterDrained, afterRescue] = readouts(run.parsed).slice(5);
+		assert.equal(afterRescueF.attaching, true, `bad=${JSON.stringify(bad)}: the flip alone never publishes`);
+		assert.equal(afterDrained.committedView.present, true, `bad=${JSON.stringify(bad)}: the drained frame commits on open`);
 		assert.equal(atBudget.attaching, true, `bad=${JSON.stringify(bad)} waits at budget`);
 		assert.equal(atBudget.notReadyReason, "resize-intent", `bad=${JSON.stringify(bad)} names the intent gate at 250ms`);
 		assert.equal(atCap.attaching, true);
@@ -1581,6 +1595,11 @@ test("A3-4 (#294): live wrong-dims F1 -> S0 -> target F0 does not publish", () =
 			// 100x30) rescues the same attach — proving the long wait above is the
 			// wrong-dims evidence gap, not a dropped or malformed record.
 			{ op: "record", marker: "F", seq: 3, metadata: i294Target },
+			// Issue #312 C4: the flip only records commit-on-open — the gated view
+			// is filled by the next DRAINED frame, then coverage must catch up to
+			// that frame's seq before the F chain publishes.
+			{ op: "output", seq: 4, text: "RESCUED AT TARGET" },
+			{ op: "record", marker: "F", seq: 4, metadata: i294Target },
 		],
 	});
 	assertScenarioOk("i294-a3-4", run);

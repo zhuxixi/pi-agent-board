@@ -252,8 +252,12 @@ async function applySnapshot(h: Harness, step: Record<string, any>, state: Scena
 	state.lastSeq = nextSeq - 1;
 	// Hydration is asynchronous (xterm parses on its own tick); wait for the
 	// committed view — unless writes are held, which parks the write callback.
+	// Issue #312 C4: a pending resize intent gates the commit, so a snapshot
+	// taken under an unsatisfied intent never produces one — accept a fully
+	// drained hydration (the frame parsed; the gate holds the publish) too.
 	await waitFor(
-		() => c.committedView !== null || state.held.length > 0 || (step.empty === true && c.protocolBaselineState === "valid-empty"),
+		() => c.committedView !== null || state.held.length > 0 || (step.empty === true && c.protocolBaselineState === "valid-empty") ||
+			(c.localHydrationState === "complete" && c.parserWritesInFlight === 0),
 		"snapshot hydration",
 	);
 	await settleTicks();

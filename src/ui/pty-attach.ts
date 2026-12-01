@@ -11,7 +11,7 @@ import { resolveAttachDetachChord } from "../core/attach-detach.mjs";
 import { createAttachScreenOwnerState, installAttachScreenOwnerObservers } from "../core/attach-screen-owner.mjs";
 import { createPtyKittyImages } from "../core/pty-kitty-images.mjs";
 import { findHttpUrlAtCells, findWordRangeAtCells } from "../core/pty-links.mjs";
-import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, resizeIntentEvidenceFromRecords, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
+import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, resizeIntentEvidenceFromRecords, shouldCommitCommittedView, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
 import { evaluateAttachReconnect, shouldEscapeAttach } from "../core/pty-attach-reconnect.mjs";
 import { installImeCursorCoalesce } from "../core/ime-cursor-coalesce.mjs";
 import { createJiggleRetryController } from "../core/pty-attach-jiggle-controller.mjs";
@@ -509,6 +509,14 @@ export class PtyAttachComponent implements Component {
 	/** Issue #312: per-intent degraded deadline (see noteGeometryIntent). */
 	private commitGateDeadlineElapsed = false;
 	private commitGateDeadlineTimer: unknown = null;
+	/** Issue #312 C4: one `commit_gate_blocked` diagnostic per gate window;
+	 *  reset when the gate closes (noteGeometryIntent) and when it opens
+	 *  (noteCommitGateOpened). A rate limit on parserObserverEvents could
+	 *  suppress the only blocked commit of a window. */
+	private commitGateBlockedEmitted = false;
+	/** Issue #312 C4: the geometry revision that was current when the attach
+	 *  budget expired; scopes the budget's gate override to that intent. */
+	private budgetElapsedRevision: number | null = null;
 	private pendingEarlySyncTarget: string | null = null;
 	/** Protocol transition facts; timers may mark expiry but never publish. */
 	private deadlineState: "pending" | "expired" = "pending";
@@ -957,6 +965,10 @@ export class PtyAttachComponent implements Component {
 	invalidate(): void {}
 
 	dispose(): void {
+		if (this.commitGateDeadlineTimer !== null) {
+			this.clock.clear(this.commitGateDeadlineTimer);
+			this.commitGateDeadlineTimer = null;
+		}
 		this.close();
 	}
 
@@ -967,6 +979,10 @@ export class PtyAttachComponent implements Component {
 	}
 
 	private detach(): void {
+		if (this.commitGateDeadlineTimer !== null) {
+			this.clock.clear(this.commitGateDeadlineTimer);
+			this.commitGateDeadlineTimer = null;
+		}
 		// Restore a held PTY before ending the control socket. The runner closes
 		// the socket immediately after receiving detach, so sending detach first
 		// can drop the G3 restore resize (issue #42).
@@ -1315,6 +1331,7 @@ export class PtyAttachComponent implements Component {
 		this.attachRecoveryBudgetTimer = null;
 		if (!this.budgetArmed || !this.attaching || this.closed) return;
 		this.budgetElapsed = true;
+		this.budgetElapsedRevision = this.geometryRevision;
 		// Issue #288 D2: the budget expiry leaves on-disk wait evidence — emitted
 		// BEFORE the policy re-evaluation so a settle it triggers always follows
 		// the budget record (A4 ordering).
@@ -1414,10 +1431,49 @@ export class PtyAttachComponent implements Component {
 		};
 	}
 
-	/** Issue #312: the degraded override — the attach budget expired, or the
-	 *  per-intent deadline armed when the gate closed elapsed. */
+	/** Issue #312: the degraded override — the per-intent deadline armed when
+	 *  the gate closed elapsed, or the attach budget expired. The budget's gate
+	 *  contribution is scoped to the intent that was current when it expired
+	 *  (budgetElapsedRevision): a new intent re-closes the gate and gets its own
+	 *  deadline, so a spent budget never bypasses the gate for a later resize.
+	 *  budgetElapsed itself is untouched — the #284 readiness chain still reads
+	 *  the unscoped fact. */
 	private commitGateOverride(): boolean {
-		return this.budgetElapsed || this.commitGateDeadlineElapsed;
+		return this.commitGateDeadlineElapsed || (this.budgetElapsed && this.budgetElapsedRevision === this.geometryRevision);
+	}
+
+	/** Issue #312 C4: the intent opened. A flip never commits by itself — at
+	 *  the live flip the F frame's bytes are usually still in xterm's write queue
+	 *  and at the snapshot flip the parser was just recreated empty — so only a
+	 *  pending flag is set and the next DRAINED write callback commits. No-op
+	 *  when no intent is pending (the evidence predicate reports satisfied for
+	 *  every F then; there is no gate to open). */
+	private noteCommitGateOpened(): void {
+		if (!this.resizeIntentRequired) return;
+		this.commitGateDeadlineElapsed = false;
+		this.commitGateBlockedEmitted = false;
+		if (this.commitGateDeadlineTimer !== null) {
+			this.clock.clear(this.commitGateDeadlineTimer);
+			this.commitGateDeadlineTimer = null;
+		}
+		if (this.committedView === null) this.commitOnOpenPending = true;
+	}
+
+	/** Issue #312 C4: commit-on-open — only once the write queue drained and no
+	 *  frame is open, so the committed grid is the F frame (or later), never the
+	 *  reflowed content that preceded it. */
+	private maybeCommitOnOpen(term: XtermLike, epoch: number): void {
+		if (!this.commitOnOpenPending) return;
+		if (this.closed || this.term !== term || this.parserEpoch !== epoch) return;
+		if (this.parserSyncOpen || this.parserWritesInFlight > 0 || this.localHydrationState === "hydrating") return;
+		if (this.resizeIntentRequired && !this.resizeIntentSatisfied) {
+			// A newer intent closed the gate again; the flag is stale.
+			this.commitOnOpenPending = false;
+			return;
+		}
+		this.commitOnOpenPending = false;
+		this.emitGeometryDiagnostic("commit_gate_open", { geometryRevision: this.geometryRevision });
+		this.commitCommittedView(term, epoch, "sync-close");
 	}
 
 	/** Snapshot the visible complete grid at a real close boundary. Only
@@ -1431,6 +1487,23 @@ export class PtyAttachComponent implements Component {
 		// Issue #312 C3: an overflowing hydrate never publishes; only the gate
 		// override (attach budget or per-intent deadline) degrades past it.
 		if (this.hydrateOverflowSkip && !this.commitGateOverride()) return;
+		// Issue #312 C4: a pending resize intent gates every commit — the buffer
+		// may hold a frame consumed at the wrong geometry. One diagnostic per
+		// gate window (the flag resets when the gate closes or opens).
+		if (
+			!shouldCommitCommittedView({
+				gateApplies: this.frameWitnessAvailable,
+				resizeIntentRequired: this.resizeIntentRequired,
+				resizeIntentSatisfied: this.resizeIntentSatisfied,
+				gateOverride: this.commitGateOverride(),
+			})
+		) {
+			if (!this.commitGateBlockedEmitted) {
+				this.commitGateBlockedEmitted = true;
+				this.emitGeometryDiagnostic("commit_gate_blocked", { geometryRevision: this.geometryRevision, source });
+			}
+			return;
+		}
 		const height = this.bodyHeight();
 		const buf = term.buffer.active;
 		const start = Math.max(0, Math.min(this.viewportTop ?? this.liveBottomViewportTop(height), Math.max(0, buf.length - height)));
@@ -1691,6 +1764,14 @@ export class PtyAttachComponent implements Component {
 		if (!this.modernCommittedMode()) return;
 		const proofStatus = this.classifyLatestProof();
 		if (this.parserWritesInFlight > 0) return;
+		// Issue #312 C4: under a pending resize intent the commit gate holds the
+		// view empty by design, so the intent is the accurate wait reason —
+		// report it before the view-missing check. The #288 D2 prefix mirrors the
+		// policy's wait() helper once the deadline state has expired.
+		if (this.frameWitnessAvailable && this.resizeIntentRequired && !this.resizeIntentSatisfied) {
+			this.notReadyReason = this.deadlineState === "expired" ? "deadline-expired:resize-intent" : "resize-intent";
+			return;
+		}
 		if (this.committedView === null) {
 			this.notReadyReason = "committed-view-missing";
 			return;
@@ -2585,6 +2666,19 @@ export class PtyAttachComponent implements Component {
 		this.resizeIntentId = this.geometryRevision;
 		this.resizeIntentRequired = true;
 		this.resizeIntentSatisfied = false;
+		// Issue #312 C4: every new intent re-closes the commit gate and starts a
+		// fresh degraded deadline — the attach budget is a per-view fact and must
+		// not let later resizes bypass the gate.
+		this.commitOnOpenPending = false;
+		this.commitGateDeadlineElapsed = false;
+		this.commitGateBlockedEmitted = false;
+		if (this.commitGateDeadlineTimer !== null) this.clock.clear(this.commitGateDeadlineTimer);
+		this.commitGateDeadlineTimer = this.clock.schedule(() => {
+			this.commitGateDeadlineTimer = null;
+			if (this.closed) return;
+			this.commitGateDeadlineElapsed = true;
+			if (this.term !== null) this.maybeCommitOnOpen(this.term, this.parserEpoch);
+		}, ATTACH_RECOVERY_BUDGET_MS);
 		this.resizeIntentProofSeq = null;
 		this.committedView = null;
 		this.recoveryView = null;
@@ -2979,6 +3073,7 @@ export class PtyAttachComponent implements Component {
 			);
 			this.resizeIntentSatisfied = evidence.satisfied;
 			this.resizeIntentProofSeq = evidence.proofSeq;
+			if (this.resizeIntentSatisfied) this.noteCommitGateOpened();
 			if (snap.viewProof !== undefined) {
 				this.latestViewProof = snap.viewProof;
 				this.viewProofIdentity = (snap.viewProof as { status?: string } | null)?.status === "covered" ? this.currentViewIdentity() : null;
@@ -3058,6 +3153,7 @@ export class PtyAttachComponent implements Component {
 					if (evidence.satisfied) {
 						this.resizeIntentSatisfied = true;
 						this.resizeIntentProofSeq = evidence.proofSeq;
+						this.noteCommitGateOpened();
 					}
 				}
 				this.evaluateAttachReady();
@@ -3236,6 +3332,7 @@ export class PtyAttachComponent implements Component {
 				this.deferAttachSettle();
 				this.outputRenderScheduler.request();
 				this.evaluateAttachReady();
+				this.maybeCommitOnOpen(term, parserEpoch);
 			});
 		} catch {
 			if (this.parserEpoch === parserEpoch && this.parserWritesInFlight > 0) this.parserWritesInFlight -= 1;

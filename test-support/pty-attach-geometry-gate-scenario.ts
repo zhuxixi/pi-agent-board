@@ -215,6 +215,7 @@ function readout(h: Harness, step: Record<string, any>): Record<string, unknown>
 		commitOnOpenPending: c.commitOnOpenPending === true,
 		commitGateDeadlineElapsed: c.commitGateDeadlineElapsed === true,
 		budgetElapsed: c.budgetElapsed === true,
+		usesCommittedProjection: c.usesCommittedProjection() === true,
 		hydrateOverflowSkip: c.hydrateOverflowSkip === true,
 		hydrateOverflowResyncs: c.hydrateOverflowResyncs,
 		resyncs: h.resyncs.slice(),
