@@ -13,7 +13,10 @@ function runTargetFile() {
 	// stdout), so it must be scrubbed to measure the real target file.
 	const { NODE_TEST_CONTEXT, ...parentEnv } = process.env;
 	return new Promise((resolve, reject) => {
-		const child = spawn(process.execPath, ["--test", "--test-reporter=tap", TARGET], {
+		// --test-name-pattern must precede TARGET: node drops args after the first
+		// positional path in --test mode, so a trailing pattern would be silently ignored
+		// and the whole 29-case file would run behind the A7 structural assertion below.
+		const child = spawn(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern", "internal marker failure", TARGET], {
 			cwd: PACKAGE_ROOT,
 			env: parentEnv,
 			stdio: ["ignore", "pipe", "pipe"],
@@ -27,17 +30,19 @@ function runTargetFile() {
 	});
 }
 
-test("A7: TAP runs owned and skips only legacy with the issue reason", { timeout: 240_000 }, async () => { // budget: spawns the whole 29-case file; 4 min = 5.3x the 45.08s local measurement
+test("A7: TAP runs owned and skips only legacy with the issue reason", { timeout: 240_000 }, async () => { // budget: the pattern narrows the spawn to the 2 marker-failure cases, but a misordered pattern silently runs the whole 29-case file (45.08s local); 4 min keeps that failure observable instead of a timeout
 	const result = await runTargetFile();
 	assert.equal(result.signal, null, result.stderr);
 	assert.equal(result.code, 0, `target file failed\n${result.stdout}\n${result.stderr}`);
 	const rows = result.stdout
 		.split(/\r?\n/)
-		// TAP prints a `# Subtest:` header before each result line; both contain the case
-		// name, so only `ok`/`not ok` rows may be parsed as the case's actual outcome.
-		.filter((line) => /^(?:not )?ok \d+ - /.test(line) && line.includes(CASE_NAME));
-	const owned = rows.find((line) => line.includes("(owned main)"));
-	const legacy = rows.find((line) => line.includes("(legacy main)"));
+		// TAP prints a `# Subtest:` header before each result line; the header carries
+		// the case name too, so only `ok`/`not ok` rows may be parsed as a case's outcome.
+		.filter((line) => /^(?:not )?ok \d+ - /.test(line));
+	// Forward pattern must have filtered: only the two marker-failure rows are results.
+	assert.equal(rows.length, 2, `pattern did not narrow the run\n${result.stdout}`);
+	const owned = rows.find((line) => line.includes(CASE_NAME) && line.includes("(owned main)"));
+	const legacy = rows.find((line) => line.includes(CASE_NAME) && line.includes("(legacy main)"));
 	assert.ok(owned, `owned TAP row missing\n${result.stdout}`);
 	assert.match(owned, /^ok \d+ - /);
 	assert.doesNotMatch(owned, /# SKIP/i);

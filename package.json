@@ -54,6 +54,8 @@
 		"postinstall": "node scripts/patch-vulns.mjs",
 		"typecheck": "tsc --noEmit",
 		"test": "node scripts/run-tests.mjs",
+		"test:unit": "node scripts/run-tests.mjs --phase=unit",
+		"test:process": "node scripts/run-tests.mjs --phase=process",
 		"test:coverage": "c8 node scripts/run-tests.mjs",
 		"test:perf": "node scripts/run-perf-gate.mjs",
 		"pack:dry": "npm pack --dry-run",

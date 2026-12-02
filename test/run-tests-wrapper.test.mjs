@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { main, parseProcessList, runSuite, selectOrphanCoordinators } from "../scripts/run-tests.mjs";
+import { main, parseProcessList, runPhases, runSuite, selectOrphanCoordinators } from "../scripts/run-tests.mjs";
 
 // --- A5: pure process parsing and coordinator selection (issue #241 §3.3) ---
 
@@ -275,4 +275,34 @@ test("A6 import safety: importing twice is inert and resolves the same namespace
 	assert.equal(first.parseProcessList, parseProcessList);
 	assert.equal(first.selectOrphanCoordinators, selectOrphanCoordinators);
 	assert.equal(first.runSuite, runSuite);
+});
+
+test("A6: runPhases runs both phases in order and aggregates failures", async () => {
+	const calls = [];
+	const logs = [];
+	const result = await runPhases({
+		nodeVersion: "24.0.0",
+		phases: [{ name: "unit", files: ["test/a.test.mjs"] }, { name: "process", files: ["test/b.test.mjs"] }],
+		spawnPhase: async (args) => { calls.push(args); return { code: args.includes("test/b.test.mjs") ? 1 : 0, stdout: "# pass 5\n", stderr: "" }; },
+		log: (line) => logs.push(line),
+	});
+	assert.equal(result.exitCode, 1);
+	assert.deepEqual(calls[0], ["--test", "test/a.test.mjs"]);
+	assert.deepEqual(calls[1], ["--test", "--test-concurrency=1", "test/b.test.mjs"]);
+	assert.ok(logs.some((l) => l.includes("== unit phase")), "unit header");
+	assert.ok(logs.some((l) => l.includes("== process phase")), "process header");
+	assert.ok(logs.includes("# pass 5"), "child output is forwarded verbatim");
+});
+
+test("A6: an old Node degrades with exactly one warning and no flag", async () => {
+	const logs = [];
+	const calls = [];
+	await runPhases({
+		nodeVersion: "20.19.0",
+		phases: [{ name: "process", files: ["test/b.test.mjs"] }],
+		spawnPhase: async (args) => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; },
+		log: (line) => logs.push(line),
+	});
+	assert.deepEqual(calls[0], ["--test", "test/b.test.mjs"]);
+	assert.equal(logs.filter((l) => l.includes("no --test-concurrency")).length, 1);
 });
