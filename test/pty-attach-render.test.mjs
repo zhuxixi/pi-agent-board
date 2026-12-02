@@ -4,12 +4,15 @@ import xtermHeadless from "@xterm/headless";
 // @xterm/headless is CommonJS; named import from ESM fails, so destructure.
 const { Terminal } = /** @type {any} */ (xtermHeadless);
 import {
+	HYDRATE_OVERFLOW_RESYNC_CAP,
 	createAttachOutputRenderScheduler,
 	detectCursorDesync,
 	isPtyCursorHidden,
 	nextAttachRender,
+	parserGeometryForHydrate,
 	projectPtyCursor,
 	resizeIntentEvidenceFromRecords,
+	shouldCommitCommittedView,
 	shouldScheduleAttachRenderForMessage,
 } from "../src/core/pty-attach-render.mjs";
 
@@ -203,4 +206,38 @@ test("A1a: anything short of a full match fails closed", () => {
 		assert.deepEqual(resizeIntentEvidenceFromRecords(INTENT, records), { satisfied: false, proofSeq: null }, `records=${JSON.stringify(records)}`);
 	}
 	assert.deepEqual(resizeIntentEvidenceFromRecords(null, [MATCH(2)]), { satisfied: false, proofSeq: null });
+});
+
+test("parserGeometryForHydrate hydrates at the begin geometry and resizes to the target when they differ", () => {
+	assert.deepEqual(parserGeometryForHydrate({ cols: 157, rows: 40 }, { cols: 157, rows: 38 }), {
+		hydrate: { cols: 157, rows: 40 },
+		resizeTo: { cols: 157, rows: 38 },
+	});
+	assert.deepEqual(parserGeometryForHydrate({ cols: 157, rows: 38 }, { cols: 157, rows: 38 }), {
+		hydrate: { cols: 157, rows: 38 },
+		resizeTo: null,
+	});
+});
+
+test("parserGeometryForHydrate falls back to the target for an absent or invalid begin", () => {
+	for (const begin of [null, undefined, {}, { cols: 157 }, { cols: 0, rows: 38 }, { cols: 157.5, rows: 38 }, { cols: "157", rows: 38 }]) {
+		assert.deepEqual(parserGeometryForHydrate(begin, { cols: 156, rows: 38 }), {
+			hydrate: { cols: 156, rows: 38 },
+			resizeTo: null,
+		}, `begin=${JSON.stringify(begin)}`);
+	}
+});
+
+test("shouldCommitCommittedView blocks only while an applicable intent is pending", () => {
+	const closed = { gateApplies: true, resizeIntentRequired: true, resizeIntentSatisfied: false, gateOverride: false };
+	assert.equal(shouldCommitCommittedView(closed), false);
+	assert.equal(shouldCommitCommittedView({ ...closed, resizeIntentSatisfied: true }), true);
+	assert.equal(shouldCommitCommittedView({ ...closed, resizeIntentRequired: false }), true);
+	assert.equal(shouldCommitCommittedView({ ...closed, gateOverride: true }), true);
+	assert.equal(shouldCommitCommittedView({ ...closed, gateApplies: false }), true);
+	assert.equal(shouldCommitCommittedView({ gateApplies: false, resizeIntentRequired: true, resizeIntentSatisfied: false, gateOverride: false }), true);
+});
+
+test("HYDRATE_OVERFLOW_RESYNC_CAP is one resync per connection", () => {
+	assert.equal(HYDRATE_OVERFLOW_RESYNC_CAP, 1);
 });

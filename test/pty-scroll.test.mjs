@@ -3,6 +3,7 @@ import test from "node:test";
 import {
 	encodeWheelReport,
 	historyFloorAfterHydrate,
+	hydrateOverflowed,
 	isFullscreenSelectionEnd,
 	mouseWheelDirection,
 	parseMouseEvent,
@@ -443,6 +444,26 @@ test("scrollViewportTop snaps a below-floor viewport up to the floor without con
 	// must settle onto the floor instead of scrolling the pseudo history in between.
 	assert.deepEqual(scrollViewportTop(3, 27, 1, 27), { viewportTop: null, changed: false });
 	assert.deepEqual(scrollViewportTop(3, 27, 1, 10), { viewportTop: 10, changed: false });
+});
+
+test("hydrateOverflowed is true only when hydration manufactured rows", () => {
+	assert.equal(hydrateOverflowed(27, 0), true);
+	assert.equal(hydrateOverflowed(127, 100), true);
+	assert.equal(hydrateOverflowed(10, 10), false);
+	assert.equal(hydrateOverflowed(5, 10), false);
+	assert.equal(hydrateOverflowed(0, 0), false);
+	assert.equal(hydrateOverflowed(0, undefined), false);
+	assert.equal(hydrateOverflowed(3, undefined), true);
+	assert.equal(hydrateOverflowed(Number.NaN, 4), false);
+});
+
+test("historyFloorAfterHydrate agrees with hydrateOverflowed on every case", () => {
+	for (const [baseY, scrollbackLines] of [[27, 0], [127, 100], [10, 10], [5, 10], [0, 0], [3, undefined], [Number.NaN, 4], [-1, 0]]) {
+		const overflowed = hydrateOverflowed(baseY, scrollbackLines);
+		const floor = historyFloorAfterHydrate(baseY, scrollbackLines);
+		if (overflowed) assert.equal(floor, Math.max(0, Math.floor(baseY)), `baseY=${baseY} scrollback=${scrollbackLines}`);
+		else assert.equal(floor, 0, `baseY=${baseY} scrollback=${scrollbackLines}`);
+	}
 });
 
 test("fullscreenMouseEnableSequence mirrors pi-tui's multiplexer split", () => {

@@ -141,6 +141,14 @@ function simulateConnect(c: any): void {
 	c.connected = true;
 	c.everConnected = true;
 	c.connectionToken += 1;
+	// Issue #312: mirror the connect handler — the old connection's pending
+	// commit-on-open and per-intent deadline no longer apply.
+	c.commitOnOpenPending = false;
+	if (c.commitGateDeadlineTimer !== null) {
+		c.clock.clear(c.commitGateDeadlineTimer);
+		c.commitGateDeadlineTimer = null;
+	}
+	c.commitGateDeadlineElapsed = false;
 	c.committedView = null;
 	// View layer (I6): the old connection's proof facts are invalidated with
 	// its view; only the new connection's snapshot/records rebuild them.
@@ -252,8 +260,12 @@ async function applySnapshot(h: Harness, step: Record<string, any>, state: Scena
 	state.lastSeq = nextSeq - 1;
 	// Hydration is asynchronous (xterm parses on its own tick); wait for the
 	// committed view — unless writes are held, which parks the write callback.
+	// Issue #312 C4: a pending resize intent gates the commit, so a snapshot
+	// taken under an unsatisfied intent never produces one — accept a fully
+	// drained hydration (the frame parsed; the gate holds the publish) too.
 	await waitFor(
-		() => c.committedView !== null || state.held.length > 0 || (step.empty === true && c.protocolBaselineState === "valid-empty"),
+		() => c.committedView !== null || state.held.length > 0 || (step.empty === true && c.protocolBaselineState === "valid-empty") ||
+			(c.localHydrationState === "complete" && c.parserWritesInFlight === 0),
 		"snapshot hydration",
 	);
 	await settleTicks();

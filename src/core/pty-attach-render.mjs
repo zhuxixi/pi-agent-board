@@ -178,6 +178,44 @@ export function resizeIntentEvidenceFromRecords(intent, records) {
 	return best === null ? { satisfied: false, proofSeq: null } : { satisfied: true, proofSeq: best };
 }
 
+/** Issue #312: at most this many `hydrate-overflow` resyncs per connection. */
+export const HYDRATE_OVERFLOW_RESYNC_CAP = 1;
+
+/**
+ * Issue #312: which geometry to hydrate a snapshot frame at, and whether the
+ * parser must then be resized to the component target. `begin` is the geometry
+ * advertised by snapshot_begin — the geometry the frame was synthesized for;
+ * absent or non-positive-integer values fall back to the target (older
+ * runners). Pure by contract.
+ * @param {{ cols?: unknown, rows?: unknown } | null | undefined} begin
+ * @param {{ cols: number, rows: number }} target
+ * @returns {{ hydrate: { cols: number, rows: number }, resizeTo: { cols: number, rows: number } | null }}
+ */
+export function parserGeometryForHydrate(begin, target) {
+	const positiveInt = (value) => Number.isInteger(value) && value > 0;
+	const hydrate =
+		begin !== null && typeof begin === "object" && positiveInt(begin.cols) && positiveInt(begin.rows)
+			? { cols: begin.cols, rows: begin.rows }
+			: { cols: target.cols, rows: target.rows };
+	const resizeTo = hydrate.cols !== target.cols || hydrate.rows !== target.rows ? { cols: target.cols, rows: target.rows } : null;
+	return { hydrate, resizeTo };
+}
+
+/**
+ * Issue #312: may the committed view be published from the local buffer now?
+ * `gateApplies` is whether proof records can still arrive on this baseline
+ * (frame-witness capability present): a latched session after capability loss
+ * must not be frozen by a gate whose F can never come. Pure by contract.
+ * @param {{ gateApplies: boolean, resizeIntentRequired: boolean, resizeIntentSatisfied: boolean, gateOverride: boolean }} facts
+ * @returns {boolean}
+ */
+export function shouldCommitCommittedView(facts) {
+	if (facts.gateApplies !== true) return true;
+	if (facts.gateOverride === true) return true;
+	if (facts.resizeIntentRequired !== true) return true;
+	return facts.resizeIntentSatisfied === true;
+}
+
 /**
  * Pure §4 presentation decision. It consumes only immutable facts — no clock,
  * timer, terminal or I/O. `deadlineState:"expired"` can only change a WAIT
