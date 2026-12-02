@@ -380,6 +380,23 @@ export function encodeWheelReport(direction, { col, row, alt = false } = {}) {
 }
 
 /**
+ * Issue #312: did hydrating a frame manufacture rows? `baseYAfter` is the
+ * buffer's baseY once the frame parsed; anything above the runner-vouched
+ * `scrollbackLines` is a row the hydration itself pushed into scrollback (a
+ * frame that wrapped or scrolled). Unvalidated input degrades to "no
+ * vouched scrollback", never NaN. Pure by contract.
+ *
+ * @param {number} baseYAfter
+ * @param {number|undefined} scrollbackLines
+ * @returns {boolean}
+ */
+export function hydrateOverflowed(baseYAfter, scrollbackLines) {
+	const safeBase = Number.isFinite(baseYAfter) ? Math.max(0, Math.floor(baseYAfter)) : 0;
+	const safeScrollback = Number.isFinite(scrollbackLines) ? Math.max(0, Math.floor(scrollbackLines)) : 0;
+	return safeBase > safeScrollback;
+}
+
+/**
  * Issue #205: history floor left behind by snapshot hydration.
  *
  * Hydrating a frame taller than the local terminal scrolls its top rows into the
@@ -399,13 +416,12 @@ export function encodeWheelReport(direction, { col, row, alt = false } = {}) {
  */
 export function historyFloorAfterHydrate(baseYAfter, scrollbackLines) {
 	const safeBase = Number.isFinite(baseYAfter) ? Math.max(0, Math.floor(baseYAfter)) : 0;
-	const safeScrollback = Number.isFinite(scrollbackLines) ? Math.max(0, Math.floor(scrollbackLines)) : 0;
 	// Issue #205: the frame writes genuine scrollback rows first and viewport rows after
 	// them, so hydration that overflows puts the manufactured rows BETWEEN the genuine
 	// history and the viewport — any local scroll necessarily traverses them. Disable
 	// local history for that case rather than sacrificing the oldest genuine rows.
 	// No overflow means every row above the viewport is real history.
-	return safeBase > safeScrollback ? safeBase : 0;
+	return hydrateOverflowed(baseYAfter, scrollbackLines) ? safeBase : 0;
 }
 
 /**
