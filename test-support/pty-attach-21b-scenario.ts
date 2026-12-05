@@ -651,11 +651,11 @@ async function openTrial(options: TrialOptions): Promise<{ trial: Trial; dims: A
 	attachParser();
 	const parserTimer = setInterval(attachParser, 5);
 	parserTimer.unref?.();
-	const replaceTarget = component as unknown as { replaceParser?: () => boolean };
+	const replaceTarget = component as unknown as { replaceParser?: (geometry?: { cols: number; rows: number }) => boolean };
 	const originalReplace = replaceTarget.replaceParser;
 	if (typeof originalReplace === "function") {
-		replaceTarget.replaceParser = function (this: unknown) {
-			const replaced = originalReplace.call(this);
+		replaceTarget.replaceParser = function (this: unknown, geometry?: { cols: number; rows: number }) {
+			const replaced = originalReplace.call(this, geometry);
 			if (replaced) attachParser();
 			return replaced;
 		};
