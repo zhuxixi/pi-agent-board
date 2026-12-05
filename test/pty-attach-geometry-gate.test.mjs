@@ -592,6 +592,46 @@ test("A4: a post-settle external overflow shows only the eligible prior view, th
 	assert.ok(byLabel["witness-loss"].render.header.includes("Recovering terminal snapshot…"), byLabel["witness-loss"].render.header);
 });
 
+test("A4: a late witness enable cannot reset a spent hard deadline on an overflowed parser", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "overflowed" },
+			{ op: "status", witness: false, label: "lost" },
+			{ op: "advance", ms: 2600, label: "hard" },
+			{ op: "status", witness: true, label: "re-enabled", render: true },
+		],
+	});
+	assert.equal(byLabel.overflowed.hydrateOverflowSkip, true);
+	assert.ok(byLabel["re-enabled"].render.header.includes("Terminal snapshot recovery failed"), byLabel["re-enabled"].render.header);
+});
+
+test("A4: a fresh post-settle overflow with a pending retry is not failed by a spent initial deadline", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			// First overflow keeps the initial attach pending past the hard
+			// deadline (no committed view), then the clean retry settles late.
+			{ op: "snapshot", raw: overflowingFrame, label: "first-overflow" },
+			{ op: "advance", ms: 2600, label: "hard" },
+			{ op: "snapshot", raw: cleanFrame, label: "settled" },
+			// A reconnect resets the per-connection overflow-resync budget, so the
+			// fresh post-settle overflow below is its connection's first overflow.
+			{ op: "reconnect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "overflowed", render: true },
+		],
+	});
+	assert.equal(byLabel.settled.attaching, false, "the clean retry settles the late attach");
+	assert.equal(byLabel.overflowed.hydrateOverflowSkip, true);
+	assert.equal(byLabel.overflowed.hydrateOverflowCapped, false, "the fresh connection's first overflow is still recoverable");
+	assert.ok(byLabel.overflowed.render.header.includes("Recovering terminal snapshot…"), byLabel.overflowed.render.header);
+	assert.equal(byLabel.overflowed.render.header.includes("Terminal snapshot recovery failed"), false, byLabel.overflowed.render.header);
+});
+
 test("A5: a healthy externally owned buffer keeps the raw live projection", () => {
 	const { byLabel } = readouts({
 		terminal: { cols: 175, rows: 38 },

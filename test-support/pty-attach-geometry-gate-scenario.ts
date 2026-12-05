@@ -121,7 +121,9 @@ function simulateConnect(c: any): void {
 	c.everConnected = true;
 	c.connectionToken += 1;
 	// Issue #312: mirror the connect handler — the old connection's pending
-	// commit-on-open and per-intent deadline no longer apply.
+	// commit-on-open, per-intent deadline and overflow-resync budget no longer
+	// apply (a fresh connection can request one hydrate-overflow resync again).
+	c.hydrateOverflowResyncs = 0;
 	c.commitOnOpenPending = false;
 	if (c.commitGateDeadlineTimer !== null) {
 		c.clock.clear(c.commitGateDeadlineTimer);
@@ -315,6 +317,8 @@ function readout(h: Harness, step: Record<string, any>): Record<string, unknown>
 		commitOnOpenPending: c.commitOnOpenPending === true,
 		commitGateDeadlineElapsed: c.commitGateDeadlineElapsed === true,
 		budgetElapsed: c.budgetElapsed === true,
+		deadlineState: c.deadlineState,
+		initialAttachHardDeadlineExpired: c.initialAttachHardDeadlineExpired === true,
 		usesCommittedProjection: c.usesCommittedProjection() === true,
 		externalOutputActive: c.externalOutputActive === true,
 		emptyResetPending: c.emptyResetPending === true,

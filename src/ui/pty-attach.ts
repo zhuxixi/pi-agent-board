@@ -505,6 +505,10 @@ export class PtyAttachComponent implements Component {
 	 *  overflowed too), so no further recovery is queued for it. Reset on
 	 *  replacement. */
 	private hydrateOverflowCapped = false;
+	/** Issue #316: the initial attach's hard deadline expired. A stable fact set
+	 *  once by handleAttachHardTimeout and never rewritten by hello/status or a
+	 *  later settle, so the recovery status cannot misread mutable readiness. */
+	private initialAttachHardDeadlineExpired = false;
 	/** Issue #312: hydrate-overflow resyncs issued on the current connection. */
 	private hydrateOverflowResyncs = 0;
 	/** Issue #312: the resize intent opened while no committed view existed;
@@ -984,11 +988,19 @@ export class PtyAttachComponent implements Component {
 		return `Starting the session host… ${elapsedSeconds}s`;
 	}
 
+	/** Issue #316: whether recovery is beyond the single automatic retry. A capped
+	 *  parser always is; otherwise the initial attach's hard deadline contributes
+	 *  only while that attach is still pending, using a stable fact that a later
+	 *  hello/status or settle cannot rewrite. */
+	private hydrateOverflowRecoveryFailed(): boolean {
+		return this.hydrateOverflowCapped || (this.attaching && this.initialAttachHardDeadlineExpired);
+	}
+
 	/** Issue #316: the header status for an overflowed parser. Derived from the
 	 *  overflow facts only, so a later hello/status cannot overwrite it. */
 	private hydrateOverflowStatus(): string | null {
 		if (!this.showHydrateOverflowRecovery()) return null;
-		return this.hydrateOverflowCapped || this.deadlineState === "expired"
+		return this.hydrateOverflowRecoveryFailed()
 			? "Terminal snapshot recovery failed"
 			: "Recovering terminal snapshot…";
 	}
@@ -996,7 +1008,7 @@ export class PtyAttachComponent implements Component {
 	/** Issue #316: the in-body recovery surface — a pending retry or a capped
 	 *  overflow, both with the existing detach chord as the way to reattach. */
 	private renderHydrateOverflowRecovery(height: number, width: number): string[] {
-		const failed = this.hydrateOverflowCapped || this.deadlineState === "expired";
+		const failed = this.hydrateOverflowRecoveryFailed();
 		const title = failed ? "Terminal snapshot recovery failed" : "Recovering terminal snapshot…";
 		const detail = failed ? "Reopen the session to reload the snapshot." : "Waiting for a fresh snapshot…";
 		const out: string[] = [];
@@ -1460,6 +1472,10 @@ export class PtyAttachComponent implements Component {
 			return;
 		}
 		this.deadlineState = "expired";
+		// Issue #316: a stable hard-deadline fact for the recovery status — the
+		// mutable deadlineState can be rewritten by a late witness enable, but the
+		// recovery copy must keep reporting a spent initial deadline.
+		this.initialAttachHardDeadlineExpired = true;
 		this.notReadyReason = this.attachMode === "protocol" ? "deadline-expired:waiting-for-complete-frame" : "deadline-expired:mode-undecided";
 		this.publishabilityState = "unknown";
 		// Issue #288 D2: the cap expiry is the second wait phase — recorded after
@@ -3448,12 +3464,13 @@ export class PtyAttachComponent implements Component {
 				const resizeTo = this.hydrateResizeTo;
 				this.hydrateResizeTo = null;
 				if (hydrateOverflowed(term.buffer.active.baseY, opts.scrollbackLines)) {
-					// Issue #312 C3: the frame did not fit even at its own geometry —
+					// Issue #316: the frame did not fit even at its own geometry —
 					// begin sizes were absent (fallback to target) or upstream is
 					// wrong. No resize on a wrapped hydrate; the floor still follows
 					// the #205 overflow rule so manufactured rows are never
 					// wheel-scrollable. Never publish the manufactured rows; ask once
-					// for a fresh snapshot, then hold the commit until the gate override.
+					// for a fresh snapshot, then keep this parser's commit skipped
+					// until a successful replacement installs a fresh parser.
 					this.historyFloor = historyFloorAfterHydrate(term.buffer.active.baseY, opts.scrollbackLines);
 					this.handleHydrateOverflow(term, opts.scrollbackLines);
 				} else {
