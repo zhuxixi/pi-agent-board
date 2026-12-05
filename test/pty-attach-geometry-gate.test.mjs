@@ -20,6 +20,25 @@ function readouts(program) {
 	return { byLabel, budgetMs: parsed.budgetMs };
 }
 
+/** Issue #316 A1 fixture: body 175×36, outer terminal height 38. One extra cell
+ *  in the last row scrolls the frame one row locally (baseY=1) and overflows. */
+const fixtureRows = Array.from({ length: 36 }, (_, i) =>
+	(i === 33 ? "Working…" : `row${i + 1}`).padEnd(175));
+const snapshot = (lines) => `\x1b[?2026h\x1b[2J\x1b[1;1H${lines.join("\r\n")}\x1b[?2026l`;
+const overflowingFrame = snapshot([...fixtureRows.slice(0, -1), fixtureRows.at(-1) + "X"]);
+const cleanFrame = snapshot(fixtureRows);
+const repaint = "\x1b[34;1H\x1b[2KWorking…";
+
+/** Marker frames for the post-settle external-ownership case (A4c). */
+function markerFrame(marker) {
+	const rows = Array.from({ length: 36 }, (_, i) => (i === 33 ? marker : `row${i + 1}`).padEnd(175));
+	return snapshot(rows);
+}
+function overflowingMarkerFrame(marker) {
+	const rows = Array.from({ length: 36 }, (_, i) => (i === 33 ? marker : `row${i + 1}`).padEnd(175));
+	return snapshot([...rows.slice(0, -1), rows.at(-1) + "X"]);
+}
+
 test("A10: a same-geometry attach hydrates, commits, and emits no resize, no resync, no gate", () => {
 	const { byLabel } = readouts({
 		terminal: { cols: 157, rows: 40 },
@@ -84,31 +103,145 @@ test("A6: a frame wider than its advertised begin geometry skips the commit and 
 	assert.ok(overflowed.diagnostics.includes("hydrate_overflow"), overflowed.diagnostics.join(","));
 });
 
-test("A7: a second overflow does not resync again; the deadline override lets the degraded commit through", () => {
-	// budgetMs is read from a trivial probe run first: it is needed to build
-	// the program (the advance step), so it cannot come from the same run.
-	const { budgetMs } = readouts({ terminal: { cols: 156, rows: 40 }, steps: [{ op: "noop" }] });
+test("A1: a capped overflow never publishes, at the budget or after a differential repaint", () => {
+	const { budgetMs } = readouts({ terminal: { cols: 175, rows: 38 }, steps: [{ op: "noop" }] });
 	const { byLabel } = readouts({
-		terminal: { cols: 156, rows: 40 },
+		terminal: { cols: 175, rows: 38 },
 		steps: [
 			{ op: "hello", witness: true },
 			{ op: "connect" },
-			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
-			{ op: "noop", label: "first" },
-			// The client is "resyncing" after requestResync: a fresh begin is accepted.
-			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
-			{ op: "noop", label: "second" },
-			{ op: "advance", ms: budgetMs + 50 },
-			{ op: "output", width: 157, text: "Working…" },
-			{ op: "noop", label: "degraded" },
+			{ op: "snapshot", raw: overflowingFrame, label: "first" },
+			{ op: "snapshot", raw: overflowingFrame, label: "capped" },
+			{ op: "advance", ms: budgetMs + 50, label: "budget", render: true },
+			{ op: "output", raw: repaint, label: "repainted", render: true },
 		],
 	});
+	// Both overflows are observed, with one resync and the cap diagnostic.
 	assert.deepEqual(byLabel.first.resyncs, ["hydrate-overflow"]);
-	assert.deepEqual(byLabel.second.resyncs, ["hydrate-overflow"], "no second resync");
-	assert.ok(byLabel.second.diagnostics.includes("hydrate_overflow_capped"), byLabel.second.diagnostics.join(","));
-	assert.equal(byLabel.second.committed, null, "still nothing published before the override");
-	assert.equal(byLabel.degraded.budgetElapsed, true);
-	assert.notEqual(byLabel.degraded.committed, null, "the degraded path publishes after the budget");
+	assert.equal(byLabel.first.hydrateOverflowSkip, true);
+	assert.ok(byLabel.first.diagnostics.includes("hydrate_overflow"), byLabel.first.diagnostics.join(","));
+	assert.deepEqual(byLabel.capped.resyncs, ["hydrate-overflow"], "no second resync");
+	assert.equal(byLabel.capped.hydrateOverflowResyncs, 1, "the per-connection resync cap stays at one");
+	assert.ok(byLabel.capped.diagnostics.includes("hydrate_overflow_capped"), byLabel.capped.diagnostics.join(","));
+	// The budget elapses but funds no commit, and the same-geometry differential
+	// repaint commits nothing either (the old code committed two Working… rows).
+	assert.equal(byLabel.budget.budgetElapsed, true);
+	assert.equal(
+		byLabel.repainted.committed,
+		null,
+		`differential repaint must not publish; old code published ${byLabel.repainted.workingRows} Working… rows with contentKind ${byLabel.repainted.committed?.contentKind ?? "none"}`,
+	);
+	assert.equal(
+		byLabel.budget.committed,
+		null,
+		`budget must not publish; old code published ${byLabel.budget.workingRows} Working… rows with contentKind ${byLabel.budget.committed?.contentKind ?? "none"}`,
+	);
+	for (const label of ["budget", "repainted"]) {
+		const render = byLabel[label].render;
+		assert.equal(render.body.some((line) => line.includes("Working…")), false, `${label}: no rejected buffer row may be painted`);
+		assert.ok(render.header.includes("Terminal snapshot recovery failed"), `${label} header: ${render.header}`);
+		assert.ok(render.body.some((line) => line.includes("detach")), `${label}: detach guidance must be visible`);
+	}
+});
+
+test("A2: a resize deadline on an overflowed parser never commits or opens the gate", () => {
+	const { budgetMs } = readouts({ terminal: { cols: 175, rows: 38 }, steps: [{ op: "noop" }] });
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "overflowed" },
+			{ op: "geometry", cols: 174, rows: 36, label: "resized" },
+			{ op: "advance", ms: budgetMs + 50, label: "deadline" },
+		],
+	});
+	assert.equal(byLabel.overflowed.hydrateOverflowSkip, true);
+	assert.equal(byLabel.resized.resizeIntentRequired, true);
+	assert.equal(byLabel.resized.hydrateOverflowSkip, true, "a local resize never clears the overflow flag");
+	assert.equal(byLabel.deadline.commitGateDeadlineElapsed, true, "the per-intent deadline still records expiry");
+	assert.equal(byLabel.deadline.committed, null, "the deadline must not publish the flagged parser");
+	assert.equal(byLabel.deadline.diagnostics.includes("commit_gate_open"), false, byLabel.deadline.diagnostics.join(","));
+});
+
+test("A2: a matching F after frame bytes on an overflowed parser satisfies the intent but never opens the gate", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "overflowed" },
+			{ op: "geometry", cols: 174, rows: 36, label: "resized" },
+			{ op: "output", width: 174, rows: 36, text: "Working…", label: "frame-drained" },
+			{ op: "record", marker: "F", label: "f-arrived" },
+		],
+	});
+	assert.equal(byLabel["f-arrived"].resizeIntentSatisfied, true, "the F still proves the resize intent");
+	assert.equal(byLabel["f-arrived"].commitOnOpenPending, false);
+	assert.equal(byLabel["f-arrived"].committed, null, "the flagged parser never publishes");
+	assert.equal(byLabel["f-arrived"].diagnostics.includes("commit_gate_open"), false, byLabel["f-arrived"].diagnostics.join(","));
+});
+
+test("A3: a clean first retry installs a fresh parser and commits one Working… row", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "overflowed" },
+			{ op: "snapshot", raw: cleanFrame, label: "recovered" },
+		],
+	});
+	assert.deepEqual(byLabel.overflowed.resyncs, ["hydrate-overflow"]);
+	assert.equal(byLabel.overflowed.hydrateOverflowSkip, true);
+	assert.equal(byLabel.overflowed.committed, null);
+	assert.equal(byLabel.recovered.parserEpoch, byLabel.overflowed.parserEpoch + 1, "the retry installs a fresh parser");
+	assert.equal(byLabel.recovered.hydrateOverflowSkip, false, "a successful replacement clears the overflow flag");
+	assert.notEqual(byLabel.recovered.committed, null);
+	assert.equal(byLabel.recovered.workingRows, 1, "only the clean content commits");
+});
+
+test("A3: a clean transport resnapshot after the cap installs a fresh parser and commits", () => {
+	const { budgetMs } = readouts({ terminal: { cols: 175, rows: 38 }, steps: [{ op: "noop" }] });
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "first" },
+			{ op: "snapshot", raw: overflowingFrame, label: "capped" },
+			{ op: "advance", ms: budgetMs + 50, label: "budget" },
+			{ op: "snapshot", raw: cleanFrame, resnapshot: true, label: "recovered" },
+		],
+	});
+	assert.deepEqual(byLabel.capped.resyncs, ["hydrate-overflow"]);
+	assert.equal(byLabel.capped.hydrateOverflowResyncs, 1);
+	assert.ok(byLabel.capped.diagnostics.includes("hydrate_overflow_capped"), byLabel.capped.diagnostics.join(","));
+	assert.equal(byLabel.budget.budgetElapsed, true);
+	assert.equal(byLabel.budget.committed, null);
+	assert.equal(byLabel.recovered.parserEpoch, byLabel.capped.parserEpoch + 1);
+	assert.equal(byLabel.recovered.hydrateOverflowSkip, false);
+	assert.notEqual(byLabel.recovered.committed, null);
+	assert.equal(byLabel.recovered.workingRows, 1);
+});
+
+test("A3: an accepted empty replacement clears the overflow and a later live frame commits", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "overflowed" },
+			{ op: "snapshot", empty: true, label: "empty" },
+			{ op: "output", width: 175, rows: 36, text: "Working…", label: "live" },
+		],
+	});
+	assert.equal(byLabel.overflowed.hydrateOverflowSkip, true);
+	assert.equal(byLabel.empty.hydrateOverflowSkip, false, "the empty replacement installs a fresh parser");
+	assert.equal(byLabel.empty.emptyResetPending, true);
+	assert.equal(byLabel.empty.committed, null);
+	assert.notEqual(byLabel.live.committed, null);
+	assert.equal(byLabel.live.workingRows, 1);
 });
 
 /** The mismatch topology: target 156, child at 157. The early size-sync fires
@@ -388,24 +521,102 @@ test("reconnect-rearms-deadline: a same-geometry post-reconnect snapshot re-arms
 	assert.equal(byLabel.degraded.committed?.sourceCols, 156);
 });
 
-test("quiet-budget: the overflow-capped attach budget publishes the degraded commit with no later output", () => {
-	// A7's overflow-capped program without the final output step (budgetMs probe
-	// pattern as above).
-	const { budgetMs } = readouts({ terminal: { cols: 156, rows: 40 }, steps: [{ op: "noop" }] });
+test("A4: a capped first attach renders the failure surface, never the rejected buffer", () => {
 	const { byLabel } = readouts({
-		terminal: { cols: 156, rows: 40 },
+		terminal: { cols: 175, rows: 38 },
 		steps: [
 			{ op: "hello", witness: true },
 			{ op: "connect" },
-			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
-			{ op: "snapshot", beginCols: 156, beginRows: 38, width: 157, text: "Working…", scrollbackLines: 0 },
-			{ op: "noop", label: "capped" },
-			{ op: "advance", ms: budgetMs + 50 },
-			{ op: "noop", label: "degraded" },
+			{ op: "snapshot", raw: overflowingFrame, label: "first" },
+			{ op: "snapshot", raw: overflowingFrame, label: "capped", render: true },
 		],
 	});
-	assert.ok(byLabel.capped.diagnostics.includes("hydrate_overflow_capped"), byLabel.capped.diagnostics.join(","));
-	assert.equal(byLabel.capped.committed, null, "nothing published before the override");
-	assert.equal(byLabel.degraded.budgetElapsed, true);
-	assert.notEqual(byLabel.degraded.committed, null, "the budget override commits without waiting for later output");
+	assert.equal(byLabel.capped.committed, null);
+	assert.ok(byLabel.capped.render.header.includes("Terminal snapshot recovery failed"), byLabel.capped.render.header);
+	assert.equal(byLabel.capped.render.body.some((line) => line.includes("Working…")), false, "the rejected buffer is never painted");
+	assert.ok(byLabel.capped.render.body.some((line) => line.includes("detach")), "detach guidance is visible");
+	assert.equal(byLabel.capped.hydrateOverflowCapped, true);
+});
+
+test("A4: an unanswered first retry stays recoverable through the hard deadline", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "overflowed", render: true },
+			{ op: "advance", ms: 1000, label: "mid", render: true },
+			{ op: "advance", ms: 1600, label: "hard", render: true },
+		],
+	});
+	assert.deepEqual(byLabel.overflowed.resyncs, ["hydrate-overflow"]);
+	assert.equal(byLabel.overflowed.committed, null);
+	assert.ok(byLabel.overflowed.render.header.includes("Recovering terminal snapshot…"), byLabel.overflowed.render.header);
+	assert.ok(byLabel.mid.render.header.includes("Recovering terminal snapshot…"), byLabel.mid.render.header);
+	assert.equal(byLabel.mid.committed, null);
+	assert.ok(byLabel.hard.render.header.includes("Terminal snapshot recovery failed"), byLabel.hard.render.header);
+	assert.equal(byLabel.hard.committed, null);
+	assert.equal(byLabel.hard.render.body.some((line) => line.includes("Working…")), false);
+});
+
+test("A4: a post-settle external overflow shows only the eligible prior view, then the recovery surface", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			// Connect first so the runner hello (which carries the wire generation)
+			// arrives after the connect handler reset currentWireGeneration.
+			{ op: "connect" },
+			{ op: "hello", witness: true },
+			{ op: "snapshot", raw: markerFrame("CLEAN"), proof: "covered", label: "settled" },
+			{ op: "snapshot", raw: overflowingMarkerFrame("DIRTY"), resnapshot: true, externalOutputActive: true, label: "overflowed", render: true },
+			{ op: "geometry", cols: 174, rows: 36, label: "resized", render: true },
+			{ op: "status", witness: false, label: "witness-loss", render: true },
+		],
+	});
+	// The post-settle overflow never exposes the rejected DIRTY buffer.
+	assert.equal(byLabel.settled.committed !== null, true, "the covered proof settles the first attach");
+	assert.equal(byLabel.overflowed.hydrateOverflowSkip, true);
+	assert.equal(byLabel.overflowed.externalOutputActive, true);
+	assert.equal(byLabel.overflowed.activeViewSource, "recovery");
+	assert.equal(byLabel.overflowed.render.body.some((line) => line.includes("CLEAN")), true, "the eligible prior view appears");
+	assert.equal(byLabel.overflowed.render.body.some((line) => line.includes("DIRTY")), false, "the rejected buffer is never painted");
+	assert.equal(byLabel.overflowed.interactionRow33, "CLEAN", "interaction lookups read the prior view, not the rejected parser");
+	// A geometry change expires the prior view; the recovery surface replaces it.
+	assert.equal(byLabel.resized.recoveryViewValid, false);
+	assert.equal(byLabel.resized.render.body.some((line) => line.includes("CLEAN")), false, "the prior view expires");
+	assert.equal(byLabel.resized.render.body.some((line) => line.includes("DIRTY")), false);
+	assert.ok(byLabel.resized.render.header.includes("Recovering terminal snapshot…"), byLabel.resized.render.header);
+	// Witness loss keeps the recovery surface; the damaged parser stays hidden.
+	assert.equal(byLabel["witness-loss"].usesCommittedProjection, true);
+	assert.equal(byLabel["witness-loss"].render.body.some((line) => line.includes("DIRTY")), false);
+	assert.ok(byLabel["witness-loss"].render.header.includes("Recovering terminal snapshot…"), byLabel["witness-loss"].render.header);
+});
+
+test("A5: a healthy externally owned buffer keeps the raw live projection", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: markerFrame("LIVE"), proof: "covered", externalOutputActive: true, label: "attached", render: true },
+		],
+	});
+	assert.notEqual(byLabel.attached.committed, null, "a healthy external buffer still commits");
+	assert.equal(byLabel.attached.usesCommittedProjection, false, "external ownership keeps the raw projection");
+	assert.equal(byLabel.attached.render.body.some((line) => line.includes("LIVE")), true, "the live buffer is projected");
+});
+
+test("A5: the real raw Ctrl+\\ chord detaches from the failure view", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingFrame, label: "overflowed" },
+			{ op: "snapshot", raw: overflowingFrame, label: "capped" },
+			{ op: "input", data: "\x1c", label: "detached" },
+		],
+	});
+	assert.equal(byLabel.detached.closed, true);
+	assert.equal(byLabel.detached.detachResults.some((result) => result.action === "detached"), true, `detach result not emitted: ${JSON.stringify(byLabel.detached.detachResults)}`);
 });

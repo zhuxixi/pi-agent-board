@@ -52,7 +52,12 @@ function createHarness(clockStart: number, terminal: { cols: number; rows: numbe
 	const diagnostics: Array<Record<string, unknown>> = [];
 	const tuiTerminal = { rows: terminal.rows, cols: terminal.cols, columns: terminal.cols, write: () => {} };
 	const tui = { terminal: tuiTerminal, requestRender: () => {} };
-	const component = new PtyAttachComponent(tui as never, theme, keybindings, () => {}, {
+	// Issue #316: record the emitted lifecycle result so tests can assert that
+	// the real raw detach chord reaches done() from the recovery surface.
+	const doneResults: Array<Record<string, unknown>> = [];
+	const component = new PtyAttachComponent(tui as never, theme, keybindings, (result) => {
+		doneResults.push(result as Record<string, unknown>);
+	}, {
 		socketPath: "/no/such/geometry-gate-socket",
 		title: "geometry-gate",
 		clock: { now: clock.now, schedule: clock.schedule, clear: clock.clear },
@@ -88,7 +93,7 @@ function createHarness(clockStart: number, terminal: { cols: number; rows: numbe
 			});
 		}
 	};
-	return { clock, component, c, tuiTerminal, diagnostics, resyncs, commitsWhilePending };
+	return { clock, component, c, tuiTerminal, diagnostics, resyncs, commitsWhilePending, doneResults };
 }
 
 type Harness = ReturnType<typeof createHarness>;
@@ -167,19 +172,53 @@ function frameFor(step: Record<string, any>): string {
 	return `\x1b[2J\x1b[H\x1b[?2026h\x1b[1;1H${lines.join("\r\n")}\x1b[?2026l`;
 }
 
+/** Issue #316: a covered snapshot proof settles a first attach (same shape as
+ *  the recovery harness), so post-settle cases start from a real committed
+ *  view instead of forging one. */
+function snapshotViewProof(step: Record<string, any>, c: any): Record<string, unknown> | undefined {
+	if (step.proof === undefined || step.proof === "none") return undefined;
+	if (step.proof === "covered") {
+		return {
+			status: "covered",
+			reason: "exact-proof",
+			proof: { marker: "F", seq: 1, frameId: 1, metadata: frameMetadata(c) },
+			throughSeq: 1,
+			cursorVisible: true,
+		};
+	}
+	if (typeof step.proof === "object" && step.proof !== null) return step.proof;
+	throw new Error(`unknown proof preset: ${String(step.proof)}`);
+}
+
 async function applySnapshot(h: Harness, step: Record<string, any>, state: { lastSeq: number }): Promise<void> {
 	const c = h.c;
+	// Issue #316: a transport-triggered resnapshot goes through the real
+	// resnapshot_required → resync → fresh snapshot path before the begin.
+	if (step.resnapshot === true) {
+		c.onSocketData(`${JSON.stringify({ type: "resnapshot_required" })}\n`);
+	}
 	const begin = step.beginOmitSizes === true
 		? {}
 		: { cols: typeof step.beginCols === "number" ? step.beginCols : c.cols, rows: typeof step.beginRows === "number" ? step.beginRows : c.rows };
 	const beginSeq = state.lastSeq + 1;
-	const nextSeq = beginSeq + 1;
-	c.onSocketData(`${JSON.stringify({ type: "snapshot_begin", ...begin, generation: "gen-1", snapshotSeq: beginSeq })}\n`);
-	c.onSocketData(`${JSON.stringify({ type: "snapshot_frame", data: frameFor(step) })}\n`);
+	// Empty baselines carry no frame; the client's finishCollecting expects the
+	// end nextSeq to be begin-independent (1) for them.
+	const nextSeq = step.empty === true ? 1 : beginSeq + 1;
+	c.onSocketData(`${JSON.stringify({
+		type: "snapshot_begin",
+		...begin,
+		generation: "gen-1",
+		snapshotSeq: beginSeq,
+		...(step.empty === true ? { empty: true } : {}),
+		...(typeof step.externalOutputActive === "boolean" ? { externalOutputActive: step.externalOutputActive } : {}),
+	})}\n`);
+	const frame = step.empty === true ? null : (typeof step.raw === "string" ? step.raw : frameFor(step));
+	if (frame !== null) c.onSocketData(`${JSON.stringify({ type: "snapshot_frame", data: frame })}\n`);
 	for (const record of Array.isArray(step.records) ? step.records : []) {
 		c.onSocketData(`${JSON.stringify({ type: "view_proof", record })}\n`);
 	}
-	c.onSocketData(`${JSON.stringify({ type: "snapshot_end", nextSeq, scrollbackLines: typeof step.scrollbackLines === "number" ? step.scrollbackLines : 0 })}\n`);
+	const viewProof = snapshotViewProof(step, c);
+	c.onSocketData(`${JSON.stringify({ type: "snapshot_end", nextSeq, scrollbackLines: typeof step.scrollbackLines === "number" ? step.scrollbackLines : 0, ...(viewProof === undefined ? {} : { viewProof }) })}\n`);
 	// nextSeq is the NEXT seq the runner will use (terminal-attach-protocol.mjs:249);
 	// the client adopts it as lastSeq = nextSeq - 1 (terminal-attach-client.mjs:610).
 	state.lastSeq = nextSeq - 1;
@@ -189,7 +228,11 @@ async function applySnapshot(h: Harness, step: Record<string, any>, state: { las
 
 async function applyOutput(h: Harness, step: Record<string, any>, state: { lastSeq: number }): Promise<void> {
 	const c = h.c;
-	const data = `\x1b[?2026h${frameFor(step)}\x1b[?2026l`;
+	// Issue #316: step.raw supplies the inner payload of a synchronized live
+	// write; it is wrapped in the sync window like every other live frame, so a
+	// differential repaint drives the real sync-close commit path.
+	const inner = typeof step.raw === "string" ? step.raw : frameFor(step);
+	const data = `\x1b[?2026h${inner}\x1b[?2026l`;
 	state.lastSeq += 1;
 	c.onSocketData(`${JSON.stringify({ type: "output", seq: state.lastSeq, data })}\n`);
 	if (step.holdDrain !== true) {
@@ -225,14 +268,41 @@ function committedLines(c: any): string[] | null {
 	return view.rows.map((row: any) => row.cells.translateToString(true).trim());
 }
 
+/** Strip SGR/OSC 8/Kitty sequences so render-body assertions read plain text. */
+function stripAnsi(text: string): string {
+	return text
+		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+		.replace(/\x1b_G[^\x1b]*\x1b\\/g, "")
+		.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+function viewRows(view: any): string[] | null {
+	if (view === null || view === undefined) return null;
+	return view.rows.map((row: any) => stripAnsi(row.cells.translateToString(true).trim()));
+}
+
 function readout(h: Harness, step: Record<string, any>): Record<string, unknown> {
 	const c = h.c;
-	const buf = c.term?.buffer?.active;
+	const buf = c.closed ? null : c.term?.buffer?.active;
 	const lines = committedLines(c);
+	const activeView = c.activeCommittedView();
+	const activeViewRows = viewRows(activeView);
+	const activeViewSource = activeView === null ? null : activeView === c.committedView ? "committed" : activeView === c.recoveryView ? "recovery" : null;
+	const render = step.render === true
+		? (() => {
+			const rendered = c.render(h.tuiTerminal.cols);
+			return {
+				header: stripAnsi(rendered[0] ?? ""),
+				body: rendered.slice(1, -1).map((line: string) => stripAnsi(line)),
+				footer: stripAnsi(rendered[rendered.length - 1] ?? ""),
+			};
+		})()
+		: null;
 	return {
 		op: step.op,
 		label: step.label ?? null,
-		committed: lines === null ? null : { rows: lines.length, source: c.committedView.source, sourceCols: c.committedView.sourceCols, sourceRows: c.committedView.sourceRows, identityConnectionToken: c.committedView.identity?.connectionToken ?? null },
+		closed: c.closed === true,
+		committed: lines === null ? null : { rows: lines.length, source: c.committedView.source, sourceCols: c.committedView.sourceCols, sourceRows: c.committedView.sourceRows, identityConnectionToken: c.committedView.identity?.connectionToken ?? null, contentKind: c.committedView.contentKind ?? null },
 		connectionToken: c.connectionToken,
 		workingRows: lines === null ? null : lines.filter((line) => line.includes("Working")).length,
 		firstRow: lines === null ? null : lines[0],
@@ -246,12 +316,29 @@ function readout(h: Harness, step: Record<string, any>): Record<string, unknown>
 		commitGateDeadlineElapsed: c.commitGateDeadlineElapsed === true,
 		budgetElapsed: c.budgetElapsed === true,
 		usesCommittedProjection: c.usesCommittedProjection() === true,
+		externalOutputActive: c.externalOutputActive === true,
+		emptyResetPending: c.emptyResetPending === true,
 		hydrateOverflowSkip: c.hydrateOverflowSkip === true,
+		hydrateOverflowCapped: c.hydrateOverflowCapped === true,
 		hydrateOverflowResyncs: c.hydrateOverflowResyncs,
+		parserEpoch: c.parserEpoch,
+		committedViewValid: c.committedViewValid(),
+		recoveryViewValid: c.recoveryViewValid(),
+		recoveryViewPresent: c.recoveryView !== null && c.recoveryView !== undefined,
+		recoveryGeneration: c.recoveryGeneration ?? null,
+		currentWireGeneration: c.currentWireGeneration ?? null,
+		activeViewSource,
+		activeViewRows,
+		interactionRow33: (() => {
+			const line = c.interactionLine(33);
+			return line === null || line === undefined ? null : stripAnsi(line.translateToString(true).trim());
+		})(),
 		resyncs: h.resyncs.slice(),
 		commitsWhilePending: h.commitsWhilePending.slice(),
 		parserWritesInFlight: c.parserWritesInFlight,
 		attaching: c.attaching === true,
+		detachResults: h.doneResults.slice(),
+		render,
 		diagnostics: h.diagnostics.map((event) => event.code),
 	};
 }
@@ -282,6 +369,9 @@ async function applyStep(h: Harness, step: Record<string, any>, state: { lastSeq
 			break;
 		case "detach":
 			h.c.detach();
+			break;
+		case "input":
+			h.c.handleInput(typeof step.data === "string" ? step.data : "");
 			break;
 		case "dispose":
 			h.component.dispose();

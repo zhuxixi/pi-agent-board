@@ -498,9 +498,13 @@ export class PtyAttachComponent implements Component {
 	/** Issue #312: the resize the authoritative write callback must apply after
 	 *  the frame parsed (begin ≠ target), or null when the frame fits. */
 	private hydrateResizeTo: { cols: number; rows: number } | null = null;
-	/** Issue #312: the current snapshot overflowed at its own geometry; the
-	 *  commit stays skipped until the gate override. Reset per parser. */
+	/** Issue #316: the current snapshot overflowed at its own geometry; the
+	 *  commit stays skipped for this parser. Reset per parser on replacement. */
 	private hydrateOverflowSkip = false;
+	/** Issue #316: this parser's overflow reached the resync cap (the retry
+	 *  overflowed too), so no further recovery is queued for it. Reset on
+	 *  replacement. */
+	private hydrateOverflowCapped = false;
 	/** Issue #312: hydrate-overflow resyncs issued on the current connection. */
 	private hydrateOverflowResyncs = 0;
 	/** Issue #312: the resize intent opened while no committed view existed;
@@ -926,7 +930,18 @@ export class PtyAttachComponent implements Component {
 		const height = this.tui.terminal?.rows ?? 24;
 		const bodyHeight = Math.max(1, height - 2);
 		let body: string[];
-		if (this.modernCommittedMode() && this.emptyResetPending) {
+		if (this.showHydrateOverflowRecovery()) {
+			// Issue #316: choose the recovery surface before the normal raw/committed
+			// branch and the empty-reset blank branch. The most recent eligible
+			// same-generation view may still be shown while recovery runs; otherwise
+			// paint the recovery state in the body.
+			if (!this.emptyResetPending && this.recoveryViewValid()) {
+				body = this.projectCommitted(bodyHeight).lines;
+				while (body.length < bodyHeight) body.unshift("");
+			} else {
+				body = this.renderHydrateOverflowRecovery(bodyHeight, width);
+			}
+		} else if (this.modernCommittedMode() && this.emptyResetPending) {
 			body = Array.from({ length: bodyHeight }, () => "");
 		} else if (!this.attaching && this.receivedOutput) {
 			const projected = this.project(bodyHeight);
@@ -936,11 +951,12 @@ export class PtyAttachComponent implements Component {
 			body = this.renderLoading(bodyHeight, width);
 		}
 		const headerTitle = this.opts.prLabel ? `${this.opts.title} · ${this.opts.prLabel}` : this.opts.title;
+		const status = this.hydrateOverflowStatus() ?? this.status;
 		const header = this.confirmArmed
 			? this.theme.fg("accent", this.theme.bold(` Delete "${truncateToWidth(this.opts.title, 24, "")}"? `)) +
 			  this.theme.fg("muted", "y confirms · any other key cancels")
 			: this.theme.fg("accent", this.theme.bold(` ${headerTitle} `)) +
-			  this.theme.fg("muted", `${this.status} · links · select+copy · Ctrl+←/Ctrl+\\/Alt+H detach`);
+			  this.theme.fg("muted", `${status} · links · select+copy · Ctrl+←/Ctrl+\\/Alt+H detach`);
 		return [clip(header, width), ...body.map((l) => clipTerminalLine(l, width)), this.theme.fg("dim", "─".repeat(width))];
 	}
 
@@ -966,6 +982,32 @@ export class PtyAttachComponent implements Component {
 		if (this.status.startsWith("error") || this.status === "host exited" || this.status === "host not reachable") return this.status;
 		if (this.status === "disconnected") return `Reconnecting to the session host… ${elapsedSeconds}s`;
 		return `Starting the session host… ${elapsedSeconds}s`;
+	}
+
+	/** Issue #316: the header status for an overflowed parser. Derived from the
+	 *  overflow facts only, so a later hello/status cannot overwrite it. */
+	private hydrateOverflowStatus(): string | null {
+		if (!this.showHydrateOverflowRecovery()) return null;
+		return this.hydrateOverflowCapped || this.deadlineState === "expired"
+			? "Terminal snapshot recovery failed"
+			: "Recovering terminal snapshot…";
+	}
+
+	/** Issue #316: the in-body recovery surface — a pending retry or a capped
+	 *  overflow, both with the existing detach chord as the way to reattach. */
+	private renderHydrateOverflowRecovery(height: number, width: number): string[] {
+		const failed = this.hydrateOverflowCapped || this.deadlineState === "expired";
+		const title = failed ? "Terminal snapshot recovery failed" : "Recovering terminal snapshot…";
+		const detail = failed ? "Reopen the session to reload the snapshot." : "Waiting for a fresh snapshot…";
+		const out: string[] = [];
+		const top = Math.max(0, Math.floor((height - 4) / 2));
+		for (let i = 0; i < top; i++) out.push("");
+		out.push(center(this.theme.fg("accent", this.theme.bold(title)), width));
+		out.push(center(this.theme.fg("muted", detail), width));
+		out.push("");
+		out.push(center(this.theme.fg("dim", "Ctrl+←/Ctrl+\\/Alt+H to detach"), width));
+		while (out.length < height) out.push("");
+		return out.slice(0, height);
 	}
 
 	invalidate(): void {}
@@ -1117,6 +1159,7 @@ export class PtyAttachComponent implements Component {
 		this.committedView = null;
 		this.historyFloor = 0;
 		this.hydrateOverflowSkip = false;
+		this.hydrateOverflowCapped = false;
 		this.commitOnOpenPending = false;
 		this.viewportTop = null;
 		this.selection = null;
@@ -1348,15 +1391,16 @@ export class PtyAttachComponent implements Component {
 		if (!this.budgetArmed || !this.attaching || this.closed) return;
 		this.budgetElapsed = true;
 		this.budgetElapsedRevision = this.geometryRevision;
-		// Issue #312 C4: the budget override actively requests the degraded
-		// commit when the gate is actually holding one back — a quiet,
-		// gate-blocked attach must not wait for later output to publish. The
-		// guard keeps the #284 chain untouched otherwise (no intent pending, no
-		// overflow held: expiry alone still publishes nothing).
+		// Issue #312 C4 (issue #316): the budget override actively requests the
+		// degraded commit only for a pending resize intent — never for an
+		// overflowed parser, whose commit stays skipped unconditionally. The
+		// guard keeps the #284 chain untouched otherwise (no intent pending:
+		// expiry alone still publishes nothing).
 		if (
 			this.modernCommittedMode() &&
 			this.frameWitnessAvailable &&
-			(this.hydrateOverflowSkip || (this.resizeIntentRequired && !this.resizeIntentSatisfied))
+			this.resizeIntentRequired &&
+			!this.resizeIntentSatisfied
 		) {
 			this.requestDegradedCommit();
 		}
@@ -1505,6 +1549,13 @@ export class PtyAttachComponent implements Component {
 	private maybeCommitOnOpen(term: XtermLike, epoch: number): void {
 		if (!this.commitOnOpenPending) return;
 		if (this.closed || this.term !== term || this.parserEpoch !== epoch) return;
+		// Issue #316: an overflowed parser never publishes. Clear the stale
+		// pending flag before any gate diagnostic so a matching F or deadline
+		// cannot report a misleading commit_gate_open for it.
+		if (this.hydrateOverflowSkip) {
+			this.commitOnOpenPending = false;
+			return;
+		}
 		if (this.parserSyncOpen || this.parserWritesInFlight > 0 || this.localHydrationState === "hydrating") return;
 		if (!this.commitGateOverride() && this.resizeIntentRequired && !this.resizeIntentSatisfied) {
 			// A newer intent closed the gate again; the flag is stale. An active
@@ -1524,6 +1575,8 @@ export class PtyAttachComponent implements Component {
 	 *  repaint. Without the request a quiet session would keep the cleared view
 	 *  blank until the next output arrives. */
 	private requestDegradedCommit(): void {
+		// Issue #316: never queue degraded work for an overflowed parser.
+		if (this.hydrateOverflowSkip) return;
 		// Issue #312: a degraded commit must belong to the connection whose bytes
 		// the parser holds — a pre-reconnect parser must never be published under
 		// the new identity.
@@ -1544,9 +1597,10 @@ export class PtyAttachComponent implements Component {
 	private commitCommittedView(term: XtermLike, epoch: number, source: "snapshot" | "sync-close"): void {
 		if (this.closed || this.term !== term || this.parserEpoch !== epoch) return;
 		if (!this.modernCommittedMode() || this.localHydrationState === "hydrating") return;
-		// Issue #312 C3: an overflowing hydrate never publishes; only the gate
-		// override (attach budget or per-intent deadline) degrades past it.
-		if (this.hydrateOverflowSkip && !this.commitGateOverride()) return;
+		// Issue #316: a flagged parser never publishes — not on the authoritative
+		// snapshot path, not on a later sync-close, and not via the #312 gate
+		// override. Reject before any grid capture or complete classification.
+		if (this.hydrateOverflowSkip) return;
 		// Issue #312 C4: while a gate-open is pending, the sync-close observer
 		// must not publish — a frame rendered at the previous geometry may still
 		// be ahead of the F frame in xterm's write queue; the drained write
@@ -1671,13 +1725,22 @@ export class PtyAttachComponent implements Component {
 		return this.attachMode === "protocol" && (this.frameWitnessAvailable || this.witnessLatched);
 	}
 
+	/** Issue #316: the rejected parser drives the visible recovery surface in a
+	 *  latched-witness attach. Capability loss never clears this (witnessLatched
+	 *  is attach-scoped); only a successful parser replacement clears the flag. */
+	private showHydrateOverflowRecovery(): boolean {
+		return this.witnessLatched && this.hydrateOverflowSkip;
+	}
+
 	/** Visible/interaction fork (issue #278): the committed projection is used in
 	 *  modern mode except while an external editor owns the screen — then the live
-	 *  buffer is projected/addressed. Hydration keeps committed blank protection
-	 *  even under external ownership, so an open frame never leaks partial rows. */
+	 *  buffer is projected/addressed. Issue #316: an overflowed parser is never
+	 *  projected or addressed, even under external ownership, so interaction
+	 *  lookups always read the eligible committed view (or nothing). */
 	private usesCommittedProjection(): boolean {
-		return this.modernCommittedMode() &&
-			(!this.externalOutputActive || this.localHydrationState === "hydrating");
+		return this.showHydrateOverflowRecovery() ||
+			(this.modernCommittedMode() &&
+				(!this.externalOutputActive || this.localHydrationState === "hydrating"));
 	}
 
 	private committedViewValid(): boolean {
@@ -1990,12 +2053,14 @@ export class PtyAttachComponent implements Component {
 		this.opts.onDiagnostic?.(patch);
 	}
 
-	/** Issue #312 C3: fail closed on a wrapped hydrate. The resync is bounded per
-	 *  connection (an older runner without begin sizes never receives an early
-	 *  size-sync, so every resnapshot would overflow again); after the cap the
-	 *  commit simply stays skipped until the gate override opens it. */
+	/** Issue #312 C3 (issue #316): fail closed on a wrapped hydrate. The resync is
+	 *  bounded per connection (an older runner without begin sizes never receives
+	 *  an early size-sync, so every resnapshot would overflow again); after the
+	 *  cap the parser stays skipped until a successful replacement installs a
+	 *  fresh parser. */
 	private handleHydrateOverflow(term: XtermLike, scrollbackLines: number | undefined): void {
 		this.hydrateOverflowSkip = true;
+		this.commitOnOpenPending = false;
 		const details = { baseY: term.buffer.active.baseY, scrollbackLines: scrollbackLines ?? null, cols: term.cols, rows: term.rows };
 		if (this.hydrateOverflowResyncs < HYDRATE_OVERFLOW_RESYNC_CAP) {
 			this.hydrateOverflowResyncs += 1;
@@ -2003,6 +2068,7 @@ export class PtyAttachComponent implements Component {
 			this.attachClient.requestResync("hydrate-overflow");
 			return;
 		}
+		this.hydrateOverflowCapped = true;
 		this.emitGeometryDiagnostic("hydrate_overflow_capped", { ...details, resyncs: this.hydrateOverflowResyncs });
 	}
 
