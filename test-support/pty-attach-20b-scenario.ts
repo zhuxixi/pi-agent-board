@@ -24,7 +24,7 @@
 // Run via `node --experimental-transform-types`.
 import { createHash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -3585,6 +3585,289 @@ async function runD1StaleEpoch(artifactDir: string): Promise<Record<string, unkn
 }
 
 // ---------------------------------------------------------------------------
+// D2 F0-seed timeout evidence (issue #315): a bounded snapshot of the
+// witnesses that already exist at the exact F0 wait timeout, taken BEFORE the
+// finally-block teardown removes them. Fixed keys/statuses/numbers/booleans
+// only — no payloads — so the serialized summary stays small.
+// ---------------------------------------------------------------------------
+
+/** Bounded file-read outcome shared by the two evidence sources. */
+export type D2FileReadStatus = "ok" | "partial" | "missing" | "unreadable" | "not-regular";
+
+export interface D2BoundedFileRead {
+	readStatus: D2FileReadStatus;
+	/** Retained prefix content (at most 64 KiB worth of decoded text). */
+	content: string;
+	/** Bytes actually read from the regular file. */
+	bytes: number;
+}
+
+/** One captured transport record (the `captureClientSockets` line shape). */
+export interface D2TransportRecord {
+	at: number;
+	socketId: number;
+	msg: Record<string, unknown>;
+}
+
+/** Observer-side witnesses the snapshot counts; missing input is marked. */
+export interface D2ObserverWitness {
+	observations: readonly PresentationObservation[];
+	writes: readonly unknown[];
+	requestRenderLog: readonly { seq: number; at: number; force: boolean }[];
+}
+
+export interface D2SeedTimeoutSummaryInput {
+	/** Child event log read state + bounded content (the fixture's host.eventsPath). */
+	childEvents: { readStatus: D2FileReadStatus; content: string };
+	/** Runner screen.log read state + bounded content and byte count. */
+	runnerScreenLog: { readStatus: D2FileReadStatus; content: string; bytes: number };
+	/** Existing transport capture records for this trial. */
+	transport: { txLines: readonly D2TransportRecord[]; rxLines: readonly D2TransportRecord[] };
+	/** Observer records; null marks the optional input unavailable. */
+	observer: D2ObserverWitness | null;
+	/** The exact F0 wait predicate used by the wrapped wait. */
+	seedFrameMatches: (observation: PresentationObservation) => boolean;
+	/** First nonempty F0 literal row, checked against the runner log prefix. */
+	seedLiteralLine: string;
+}
+
+export interface D2SeedTimeoutSnapshot {
+	status: "collected";
+	child: { readStatus: D2FileReadStatus; sawStart: boolean; sawF0Write: boolean; sawF0Flushed: boolean };
+	runner: { readStatus: D2FileReadStatus; bytes: number; sawSeedLine: boolean };
+	transport: {
+		status: "collected" | "unavailable";
+		uiSockets: number;
+		hello: number;
+		snapshotBegin: number;
+		snapshotEnd: number;
+		output: number;
+		viewProof: number;
+	};
+	observer: {
+		status: "collected" | "unavailable";
+		renderRequests: number;
+		observerWrites: number;
+		frameObservations: number;
+		seedMatchedFrames: number;
+	};
+}
+
+export type D2SeedTimeoutEvidence = D2SeedTimeoutSnapshot | { status: "unavailable"; reason: string };
+
+/** Pure aggregation: file-read states and bounded content plus the existing
+ *  transport records, observer records and the same F0 predicate the wait
+ *  uses. Counts and boolean states are observations at the sampling point:
+ *  `false`/`0` never proves an event did not happen (the capture may split a
+ *  JSON line across chunks or the file may be truncated at the 64 KiB cap). */
+export function summarizeD2SeedTimeout(input: D2SeedTimeoutSummaryInput): D2SeedTimeoutSnapshot {
+	return {
+		status: "collected",
+		child: summarizeChildEventsRead(input.childEvents),
+		runner: {
+			readStatus: input.runnerScreenLog.readStatus,
+			bytes: input.runnerScreenLog.bytes,
+			sawSeedLine: input.runnerScreenLog.content.includes(input.seedLiteralLine),
+		},
+		transport: summarizeTransportRead(input.transport),
+		observer: summarizeObserverRead(input.observer, input.seedFrameMatches),
+	};
+}
+
+/** Complete JSONL records are preserved even when another line was truncated
+ *  or malformed; the read is marked partial either way. Non-object records
+ *  (null, scalars, arrays) are not meaningful child events: they are treated
+ *  as malformed and marked partial, never fatal to the whole summary. */
+function summarizeChildEventsRead(read: { readStatus: D2FileReadStatus; content: string }): D2SeedTimeoutSnapshot["child"] {
+	const records: Array<Record<string, unknown>> = [];
+	let malformedLine = false;
+	for (const line of read.content.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			const parsed: unknown = JSON.parse(line);
+			if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+				malformedLine = true;
+				continue;
+			}
+			records.push(parsed as Record<string, unknown>);
+		} catch {
+			malformedLine = true;
+		}
+	}
+	const readStatus: D2FileReadStatus = read.readStatus === "ok" && malformedLine ? "partial" : read.readStatus;
+	const f0WriteIndices = new Set<number>();
+	let sawStart = false;
+	let sawF0Write = false;
+	for (const record of records) {
+		if (record.event === "start") sawStart = true;
+		if (record.event === "stdout-write" && record.frame === "F0") {
+			sawF0Write = true;
+			if (typeof record.writeIndex === "number") f0WriteIndices.add(record.writeIndex);
+		}
+	}
+	let sawF0Flushed = false;
+	for (const record of records) {
+		if (record.event === "stdout-write-flushed" && typeof record.writeIndex === "number" && f0WriteIndices.has(record.writeIndex)) sawF0Flushed = true;
+	}
+	return { readStatus, sawStart, sawF0Write, sawF0Flushed };
+}
+
+/** The trial's UI sockets are the tx `hello` records whose clientId starts
+ *  with `ui-`; only rx counts on those ids are reported (never payloads). */
+function summarizeTransportRead(transport: { txLines: readonly D2TransportRecord[]; rxLines: readonly D2TransportRecord[] }): D2SeedTimeoutSnapshot["transport"] {
+	const uiSockets = new Set<number>();
+	for (const line of transport.txLines) {
+		if (line.msg?.type === "hello" && typeof line.msg.clientId === "string" && line.msg.clientId.startsWith("ui-")) uiSockets.add(line.socketId);
+	}
+	const counts = { hello: 0, snapshotBegin: 0, snapshotEnd: 0, output: 0, viewProof: 0 };
+	if (uiSockets.size === 0) return { status: "unavailable", uiSockets: 0, ...counts };
+	for (const line of transport.rxLines) {
+		if (!uiSockets.has(line.socketId)) continue;
+		switch (line.msg?.type) {
+			case "hello":
+				counts.hello += 1;
+				break;
+			case "snapshot_begin":
+				counts.snapshotBegin += 1;
+				break;
+			case "snapshot_end":
+				counts.snapshotEnd += 1;
+				break;
+			case "output":
+				counts.output += 1;
+				break;
+			case "view_proof":
+				counts.viewProof += 1;
+				break;
+			default:
+				break;
+		}
+	}
+	return { status: "collected", uiSockets: uiSockets.size, ...counts };
+}
+
+function summarizeObserverRead(
+	observer: D2ObserverWitness | null,
+	seedFrameMatches: (observation: PresentationObservation) => boolean,
+): D2SeedTimeoutSnapshot["observer"] {
+	if (observer === null) return { status: "unavailable", renderRequests: 0, observerWrites: 0, frameObservations: 0, seedMatchedFrames: 0 };
+	return {
+		status: "collected",
+		renderRequests: observer.requestRenderLog.length,
+		observerWrites: observer.writes.length,
+		frameObservations: observer.observations.filter((o) => o.kind === "frame").length,
+		seedMatchedFrames: observer.observations.filter((o) => seedFrameMatches(o)).length,
+	};
+}
+
+/** At most a 64 KiB prefix read per regular file. */
+const D2_EVIDENCE_READ_CAP_BYTES = 65536;
+
+/** Read one file's bounded prefix with sync primitives inside a thin
+ *  boundary. Missing, unreadable, non-regular and truncated reads are
+ *  distinct statuses; a truncated read is `partial`. The open is
+ *  NONBLOCKING so a FIFO (or any other nonregular path) can never block the
+ *  synchronous evidence collection: O_NONBLOCK is a no-op for regular files,
+ *  and nonregular paths return at the fstat gate below, before any read. */
+function readBoundedFilePrefix(path: string): D2BoundedFileRead {
+	let fd: number | null = null;
+	try {
+		fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+		const stats = fstatSync(fd);
+		if (!stats.isFile()) return { readStatus: "not-regular", content: "", bytes: 0 };
+		const readLen = Math.min(D2_EVIDENCE_READ_CAP_BYTES, stats.size);
+		const buffer = Buffer.alloc(readLen);
+		const bytesRead = readSync(fd, buffer, 0, readLen, 0);
+		return {
+			readStatus: bytesRead < stats.size ? "partial" : "ok",
+			content: buffer.subarray(0, bytesRead).toString("utf8"),
+			bytes: bytesRead,
+		};
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | null)?.code;
+		if (code === "ENOENT") return { readStatus: "missing", content: "", bytes: 0 };
+		return { readStatus: "unreadable", content: "", bytes: 0 };
+	} finally {
+		if (fd !== null) {
+			try {
+				closeSync(fd);
+			} catch {
+				/* best-effort; the status already carries the failure */
+			}
+		}
+	}
+}
+
+export interface D2SeedTimeoutCollectInput {
+	childEventsPath: string;
+	runnerScreenLogPath: string;
+	transport: { txLines: readonly D2TransportRecord[]; rxLines: readonly D2TransportRecord[] };
+	observer: D2ObserverWitness | null;
+	seedFrameMatches: (observation: PresentationObservation) => boolean;
+	seedLiteralLine: string;
+}
+
+/** Thin I/O boundary: read the trial's two evidence files and aggregate them
+ *  through the pure summary. */
+export function collectD2SeedTimeoutEvidence(input: D2SeedTimeoutCollectInput): D2SeedTimeoutSnapshot {
+	const childEvents = readBoundedFilePrefix(input.childEventsPath);
+	const runnerScreenLog = readBoundedFilePrefix(input.runnerScreenLogPath);
+	return summarizeD2SeedTimeout({
+		childEvents: { readStatus: childEvents.readStatus, content: childEvents.content },
+		runnerScreenLog: { readStatus: runnerScreenLog.readStatus, content: runnerScreenLog.content, bytes: runnerScreenLog.bytes },
+		transport: input.transport,
+		observer: input.observer,
+		seedFrameMatches: input.seedFrameMatches,
+		seedLiteralLine: input.seedLiteralLine,
+	});
+}
+
+/** Fixed marker retained when collecting the snapshot itself fails: the
+ *  original timeout stays the reported failure, never the collection error. */
+const D2_SEED_TIMEOUT_UNAVAILABLE: D2SeedTimeoutEvidence = Object.freeze({ status: "unavailable", reason: "collecting f0 timeout evidence failed" });
+
+/** Narrow seam around the D2 F0 seed wait. The zero-argument `wait` closure
+ *  (the original `waitFor(predicate, 10_000, label)` call) is invoked exactly
+ *  once. Only when it rejects with the exact `timed out waiting for: ${label}`
+ *  Error does the seam synchronously attempt evidence collection (exactly
+ *  once) and hand the snapshot to `saveEvidence` before rethrowing the SAME
+ *  error object. A collection failure saves the fixed unavailable marker; a
+ *  failure while SAVING is isolated — the save is never retried with a second
+ *  call — and a failure anywhere in the diagnostic path can never replace the
+ *  original timeout error. */
+export async function waitForD2SeedCommit(
+	wait: () => Promise<void>,
+	label: string,
+	collectEvidence: () => D2SeedTimeoutSnapshot,
+	saveEvidence: (snapshot: D2SeedTimeoutEvidence) => void,
+): Promise<void> {
+	try {
+		await wait();
+	} catch (err) {
+		if (err instanceof Error && err.message === `timed out waiting for: ${label}`) {
+			try {
+				const snapshot = collectEvidence();
+				if (snapshot !== null && snapshot !== undefined) {
+					try {
+						saveEvidence(snapshot);
+					} catch {
+						/* A failed save is isolated and never retried: exactly one
+					 * save call, and the original timeout stays the failure. */
+					}
+				}
+			} catch {
+				try {
+					saveEvidence(D2_SEED_TIMEOUT_UNAVAILABLE);
+				} catch {
+					/* the original timeout stays the reported failure */
+				}
+			}
+		}
+		throw err;
+	}
+}
+
+// ---------------------------------------------------------------------------
 // D diagnostic (bounded: at most 12 iterations in this dispatch)
 // ---------------------------------------------------------------------------
 
@@ -3600,6 +3883,13 @@ async function runDSingle(iteration: number, trialDir: string, shape: DShape): P
 	const cleanup = createDiagCleanup();
 	const gen = "gen-1";
 	const seedLiteral = s17GenerationRowsText(gen, "F0");
+	// Issue #315: the exact F0 wait label and predicate, captured once. The same
+	// predicate feeds the timeout evidence so the observer count agrees with
+	// the wait on what a committed F0 frame is.
+	const f0Label = `D iteration ${iteration} F0 commit`;
+	const seedFrameMatches = (o: PresentationObservation) => o.kind === "frame" && rowsEqual(projectedRows(o, dims), seedLiteral);
+	const seedLiteralLine = seedLiteral.find((row) => row.trim() !== "") ?? "";
+	let f0TimeoutEvidence: D2SeedTimeoutEvidence | null = null;
 	let host: D1Host | null = null;
 	let side: RestartSide | null = null;
 	let error: string | null = null;
@@ -3641,10 +3931,28 @@ async function runDSingle(iteration: number, trialDir: string, shape: DShape): P
 		}, 10_000, `D iteration ${iteration} host alive`);
 		tracker = createResourceTracker();
 		side = await mountRestartSide(host.socketPath, dims, { trackRequestRender: true, trackHookLifecycle: true });
-		await waitFor(
-			() => side!.observer.observations.some((o) => o.kind === "frame" && rowsEqual(projectedRows(o, dims), seedLiteral)),
-			10_000,
-			`D iteration ${iteration} F0 commit`,
+		// Issue #315: the F0 seed wait is wrapped by the D2 evidence seam. Only the
+		// exact F0 timeout collects a bounded snapshot (synchronously, before the
+		// finally-block teardown removes the witnesses); every other outcome keeps
+		// the original error path untouched.
+		await waitForD2SeedCommit(
+			() => waitFor(() => side!.observer.observations.some(seedFrameMatches), 10_000, f0Label),
+			f0Label,
+			() =>
+				collectD2SeedTimeoutEvidence({
+					childEventsPath: host!.eventsPath,
+					runnerScreenLogPath: P.screenLogPath(host!.root, host!.viewId),
+					transport: { txLines: capture.txLines, rxLines: capture.rxLines },
+					observer:
+						side !== null
+							? { observations: side.observer.observations, writes: side.observer.writes, requestRenderLog: side.requestRenderLog }
+						: null,
+					seedFrameMatches,
+					seedLiteralLine,
+				}),
+			(snapshot) => {
+				f0TimeoutEvidence = snapshot;
+			},
 		);
 		f0Committed = true;
 		await waitFor(() => side!.hooks.colorProbe >= 1 && side!.hooks.schemeBridge >= 1, 10_000, `D iteration ${iteration} initial hooks`);
@@ -3767,6 +4075,9 @@ async function runDSingle(iteration: number, trialDir: string, shape: DShape): P
 			endpoint,
 			scenarioKills,
 			cleanup,
+			// Issue #315: the F0 timeout snapshot, present only when the wait timed
+			// out (collected, or the fixed unavailable marker).
+			...(f0TimeoutEvidence !== null ? { f0TimeoutEvidence } : {}),
 		});
 	}
 	const product = postCloseProductClean({
@@ -3811,6 +4122,9 @@ async function runDSingle(iteration: number, trialDir: string, shape: DShape): P
 		cleanup,
 		error,
 		artifactDir,
+		// Issue #315: the F0 timeout evidence rides the failed iteration record
+		// (only when collected or when collection returned the unavailable marker).
+		...(f0TimeoutEvidence !== null ? { f0TimeoutEvidence } : {}),
 	};
 }
 
@@ -3888,6 +4202,11 @@ async function runD(options: { artifactDir: string; repeat: number }): Promise<R
 				forcedKills: (record.cleanup as { forcedKills?: string[] } | null)?.forcedKills ?? null,
 				endpointLength: (record.endpoint as { length?: number } | null)?.length ?? null,
 				error: record.error,
+				// Issue #315: retained only for the iteration whose F0 wait timed out
+				// (collected, or the fixed unavailable marker).
+				...(record.f0TimeoutEvidence !== undefined && record.f0TimeoutEvidence !== null
+					? { f0TimeoutEvidence: record.f0TimeoutEvidence }
+					: {}),
 			})}\n`,
 		);
 		if (record.infrastructureError !== null) {

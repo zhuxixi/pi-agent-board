@@ -6,6 +6,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
+import { collectScenarioResult, describeD2Failure } from "../test-support/attach-evidence-diagnostics.mjs";
+
 // Issue #222 step 20B-RU fix2 (task-20b-ru-fix2-brief.md): R/U cells. Pure
 // oracle negatives (vacuous reset, 0->0 initial hooks, missing restore,
 // F0-after-F1/mixed halves/foreign generation) plus real-runner CLI smokes with
@@ -25,23 +27,9 @@ function runCli(t, args) {
 	const child = spawn(process.execPath, ["--experimental-transform-types", scenarioPath, ...args, "--artifact-dir", join(artifactDir, "trial")], {
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	let stdout = "";
-	let stderr = "";
-	child.stdout.setEncoding("utf8");
-	child.stderr.setEncoding("utf8");
-	child.stdout.on("data", (c) => (stdout += c));
-	child.stderr.on("data", (c) => (stderr += c));
-	return new Promise((resolveWait) => {
-		child.once("exit", (code) => {
-			let parsed = null;
-			try {
-				parsed = JSON.parse(stdout.trim().split("\n").pop());
-			} catch {
-				/* keep null */
-			}
-			resolveWait({ code, parsed, stderr });
-		});
-	});
+	// Issue #315: collect through the shared close-based collector so late stdio
+	// (the final JSON, stderr warnings) is never lost to an exit-time parse.
+	return collectScenarioResult(child);
 }
 
 // ---------------------------------------------------------------------------
@@ -899,13 +887,9 @@ test("step 20B D1-stale-epoch: a stale baseline cannot publish after the newer e
 
 test("step 20B D2: new30 batch measures BOTH dispose shapes with per-shape counts and the same contract", async (t) => {
 	const r = await runCli(t, ["--case", "D", "--repeat", "30", "--clock", "real"]);
-	const failureFacts = r.parsed?.trials?.[0];
-	assert.equal(r.code, 0, `D2 new30 must record valid evidence with no infrastructure failure (${JSON.stringify({
-		iterationsRun: failureFacts?.iterationsRun,
-		infrastructureErrors: failureFacts?.infrastructureErrors,
-		complianceFailures: failureFacts?.complianceFailures,
-		error: failureFacts?.error,
-	})}; stderr: ${r.stderr.slice(-500)})`);
+	// Issue #315: the exit-code failure branch formats the existing summary plus
+	// the retained F0 timeout snapshot; the success assertions below are unchanged.
+	if (r.code !== 0) assert.equal(r.code, 0, describeD2Failure(r));
 	const tr = r.parsed?.trials?.[0];
 	assert.equal(tr.iterationsRun, 30, "all 30 iterations ran (no blind continuation, no early stop)");
 	assert.equal(tr.stoppedAfterInfrastructureFailure, false);

@@ -6,6 +6,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
+import { collectScenarioResult, describeDelayedBFailure } from "../test-support/attach-evidence-diagnostics.mjs";
+
 // Issue #222 step 21A (task-21a-brief.md): fake-clock readiness harness.
 // Pure fake-clock/drain/oracle negatives plus real-runner integration cases for
 // UNDECIDED / B(same-size) / S(split, incl. close+open in one chunk) /
@@ -27,23 +29,9 @@ function runCli(t, caseId) {
 	const child = spawn(process.execPath, ["--experimental-transform-types", scenarioPath, "--case", caseId, "--artifact-dir", join(artifactDir, "trial")], {
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	let stdout = "";
-	let stderr = "";
-	child.stdout.setEncoding("utf8");
-	child.stderr.setEncoding("utf8");
-	child.stdout.on("data", (c) => (stdout += c));
-	child.stderr.on("data", (c) => (stderr += c));
-	return new Promise((resolveWait) => {
-		child.once("exit", (code) => {
-			let parsed = null;
-			try {
-				parsed = JSON.parse(stdout.trim().split("\n").pop());
-			} catch {
-				/* keep null */
-			}
-			resolveWait({ code, parsed, stderr });
-		});
-	});
+	// Issue #315: collect through the shared close-based collector so late stdio
+	// (the final JSON, stderr warnings) is never lost to an exit-time parse.
+	return collectScenarioResult(child);
 }
 
 // ---------------------------------------------------------------------------
@@ -323,7 +311,10 @@ test("step 21A S-close-open CONTRACT: first qualified frame publishes before the
 
 test("step 21A delayed-B CONTRACT: a complete frame delayed past 250 ms publishes at ITS boundary, not after the settle (modern GREEN)", async (t) => {
 	const r = await runCli(t, "delayed-B");
-	assert.equal(r.code, 0, `delayed-B must record valid evidence (stderr: ${r.stderr.slice(-400)})`);
+	// Issue #315: the exit-code failure branch renders the scenario-captured
+	// trial error (JSON-escaped, 2 KiB budget) plus exit code/signal and the
+	// stderr tail; the success assertions below are unchanged.
+	if (r.code !== 0) assert.equal(r.code, 0, describeDelayedBFailure(r));
 	const ev = r.parsed.trials[0].evidence;
 	assert.equal(ev.virtualNowBeforeHost, 300, "the host (and therefore the complete frame) was held past the settle window");
 	assert.equal(ev.delayed.noEarlyPublish, true, "nothing content-like publishes before the complete frame");
