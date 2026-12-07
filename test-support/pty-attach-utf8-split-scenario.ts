@@ -22,8 +22,9 @@
 //
 // Cases: A1 split snapshot hydrates clean (baseY 0, no overflow diagnostics, `…`
 // intact); A2 a live `output` line split inside a 4-byte character renders intact;
-// A3 a torn tail at EOF never reaches the screen and the component reconnects, and a
-// fresh component/connection hydrates the same split frame clean again.
+// A3 a torn tail at EOF never reaches the screen, the component reconnects, and the
+// replacement snapshot hydrates the SAME reconnected component clean (`a3.afterReconnect`);
+// a fresh component/connection also hydrates the split frame clean (`a3.fresh`).
 //
 // Run via `node --experimental-transform-types`; prints one JSON line.
 import { createServer, type Server, type Socket } from "node:net";
@@ -326,8 +327,12 @@ try {
 		replacementChars: countReplacementChars(bufferText(first.component)),
 	};
 
-	// --- A3: torn tail at EOF, reconnect, and a fresh connection hydrates clean -
+	// --- A3: torn tail at EOF, reconnect, and the replacement snapshot hydrates
+	// the SAME reconnected component clean; a fresh connection hydrates it too. -----
 	const firstToken = first.component.connectionToken;
+	// parserEpoch bumps in replaceParser() when the reconnect's snapshot completes;
+	// captured before the torn tail so the post-reconnect wait below is positive.
+	const firstEpoch = first.component.parserEpoch;
 	const tornBase = first.component.socket.bytesRead;
 	first.socket.write(torn);
 	if (!(await waitFor(() => first.component.socket.bytesRead >= tornBase + torn.length, 5000))) {
@@ -350,8 +355,16 @@ try {
 	// The torn-tail readout is collected; release the runner's replacement snapshot.
 	resolveTornReadout();
 	tornTail.reconnected = await waitFor(() => first.component.connectionToken > firstToken, 5_000);
+	// A3's post-reconnect half in full: the reconnect's reply runs on the NEW server
+	// socket (alive, so the gate guard lets it through) and writeSplitSnapshot waits
+	// until the new connection has buffered the head fragment; replaceParser() bumps
+	// parserEpoch when that snapshot completes on the SAME component. Bounded, no
+	// throw: `applied` records whether the replacement snapshot was installed.
+	const applied = await waitFor(() => first.component.parserEpoch > firstEpoch, 10_000);
+	await drain(first.component);
+	const afterReconnect = { applied, ...readouts(first.component, first.diagnostics) };
 	const fresh = await attachSplit();
-	result.a3 = { tornTail, fresh: readouts(fresh.component, fresh.diagnostics) };
+	result.a3 = { tornTail, afterReconnect, fresh: readouts(fresh.component, fresh.diagnostics) };
 } catch (err) {
 	result.error = err instanceof Error ? err.message : String(err);
 } finally {

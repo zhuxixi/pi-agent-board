@@ -51,6 +51,19 @@ test("a snapshot frame split inside a multibyte character hydrates clean over a 
 	assert.equal(parsed.a3.tornTail.markerSeen, false, "a torn output line never reaches the screen");
 	assert.equal(parsed.a3.tornTail.replacementChars, 0, "a torn tail never reaches the screen");
 	assert.deepEqual(parsed.a3.tornTail.protocolErrors, []);
+	// A3 post-reconnect: the replacement split snapshot hydrates the SAME
+	// reconnected component clean — the A1 readouts asserted on that component.
+	const afterReconnect = parsed.a3.afterReconnect;
+	assert.equal(afterReconnect.applied, true, "the replacement snapshot was installed on the reconnected component");
+	assert.equal(afterReconnect.attachMode, "protocol");
+	assert.equal(afterReconnect.receivedOutput, true);
+	assert.equal(afterReconnect.baseY, 0, "the reconnected component's frame must not wrap the bottom row");
+	assert.equal(afterReconnect.hydrateOverflowSkip, false);
+	assert.equal(afterReconnect.hydrateOverflowCapped, false);
+	assert.deepEqual(afterReconnect.diagnostics.filter((code) => String(code).startsWith("hydrate_overflow")), []);
+	assert.ok(afterReconnect.bottomRow.endsWith("…"), `bottom row keeps the ellipsis: ${JSON.stringify(afterReconnect.bottomRow.slice(-8))}`);
+	assert.equal(afterReconnect.replacementChars, 0, "no U+FFFD anywhere in the reconnected component's buffer");
+	assert.ok(!afterReconnect.header.includes("recovery failed"), `header: ${JSON.stringify(afterReconnect.header)}`);
 	assert.equal(parsed.a3.fresh.baseY, 0);
 	assert.equal(parsed.a3.fresh.replacementChars, 0);
 	assert.ok(parsed.a3.fresh.bottomRow.endsWith("…"));
