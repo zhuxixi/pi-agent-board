@@ -466,13 +466,30 @@ test("review R2 socket: invalid identifiers receive safe bounded errors before d
 	await channel.hello();
 });
 
-test("review R2 overlap: unrelated before_agent_start cannot reset confirmed ownership", async () => {
-	const { pi, ctl } = lifecycleControl();
+test("review R3 overlap: only idle settlement without pending messages releases the owned run", async () => {
+	const ctx = fakePiContext({ autoSettle: false });
+	const { pi, ctl, observations } = lifecycleControl({ ctx });
 	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "owned" });
 	await emitOwnedStart(pi, "owned");
 	await pi.emit("before_agent_start", { prompt: "unrelated" });
+	ctx.setPendingMessages(1);
+
+	// Pi can emit an unrelated settlement from finally while owned work is
+	// still active or queued. That unkeyed event is not terminal evidence.
 	await pi.emit("agent_settled", { aborted: false });
+	assert.equal(ctl.activeRun().phase, "active");
+	assert.equal(observations.filter((observation) => observation.kind === "agent_settled").length, 0);
+	assert.equal((await ctl.handle({ type: "abort", operationId: "wrong", runId: "other" })).code, "stale_run");
+	assert.equal(ctx.aborts.length, 0);
+	assert.equal((await ctl.handle({ type: "abort", operationId: "stop", runId: "r1" })).code, "abort_requested");
+	assert.equal(ctx.aborts.length, 1);
+
+	ctx.setPendingMessages(0);
+	ctx.setIdle(true);
+	await pi.emit("agent_settled", { aborted: true });
 	assert.equal(ctl.activeRun(), null);
+	assert.equal(observations.filter((observation) => observation.kind === "agent_settled").length, 1);
+	assert.equal(observations.find((observation) => observation.kind === "agent_settled").payload.aborted, true);
 	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "next" })).code, "submitted");
 });
 

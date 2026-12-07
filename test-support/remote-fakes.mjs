@@ -2,6 +2,8 @@
 export function fakePiContext(options = {}) {
 	let idle = true;
 	let isIdleImpl = options.isIdle ?? (() => idle);
+	let pendingMessages = 0;
+	const autoSettle = options.autoSettle !== false;
 	const prompts = [];
 	const aborts = [];
 	const lifecycle = [];
@@ -24,6 +26,12 @@ export function fakePiContext(options = {}) {
 		pendingPrompts() {
 			return prompts.filter((prompt) => !prompt.settled).length;
 		},
+		hasPendingMessages() {
+			return pendingMessages > 0;
+		},
+		setPendingMessages(value) {
+			pendingMessages = value;
+		},
 		setIdle(value) {
 			idle = value;
 			isIdleImpl = () => idle;
@@ -31,7 +39,7 @@ export function fakePiContext(options = {}) {
 		recordLifecycle(event) {
 			lifecycle.push(event);
 			if (event.type === "agent_start" || event.type === "agent_end") idle = false;
-			if (event.type === "agent_settled") {
+			if (event.type === "agent_settled" && autoSettle) {
 				idle = true;
 				for (const prompt of prompts) prompt.settled = true;
 			}

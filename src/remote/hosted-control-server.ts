@@ -27,6 +27,7 @@ export interface HostedObservation {
 
 export interface HostedControlContext {
 	isIdle(): boolean;
+	hasPendingMessages(): boolean;
 	abort(): void;
 	sendUserMessage?(text: string): void | Promise<void>;
 	/** Test instrumentation; real Pi contexts simply omit this hook. */
@@ -203,6 +204,9 @@ export function createHostedControlCore(
 			return;
 		}
 		if (promptCorrelation !== "confirmed") return;
+		// R3: an unkeyed settlement may belong to rejected overlapping work.
+		// Finalize only when Pi reports no active or queued work at this boundary.
+		if (type === "agent_settled" && (!context.isIdle() || context.hasPendingMessages())) return;
 
 		if (type === "agent_start" || type === "agent_end" || type === "agent_settled") {
 			clearStartDeadline();
