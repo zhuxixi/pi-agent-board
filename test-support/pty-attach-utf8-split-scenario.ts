@@ -27,7 +27,7 @@
 //
 // Run via `node --experimental-transform-types`; prints one JSON line.
 import { createServer, type Server, type Socket } from "node:net";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PtyAttachComponent } from "../src/ui/pty-attach.ts";
@@ -131,7 +131,8 @@ let runnerCounter = 0;
 
 /** A real Unix-socket fake runner in this process; every `subscribe_terminal` is answered by `answer`. */
 async function startFakeRunner(answer: (socket: Socket) => Promise<void>, onError: (err: unknown) => void) {
-	const pipePath = join(mkdtempSync(join(tmpdir(), `attach-utf8-split-${process.pid}-${++runnerCounter}-`)), "runner.sock");
+	const dir = mkdtempSync(join(tmpdir(), `attach-utf8-split-${process.pid}-${++runnerCounter}-`));
+	const pipePath = join(dir, "runner.sock");
 	const sockets = new Set<Socket>();
 	const server: Server = createServer((socket) => {
 		sockets.add(socket);
@@ -157,9 +158,13 @@ async function startFakeRunner(answer: (socket: Socket) => Promise<void>, onErro
 		});
 	});
 	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
+		const onError = (err: unknown) => {
+			rmSync(dir, { recursive: true, force: true });
+			reject(err);
+		};
+		server.once("error", onError);
 		server.listen(pipePath, () => {
-			server.off("error", reject);
+			server.off("error", onError);
 			resolve();
 		});
 	});
@@ -174,6 +179,7 @@ async function startFakeRunner(answer: (socket: Socket) => Promise<void>, onErro
 				}
 			}
 			server.close();
+			rmSync(dir, { recursive: true, force: true });
 		},
 	};
 }
@@ -199,15 +205,25 @@ const { head, tail } = splitInsideMultibyte(frameLine, ELLIPSIS);
 // A2: the live output line, cut two bytes into the four-byte `🧠`.
 const outputLine = `${JSON.stringify({ type: "output", seq: 1, data: `\x1b[1;1H${MARKER}` })}\n`;
 const live = splitInsideMultibyte(outputLine, "🧠", { afterBytes: 2 });
-// A3: a line that will never be completed — cut inside `在` and followed by EOF.
-const tornLine = `${JSON.stringify({ type: "status", note: "在线" })}\n`;
-const torn = splitInsideMultibyte(tornLine, "在").head;
+// A3: an `output` line that will never be completed — it carries a unique printable
+// marker (`TORN`) before the cut inside `中`, so a leak would be detectable on screen.
+const tornLine = `${JSON.stringify({ type: "output", seq: 2, data: "\x1b[2;1HTORN中" })}\n`;
+const torn = splitInsideMultibyte(tornLine, "中").head;
 
-/** Write the split snapshot: begin + head, wait until the component buffered the head, then tail + end. */
+/** Write the split snapshot: begin + head, wait until the client has read every head
+ * byte (so the read containing the cut byte definitely landed) AND buffered the
+ * fragment, then tail + end. `snapshotBegin` is ASCII, so `.length` is its byte length. */
 async function writeSplitSnapshot(socket: Socket, component: () => any): Promise<void> {
+	const base = component().socket?.bytesRead ?? 0;
 	socket.write(snapshotBegin);
 	socket.write(head);
-	if (!(await waitFor(() => component().parserBuffer.length > 0, 5000))) {
+	const expected = base + snapshotBegin.length + head.length;
+	if (
+		!(await waitFor(
+			() => (component().socket?.bytesRead ?? 0) >= expected && component().parserBuffer.length > 0,
+			5000,
+		))
+	) {
 		throw new Error("the component never buffered the head fragment");
 	}
 	socket.write(tail);
@@ -263,29 +279,57 @@ try {
 	result.a1 = readouts(first.component, first.diagnostics);
 
 	// --- A2: a live output line split inside a four-byte character ------------
+	const liveBase = first.component.socket?.bytesRead ?? 0;
 	first.socket.write(live.head);
-	if (!(await waitFor(() => first.component.parserBuffer.length > 0, 5000))) {
+	if (
+		!(await waitFor(
+			() => (first.component.socket?.bytesRead ?? 0) >= liveBase + live.head.length && first.component.parserBuffer.length > 0,
+			5000,
+		))
+	) {
 		throw new Error("the component never buffered the live head fragment");
 	}
 	first.socket.write(live.tail);
+	if (!(await waitFor(() => (first.component.socket?.bytesRead ?? 0) >= liveBase + live.head.length + live.tail.length, 5000))) {
+		throw new Error("the component never read the live tail fragment");
+	}
+	// Row 0 starts as "row01" from the snapshot; the live output overwrites its start
+	// whether decoded correctly or not. Wait for that evidence instead of relying on a
+	// bare drain, which cannot see socket writes the callback has not enqueued yet.
+	const liveApplied = await waitFor(() => {
+		const buffer = first.component.term.buffer.active;
+		return !(buffer.getLine(buffer.baseY)?.translateToString(true) ?? "").startsWith("row01");
+	}, 5000);
 	await drain(first.component);
 	const firstBuffer = first.component.term.buffer.active;
 	result.a2 = {
+		liveApplied,
 		row0: firstBuffer.getLine(firstBuffer.baseY)?.translateToString(true) ?? "",
 		replacementChars: countReplacementChars(bufferText(first.component)),
 	};
 
 	// --- A3: torn tail at EOF, reconnect, and a fresh connection hydrates clean -
 	const firstToken = first.component.connectionToken;
+	const tornBase = first.component.socket.bytesRead;
 	first.socket.write(torn);
+	if (!(await waitFor(() => first.component.socket.bytesRead >= tornBase + torn.length, 5000))) {
+		throw new Error("the component never read the torn head fragment");
+	}
 	first.socket.end();
-	const reconnected = await waitFor(() => first.component.connectionToken > firstToken, 5_000);
+	// Wait for the close handler to null the socket: that is the window before the
+	// 150 ms reconnect can replace the parser and overwrite any leaked evidence.
+	if (!(await waitFor(() => first.component.socket === null, 5000))) {
+		throw new Error("the component never dropped the torn socket");
+	}
 	await drain(first.component);
+	const tornText = bufferText(first.component);
 	const tornTail = {
-		reconnected,
-		replacementChars: countReplacementChars(bufferText(first.component)),
+		reconnected: false,
+		markerSeen: tornText.includes("TORN"),
+		replacementChars: countReplacementChars(tornText),
 		protocolErrors: first.diagnostics.filter((code) => /error/i.test(code)),
 	};
+	tornTail.reconnected = await waitFor(() => first.component.connectionToken > firstToken, 5_000);
 	const fresh = await attachSplit();
 	result.a3 = { tornTail, fresh: readouts(fresh.component, fresh.diagnostics) };
 } catch (err) {

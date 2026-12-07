@@ -14,12 +14,13 @@ const SCENARIO = join(ROOT_DIR, "test-support", "pty-attach-utf8-split-scenario.
 // was alive. The fake runner cuts the frame line inside `…` and sends the rest only
 // once the component has buffered the first half, so the split is deterministic.
 test("a snapshot frame split inside a multibyte character hydrates clean over a real socket", () => {
-	const out = execFileSync(process.execPath, ["--experimental-transform-types", SCENARIO], {
+	const out = execFileSync(process.execPath, ["--no-warnings", "--experimental-transform-types", SCENARIO], {
 		encoding: "utf8",
 		timeout: 60_000,
 	});
-	assert.ok(out.endsWith("\n"), "the result channel keeps console.log's trailing newline");
-	const parsed = JSON.parse(out.trim().split("\n").filter(Boolean).pop());
+	// The scenario must print exactly one JSON line; parse the whole stdout so any
+	// stray stdout noise fails here instead of being silently skipped.
+	const parsed = JSON.parse(out.trim());
 	assert.equal(parsed.error, null, `scenario error: ${parsed.error}`);
 	// The cuts really land inside the characters (U+2026 = E2 80 A6; U+1F9E0 = F0 9F A7 A0).
 	assert.equal(parsed.split.headLastByte, 0xe2);
@@ -38,10 +39,12 @@ test("a snapshot frame split inside a multibyte character hydrates clean over a 
 	assert.equal(a1.replacementChars, 0, "no U+FFFD anywhere in the hydrated buffer");
 	assert.ok(!a1.header.includes("recovery failed"), `header: ${JSON.stringify(a1.header)}`);
 	// A2
+	assert.equal(parsed.a2.liveApplied, true, "the live marker rendered before the readout was collected");
 	assert.ok(parsed.a2.row0.startsWith("中文🧠输出"), `row 0: ${JSON.stringify(parsed.a2.row0)}`);
 	assert.equal(parsed.a2.replacementChars, 0);
 	// A3
 	assert.equal(parsed.a3.tornTail.reconnected, true, "a torn tail at EOF drops the socket and the component reconnects");
+	assert.equal(parsed.a3.tornTail.markerSeen, false, "a torn output line never reaches the screen");
 	assert.equal(parsed.a3.tornTail.replacementChars, 0, "a torn tail never reaches the screen");
 	assert.deepEqual(parsed.a3.tornTail.protocolErrors, []);
 	assert.equal(parsed.a3.fresh.baseY, 0);
