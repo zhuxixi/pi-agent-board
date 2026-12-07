@@ -43,6 +43,9 @@ export function reduceQueue(queue, event) {
 			return rememberHostProcesses(queue, event.hostInstanceId, event.processes);
 		case "expected_host_unverified":
 			return { ...queue, recoveryRequired: true, recoveryCode: event.code };
+		case "retry_preclaim_launch":
+			if (!queue.recoveryRequired && queue.recoveryCode == null) return queue;
+			return { ...queue, recoveryRequired: false, recoveryCode: null };
 		case "host_verification_lost":
 			return {
 				...queue, recoveryRequired: true, recoveryCode: event.code, entries: queue.entries.map((entry) => {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, renameSync } from "node:fs";
+import { existsSync, lstatSync, renameSync } from "node:fs";
 import { createConnection } from "node:net";
 import { resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -312,14 +312,16 @@ export function createExecutorAdapter({
 		const { sessionId, hostInstanceId, expectedHostInstanceId } = queue;
 		if (!expectedHostInstanceId || expectedHostInstanceId === hostInstanceId) return queue;
 		const host = readHost(root, sessionId);
-		if (!host && hostInstanceId === null) {
+		if (!host && hostFileAbsent(hostPath(root, sessionId)) && hostInstanceId === null) {
 			const create = queue.entries.find((entry) => entry.kind === "create" && entry.state === "queued");
 			const reservation = create && store.getCheckoutReservation(sessionId);
 			// expect_host is written before the launch journal claim, and that claim
-			// precedes every launch side effect. No host plus no matching claim is
+			// precedes every launch side effect. No host file plus no matching claim is
 			// therefore the one pending state that can safely retry the same launch.
+			// A malformed host file also makes readHost null, so absence of the file
+			// itself is checked before writing the journal claim.
 			if (create && reservation?.requestId === create.requestId && reservation.runId === create.runId
-				&& !receiptFor(create.requestId)) return queue;
+				&& !receiptFor(create.requestId)) return changeQueue(queue, { type: "retry_preclaim_launch" });
 		}
 		if (host?.instanceId === expectedHostInstanceId) {
 			queue = rememberHostProcesses(queue, host);
@@ -536,6 +538,15 @@ function readHostedHello({ instanceId, endpointPath, timeoutMs }) {
 
 function problem(code) {
 	return new ApiProblem(409, code, code);
+}
+
+function hostFileAbsent(path) {
+	try {
+		lstatSync(path);
+		return false;
+	} catch (error) {
+		return /** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT";
+	}
 }
 
 function spawnedProcess(host, role) {
