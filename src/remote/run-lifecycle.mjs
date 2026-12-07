@@ -24,14 +24,17 @@ export function idleRunLifecycle() {
 export function reduceRunObservation(state, observation) {
 	const current = state ?? idleRunLifecycle();
 	if (!observation || typeof observation.kind !== "string") return current;
+	if (typeof observation.runId !== "string" || observation.runId.length === 0
+		|| typeof observation.hostInstanceId !== "string" || observation.hostInstanceId.length === 0) {
+		return current;
+	}
 	const { kind } = observation;
 
 	if (kind === "submitted") {
-		if (typeof observation.runId !== "string" || observation.runId.length === 0
-			|| typeof observation.hostInstanceId !== "string" || observation.hostInstanceId.length === 0) {
-			return current;
+		if (current.runId !== null && current.phase !== "idle") {
+			const sameIdentity = current.runId === observation.runId && current.hostInstanceId === observation.hostInstanceId;
+			if (current.phase !== "settled" || sameIdentity) return current;
 		}
-		if (current.runId !== null && current.phase !== "idle" && current.phase !== "settled") return current;
 		return {
 			runId: observation.runId,
 			hostInstanceId: observation.hostInstanceId,
@@ -40,8 +43,11 @@ export function reduceRunObservation(state, observation) {
 		};
 	}
 
-	if (current.runId === null || observation.runId !== current.runId) return current;
-	if (observation.hostInstanceId !== undefined && observation.hostInstanceId !== current.hostInstanceId) return current;
+	// Settlement is final for this exact run and host. Only a submitted
+	// observation for a different identity above can begin another run.
+	if (current.phase === "settled") return current;
+	if (current.runId === null || observation.runId !== current.runId
+		|| observation.hostInstanceId !== current.hostInstanceId) return current;
 
 	if (kind === "agent_start" || kind === "agent_end") {
 		return { ...current, phase: "active" };
@@ -53,7 +59,8 @@ export function reduceRunObservation(state, observation) {
 			aborted: observation.payload?.aborted ?? observation.aborted ?? false,
 		};
 	}
-	if (kind === "outcome_unknown" || kind === "start_deadline") {
+	if ((kind === "outcome_unknown" || kind === "start_deadline")
+		&& (current.phase === "submitted" || current.phase === "outcome_unknown")) {
 		return { ...current, phase: "outcome_unknown" };
 	}
 	// Preview, tool, message, and compaction observations are progress only:

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createConnection } from "node:net";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,7 +63,7 @@ test("A04: agent_end is progress, settled is terminal, stale stop cannot abort",
 	assert.equal(ctl.activeRun().runId, "r1");
 	assert.equal(ctx.pendingPrompts(), 1);
 
-	await pi.emit("agent_start");
+	await emitOwnedStart(pi, "work");
 	await pi.emit("agent_end", { messages: [], willRetry: true });
 	assert.equal(ctl.activeRun().phase, "active");
 	assert.equal((await ctl.handle({ type: "abort", operationId: "o2", runId: "other" })).code, "stale_run");
@@ -104,7 +105,7 @@ test("A04: submission binds identity before Pi and admits one idle pending promp
 test("A04: natural settlement and compaction retain one run identity", async () => {
 	const { ctx, pi, ctl, observations } = lifecycleControl();
 	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "work" });
-	await pi.emit("agent_start");
+	await emitOwnedStart(pi, "work");
 	await pi.emit("session_before_compact", { preparation: {} });
 	await pi.emit("session_compact", { result: {} });
 	await pi.emit("message_end", { message: { role: "assistant" } });
@@ -129,7 +130,7 @@ test("A04: start deadline is outcome_unknown and a later matching observation re
 	assert.equal(observations.at(-1).kind, "outcome_unknown");
 	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "retry" })).code, "run_pending");
 
-	await pi.emit("agent_start");
+	await emitOwnedStart(pi, "work");
 	assert.equal(ctl.activeRun().phase, "active");
 	await pi.emit("agent_settled", { aborted: false });
 	assert.equal(ctl.activeRun(), null);
@@ -140,7 +141,7 @@ test("A04: observed agent_start cancels the bounded start deadline", async () =>
 	const clock = fakeClock();
 	const { pi, ctl, observations } = lifecycleControl({ clock });
 	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "work" });
-	await pi.emit("agent_start");
+	await emitOwnedStart(pi, "work");
 	assert.equal(clock.size(), 0);
 	clock.fire();
 	assert.equal(ctl.activeRun().phase, "active");
@@ -157,7 +158,7 @@ test("A04: observations are retained until adapter acknowledgement", async () =>
 	assert.equal((await ctl.handle({ type: "ack", observationId: submitted.observationId })).code, "acknowledged");
 	assert.equal(ctl.pendingObservations().some((observation) => observation.observationId === submitted.observationId), false);
 
-	await pi.emit("agent_start");
+	await emitOwnedStart(pi, "work");
 	await pi.emit("agent_settled", { aborted: false });
 	assert.equal(ctl.activeRun(), null);
 	assert.ok(ctl.pendingObservations().some((observation) => observation.kind === "agent_settled"));
@@ -228,6 +229,158 @@ test("A04: dedicated socket requires host hello and acknowledges retained observ
 	assert.equal(apiPrompts, 1, "the installer uses pi.sendUserMessage, not a context-only fake seam");
 });
 
+test("review critical 1: unrelated work cannot resolve or abort an unknown submission", async () => {
+	const clock = fakeClock();
+	const { ctx, pi, ctl } = lifecycleControl({ clock });
+	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "bound prompt" });
+	clock.fire();
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+
+	await pi.emit("input", { text: "unrelated prompt", source: "interactive" });
+	await pi.emit("before_agent_start", { prompt: "unrelated prompt" });
+	await pi.emit("agent_start");
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+	assert.notEqual((await ctl.handle({ type: "abort", operationId: "stop", runId: "r1" })).code, "abort_requested");
+	assert.equal(ctx.aborts.length, 0);
+	await pi.emit("agent_settled", { aborted: false });
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+});
+
+test("review critical 2: socket rejects stale command and hello identities before abort", async (t) => {
+	const { ctx, pi, control } = reviewControl(t);
+	const channel = await reviewChannel(control.endpointPath, t);
+	await channel.hello();
+	channel.send({ type: "submit", operationId: "o1", runId: "r1", text: "work" });
+	await waitFor(() => channel.messages.some((message) => message.operationId === "o1" && message.code === "submitted"));
+	await emitOwnedStart(pi, "work");
+
+	channel.send({ type: "abort", operationId: "stale-command", runId: "r1", instanceId: "old-host" });
+	const stale = await waitFor(() => channel.messages.find((message) => message.operationId === "stale-command"));
+	assert.equal(stale.code, "stale_host");
+	assert.equal(ctx.aborts.length, 0);
+
+	channel.send({ type: "hello", instanceId: "old-host" });
+	await waitFor(() => channel.messages.some((message) => message.code === "stale_host" && !message.operationId));
+	channel.send({ type: "abort", operationId: "after-stale-hello", runId: "r1", instanceId: "h1" });
+	const unbound = await waitFor(() => channel.messages.find((message) => message.operationId === "after-stale-hello"));
+	assert.equal(unbound.code, "hello_required");
+	assert.equal(ctx.aborts.length, 0);
+});
+
+test("review important 1: reducer requires host identity and never reopens settlement", () => {
+	const bound = reduceRunObservation(null, { kind: "submitted", runId: "r1", hostInstanceId: "h1" });
+	const active = reduceRunObservation(bound, { kind: "agent_start", runId: "r1", hostInstanceId: "h1" });
+	const settled = reduceRunObservation(active, { kind: "agent_settled", runId: "r1", hostInstanceId: "h1", payload: { aborted: false } });
+	assert.equal(reduceRunObservation(settled, { kind: "agent_end", runId: "r1", hostInstanceId: "h1" }), settled);
+	assert.equal(reduceRunObservation(settled, { kind: "start_deadline", runId: "r1", hostInstanceId: "h1" }), settled);
+	assert.equal(reduceRunObservation(settled, { kind: "submitted", runId: "r1", hostInstanceId: "h1" }), settled);
+	assert.equal(reduceRunObservation(active, { kind: "agent_start", runId: "r1" }), active);
+	assert.equal(reduceRunObservation(active, { kind: "agent_settled", runId: "r1", payload: { aborted: true } }), active);
+	assert.equal(reduceRunObservation(active, { kind: "agent_end", hostInstanceId: "h1" }), active);
+	const next = reduceRunObservation(settled, { kind: "submitted", runId: "r2", hostInstanceId: "h1" });
+	assert.equal(next.runId, "r2");
+	assert.equal(next.phase, "submitted");
+});
+
+test("review important 2: late send rejection cannot change the next run or clear its timer", async () => {
+	const clock = fakeClock();
+	const ctx = fakePiContext();
+	let rejectFirst;
+	const { pi, ctl } = lifecycleControl({
+		ctx,
+		clock,
+		sendUserMessage: (text) => {
+			ctx.sendUserMessage(text);
+			if (text === "one") return new Promise((_, reject) => {
+				rejectFirst = reject;
+			});
+			return undefined;
+		},
+	});
+	const first = ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "one" });
+	await emitOwnedStart(pi, "one");
+	await pi.emit("agent_settled", { aborted: false });
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "two" })).code, "submitted");
+	assert.equal(ctl.activeRun().runId, "r2");
+	assert.equal(ctl.activeRun().phase, "submitted");
+	assert.equal(clock.size(), 1);
+
+	rejectFirst(new Error("late rejection"));
+	assert.equal((await first).code, "outcome_unknown");
+	assert.equal(ctl.activeRun().runId, "r2");
+	assert.equal(ctl.activeRun().phase, "submitted");
+	assert.equal(clock.size(), 1);
+});
+
+test("review important 3: split UTF-8 prompts survive the socket decoder", async (t) => {
+	const { ctx, control } = reviewControl(t);
+	const channel = await reviewChannel(control.endpointPath, t);
+	await channel.hello();
+	const text = "work \uD83E\uDD80 \uD83E\uDD80 \uD83E\uDD80";
+	const payload = Buffer.from(`${JSON.stringify({ type: "submit", operationId: "o1", runId: "r1", text })}\n`, "utf8");
+	// Split inside a multi-byte character rather than at a JavaScript boundary.
+	const marker = Buffer.from("\uD83E\uDD80");
+	const markerIndex = payload.indexOf(marker);
+	channel.socket.write(payload.subarray(0, markerIndex + 1));
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	channel.socket.write(payload.subarray(markerIndex + 1));
+	await waitFor(() => channel.messages.some((message) => message.operationId === "o1" && message.code === "submitted"));
+	assert.equal(ctx.prompts[0].text, text);
+});
+
+test("review important 3: command rejections become socket errors without unhandled rejection", async (t) => {
+	const { pi, control } = reviewControl(t, {
+		abort: () => {
+			throw new Error("abort failed");
+		},
+	});
+	const channel = await reviewChannel(control.endpointPath, t);
+	await channel.hello();
+	channel.send({ type: "submit", operationId: "o1", runId: "r1", text: "work" });
+	await waitFor(() => channel.messages.some((message) => message.operationId === "o1" && message.code === "submitted"));
+	await emitOwnedStart(pi, "work");
+	channel.send({ type: "abort", operationId: "stop", runId: "r1" });
+	const result = await waitFor(() => channel.messages.find((message) => message.operationId === "stop"));
+	assert.equal(result.code, "internal_error");
+});
+
+test("review important 4: bind collision cleanup preserves the other server's endpoint", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "remote-hosted-collision-"));
+	const endpointPath = join(directory, "control.sock");
+	const other = createServer();
+	let control;
+	try {
+		other.listen(endpointPath);
+		await once(other, "listening");
+		const ctx = fakePiContext();
+		const pi = fakePiApi(ctx);
+		control = installHostedControl(pi, {
+			viewId: "v1",
+			instanceId: "h1",
+			context: ctx,
+			endpointPath,
+			onObservation: () => {},
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		control.close();
+		assert.equal(existsSync(endpointPath), true);
+	} finally {
+		control?.close();
+		if (other.listening) await new Promise((resolve) => other.close(resolve));
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("review important 3: JSON null is rejected without dropping the connection", async (t) => {
+	const { control } = reviewControl(t);
+	const channel = await reviewChannel(control.endpointPath, t);
+	await waitFor(() => channel.messages.some((message) => message.type === "hello"));
+	channel.socket.write("null\n");
+	await waitFor(() => channel.messages.some((message) => message.code === "invalid_message"));
+	await channel.hello();
+	assert.equal(channel.messages.at(-1).type, "hello");
+});
+
 test("A04: remote load hook requires both child flags and bypasses legacy agent_end", () => {
 	const source = readFileSync(ENTRY, "utf8");
 	assert.match(source, /AGENT_BOARD_CHILD === "1"\s*&&\s*process\.env\.AGENT_BOARD_REMOTE_WORKER === "1"/);
@@ -241,6 +394,61 @@ test("remote fake service exposes PTY availability without launching", async () 
 	const available = fakeService();
 	assert.equal((await available.ensureReservedSession({ viewId: "v1", worktreePath: "/work" })).hostInstanceId, "h1");
 });
+
+function reviewControl(t, contextOptions = {}) {
+	const directory = mkdtempSync(join(tmpdir(), "remote-hosted-review-"));
+	const ctx = fakePiContext(contextOptions);
+	const pi = fakePiApi(ctx);
+	const control = installHostedControl(pi, {
+		viewId: "v1",
+		instanceId: "h1",
+		context: ctx,
+		endpointPath: join(directory, "control.sock"),
+		onObservation: () => {},
+	});
+	t.after(() => {
+		control.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+	return { ctx, pi, control };
+}
+
+async function reviewChannel(endpointPath, t) {
+	const socket = createConnection(endpointPath);
+	const messages = [];
+	let buffer = "";
+	socket.on("error", () => {});
+	socket.on("data", (chunk) => {
+		buffer += chunk.toString("utf8");
+		let newline = buffer.indexOf("\n");
+		while (newline >= 0) {
+			const line = buffer.slice(0, newline);
+			buffer = buffer.slice(newline + 1);
+			if (line) messages.push(JSON.parse(line));
+			newline = buffer.indexOf("\n");
+		}
+	});
+	t.after(() => socket.destroy());
+	await waitFor(() => messages.some((message) => message.type === "hello"));
+	return {
+		socket,
+		messages,
+		send(message) {
+			socket.write(`${JSON.stringify(message)}\n`);
+		},
+		async hello() {
+			const count = messages.filter((message) => message.type === "hello").length;
+			socket.write(`${JSON.stringify({ type: "hello", instanceId: "h1" })}\n`);
+			await waitFor(() => messages.filter((message) => message.type === "hello").length > count);
+		},
+	};
+}
+
+async function emitOwnedStart(pi, text) {
+	await pi.emit("input", { text, source: "extension" });
+	await pi.emit("before_agent_start", { prompt: text });
+	await pi.emit("agent_start");
+}
 
 async function waitFor(find, timeoutMs = 2_000) {
 	const deadline = Date.now() + timeoutMs;

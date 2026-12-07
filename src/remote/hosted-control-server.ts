@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { defaultRoot } from "../core/paths.mjs";
 import { reduceRunObservation } from "./run-lifecycle.mjs";
@@ -96,6 +97,8 @@ export function createHostedControlCore(
 ): HostedControlCore {
 	let context = initialContext;
 	let state: HostedRunState | null = null;
+	let boundPrompt: string | null = null;
+	let promptCorrelation: "awaiting_input" | "awaiting_before_agent_start" | "confirmed" = "awaiting_input";
 	let closed = false;
 	let sequence = 0;
 	let startDeadline: unknown = null;
@@ -168,6 +171,32 @@ export function createHostedControlCore(
 		context.recordLifecycle?.(event);
 		if (closed || state === null || typeof event?.type !== "string") return;
 		const { type, ...payload } = event;
+
+		// Pi exposes the originating extension input and the expanded prompt as
+		// separate events. Require both to match this exact submission before any
+		// later agent event can affect its run identity.
+		if (type === "input") {
+			if (promptCorrelation === "confirmed" && state.phase === "active") return;
+			const matches = event.text === boundPrompt && event.source === "extension" && event.streamingBehavior === undefined;
+			if (matches && promptCorrelation !== "confirmed") {
+				promptCorrelation = "awaiting_before_agent_start";
+				reduce(type, payload);
+			} else if (!matches) {
+				promptCorrelation = "awaiting_input";
+			}
+			return;
+		}
+		if (type === "before_agent_start") {
+			if (promptCorrelation === "awaiting_before_agent_start" && event.prompt === boundPrompt) {
+				promptCorrelation = "confirmed";
+				reduce(type, payload);
+			} else if (promptCorrelation !== "confirmed" || event.prompt !== boundPrompt) {
+				promptCorrelation = "awaiting_input";
+			}
+			return;
+		}
+		if (promptCorrelation !== "confirmed") return;
+
 		if (type === "agent_start" || type === "agent_end" || type === "agent_settled") {
 			clearStartDeadline();
 		}
@@ -176,18 +205,24 @@ export function createHostedControlCore(
 			// The terminal observation above retains the identity for replay. The
 			// live binding is released only after Pi's notification-only boundary.
 			state = null;
+			boundPrompt = null;
+			promptCorrelation = "awaiting_input";
 			clearStartDeadline();
 		}
 	}
 
-	function markOutcomeUnknown(reason: string): void {
+	function markOutcomeUnknown(reason: string, expected?: HostedRunState): void {
 		if (state === null || state.phase !== "submitted") return;
+		if (expected && (state.runId !== expected.runId || state.hostInstanceId !== expected.hostInstanceId)) return;
 		clearStartDeadline();
 		reduce("outcome_unknown", { reason });
 	}
 
 	async function handle(message: HostedControlMessage): Promise<HostedControlResult> {
-		if (message?.type === "hello") {
+		if (!message || typeof message !== "object" || typeof message.type !== "string") {
+			return { type: "result", code: "invalid_message" };
+		}
+		if (message.type === "hello") {
 			if (message.instanceId !== options.instanceId) {
 				return { type: "result", code: "stale_host", instanceId: options.instanceId };
 			}
@@ -225,6 +260,8 @@ export function createHostedControlCore(
 				hostInstanceId: options.instanceId,
 			}) as HostedRunState;
 			const bound = state;
+			boundPrompt = message.text;
+			promptCorrelation = "awaiting_input";
 			startDeadline = clock.setTimeout(() => {
 				if (state === bound) markOutcomeUnknown("start_deadline");
 			}, startDeadlineMs);
@@ -234,7 +271,7 @@ export function createHostedControlCore(
 				if (sending && typeof sending === "object" && "then" in sending) await sending;
 				return { type: "result", code: "submitted", operationId: message.operationId, runId: message.runId };
 			} catch {
-				markOutcomeUnknown("send_user_message_failed");
+				markOutcomeUnknown("send_user_message_failed", bound);
 				return { type: "result", code: "outcome_unknown", operationId: message.operationId, runId: message.runId };
 			}
 		}
@@ -247,6 +284,12 @@ export function createHostedControlCore(
 			// be this host, this run, and non-idle in the same event-loop callback.
 			if (active.hostInstanceId !== options.instanceId || message.instanceId !== undefined && message.instanceId !== active.hostInstanceId) {
 				return { type: "result", code: "stale_host", operationId: message.operationId, runId: message.runId };
+			}
+			if (promptCorrelation !== "confirmed") {
+				return { type: "result", code: "outcome_unknown", operationId: message.operationId, runId: message.runId };
+			}
+			if (active.phase !== "active") {
+				return { type: "result", code: "run_not_active", operationId: message.operationId, runId: message.runId };
 			}
 			if (context.isIdle() !== false) {
 				return { type: "result", code: "stale_run", operationId: message.operationId, runId: message.runId };
@@ -318,6 +361,7 @@ export function installHostedControl(
 	let core: HostedControlCore | null = null;
 	let unregisterLifecycle: (() => void) | null = null;
 	let server: Server | null = null;
+	let endpointOwned = false;
 	let closed = false;
 	const sockets = new Set<Socket>();
 	const boundSockets = new WeakMap<Socket, boolean>();
@@ -340,6 +384,7 @@ export function installHostedControl(
 	function onConnection(socket: Socket): void {
 		sockets.add(socket);
 		boundSockets.set(socket, false);
+		const decoder = new StringDecoder("utf8");
 		let buffer = "";
 		socket.on("error", () => {
 			// A disconnected adapter can reconnect and replay pending observations.
@@ -347,7 +392,7 @@ export function installHostedControl(
 		socket.on("close", () => sockets.delete(socket));
 		send(socket, { type: "hello", instanceId: options.instanceId, viewId: options.viewId });
 		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
+			buffer += decoder.write(chunk);
 			if (buffer.length > 128 * 1024) {
 				socket.destroy();
 				return;
@@ -358,15 +403,22 @@ export function installHostedControl(
 				buffer = buffer.slice(newline + 1);
 				newline = buffer.indexOf("\n");
 				if (!line) continue;
-				let message: HostedControlMessage;
+				let parsed: unknown;
 				try {
-					message = JSON.parse(line) as HostedControlMessage;
+					parsed = JSON.parse(line) as unknown;
 				} catch {
 					send(socket, { type: "result", code: "invalid_message" });
 					continue;
 				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+					|| typeof (parsed as {type?: unknown}).type !== "string") {
+					send(socket, { type: "result", code: "invalid_message" });
+					continue;
+				}
+				const message = parsed as HostedControlMessage;
 				if (message.type === "hello") {
 					if (message.instanceId !== options.instanceId) {
+						boundSockets.set(socket, false);
 						send(socket, { type: "result", code: "stale_host", instanceId: options.instanceId });
 						continue;
 					}
@@ -379,11 +431,17 @@ export function installHostedControl(
 					send(socket, { type: "result", code: "hello_required", operationId: message.operationId });
 					continue;
 				}
+				if (message.instanceId !== undefined && message.instanceId !== options.instanceId) {
+					send(socket, { type: "result", code: "stale_host", operationId: message.operationId, runId: message.runId });
+					continue;
+				}
 				if (!core) {
 					send(socket, { type: "result", code: "not_ready", operationId: message.operationId });
 					continue;
 				}
-				void core.handle({ ...message, instanceId: options.instanceId }).then((result) => send(socket, result));
+				void core.handle(message).then((result) => send(socket, result)).catch(() => {
+					send(socket, { type: "result", code: "internal_error", operationId: message.operationId, runId: message.runId });
+				});
 			}
 		});
 	}
@@ -406,6 +464,7 @@ export function installHostedControl(
 			// Hosted control must never take down the ordinary Pi session.
 		});
 		server.listen(endpointPath, () => {
+			endpointOwned = true;
 			if (process.platform !== "win32") {
 				try {
 					chmodSync(endpointPath, 0o600);
@@ -436,13 +495,14 @@ export function installHostedControl(
 		sockets.clear();
 		server?.close();
 		server = null;
-		if (process.platform !== "win32") {
+		if (endpointOwned && process.platform !== "win32") {
 			try {
 				unlinkSync(endpointPath);
 			} catch {
 				// Already removed or never bound.
 			}
 		}
+		endpointOwned = false;
 	}
 
 	return { endpointPath, close };
