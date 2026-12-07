@@ -12,7 +12,7 @@
 
 **Worktree:** every path below is relative to `WT=/home/elling/work/git-repo/pi-agent-board/.pi/worktrees/issue-321-attach-utf8-decode`; run every command from `$WT` (`cd "$WT"` in a subshell or `git -C "$WT"`). Never touch the main checkout.
 
-**Spec deviation, declared:** A3's "second connection after a reconnect" half is narrowed to "the component reconnects after a torn tail, and a *fresh* component/connection hydrates the same split frame clean again". A real reconnect goes through the `reconcile` identity gate (`terminal-attach-client.mjs` `reconnect()`/`sendReconcile()`), which needs a fake runner answering `hello` identity and `reconcile_result`; that handshake is exercised by the existing reconnect suites (`test/pty-attach-geometry-gate.test.mjs` `reconnect-before-deadline`, `reconnect-rearms-deadline`) over the same decoder path, so a dedicated harness here adds no coverage of the decode. Say so in the PR description.
+**Spec conformance note:** an earlier draft narrowed A3's post-reconnect half; the whole-branch review showed the full case is reachable in this harness (the fake runner sends no `instanceId`, so `reconnect()` takes the direct subscribe path) and that the geometry-gate reconnect suites bypass the socket decoder — the narrowing was withdrawn and A3 is implemented in full (`a3.afterReconnect` asserts the A1 readouts on the reconnected component).
 
 ## Global Constraints
 
