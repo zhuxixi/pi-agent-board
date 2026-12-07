@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 
 import { openRequestStore } from "../src/remote/request-store.mjs";
 import { ApiProblem } from "../src/remote/protocol.mjs";
+import { worktreePathFor } from "../src/remote/workspace-registry.mjs";
 
 const DAY_MS = 24 * 3600 * 1000;
 
@@ -33,8 +34,8 @@ function testDatabase(t) {
 	};
 }
 
-function operationInput(overrides = {}) {
-	return {
+function operationInput(db, overrides = {}) {
+	const input = {
 		generation: "g1",
 		principalId: "p1",
 		requestId: crypto.randomUUID(),
@@ -46,13 +47,34 @@ function operationInput(overrides = {}) {
 		now: 1,
 		...overrides,
 	};
+	if (input.kind === "create") {
+		input.reservation = {
+			workspaceId: input.target,
+			worktreePath: join(dirname(db.path), worktreePathFor(input.target, input.sessionId)),
+		};
+	}
+	return input;
 }
+
+test("ledger: new create requires a valid reservation and rejection leaves both tables empty", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	const observer = db.open();
+	const { reservation, ...input } = operationInput(db);
+	for (const attempt of [input, { ...input, reservation: null }, { ...input, reservation: { ...reservation, worktreePath: "relative" } }]) {
+		assert.throws(() => store.admitOperation(attempt), { status: 400, code: "invalid_reservation" });
+		assert.equal(observer.getOperation(input), null);
+		assert.equal(observer.getCheckoutReservation(input.sessionId), null);
+	}
+	assert.equal(store.admitOperation({ ...input, reservation }).created, true);
+	assert.equal(observer.getCheckoutReservation(input.sessionId).requestId, input.requestId);
+});
 
 test("ledger: duplicate create returns the original receipt; conflict is rejected atomically", (t) => {
 	const db = testDatabase(t);
 	const firstStore = db.open();
 	const secondStore = db.open();
-	const input = operationInput();
+	const input = operationInput(db);
 	const first = firstStore.admitOperation(input);
 	assert.equal(first.created, true);
 	assert.deepEqual(first.receipt, {
@@ -69,11 +91,12 @@ test("ledger: duplicate create returns the original receipt; conflict is rejecte
 		updatedAt: 1,
 	});
 
-	const again = secondStore.admitOperation({ ...input, payload: { prompt: "x" } });
+	const { reservation, ...retry } = input;
+	const again = secondStore.admitOperation({ ...retry, payload: { prompt: "x" } });
 	assert.equal(again.created, false);
 	assert.deepEqual(again.receipt, first.receipt);
 	assert.throws(
-		() => secondStore.admitOperation({ ...input, payload: { prompt: "different" } }),
+		() => secondStore.admitOperation({ ...retry, payload: { prompt: "different" } }),
 		(error) => {
 			assert.ok(error instanceof ApiProblem);
 			assert.equal(error.status, 409);
@@ -82,14 +105,15 @@ test("ledger: duplicate create returns the original receipt; conflict is rejecte
 		},
 	);
 	assert.deepEqual(firstStore.getOperation(input), first.receipt);
+	assert.equal(firstStore.getCheckoutReservation(input.sessionId).worktreePath, reservation.worktreePath);
 	assert.equal(firstStore.getOperation({ ...input, principalId: "other" }), null);
 });
 
 test("ledger: operation state changes are durable and unsettled recovery excludes terminal receipts", (t) => {
 	const db = testDatabase(t);
 	const store = db.open();
-	const first = operationInput();
-	const second = operationInput({ requestId: crypto.randomUUID(), now: 2 });
+	const first = operationInput(db);
+	const second = operationInput(db, { sessionId: "s2", runId: "r2", now: 2 });
 	store.admitOperation(first);
 	store.admitOperation(second);
 
@@ -123,7 +147,7 @@ test("ledger: state updates use full receipt identity and ambiguous UUID-only wr
 	];
 	const receipts = new Map();
 	for (const identity of identities) {
-		const input = operationInput({ ...identity, requestId });
+		const input = operationInput(db, { ...identity, requestId, kind: "follow_up", target: "s1" });
 		receipts.set(identityKey(identity), store.admitOperation(input).receipt);
 	}
 
@@ -208,7 +232,7 @@ test("ledger: expired cursor resets and retention never removes operation receip
 	const db = testDatabase(t);
 	const store = db.open();
 	store.setGeneration("g1");
-	const operation = operationInput();
+	const operation = operationInput(db);
 	const admitted = store.admitOperation(operation);
 	const first = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { preview: "one" }, now: 1 });
 	const second = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { preview: "two" }, now: 2 });

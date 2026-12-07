@@ -108,7 +108,7 @@ export function openRequestStore(dbPath) {
 				return { receipt: operationReceipt(existing), created: false };
 			}
 
-			if (input.reservation !== undefined) reserveCheckout(input);
+			if (input.kind === "create" || input.reservation !== undefined) reserveCheckout(input);
 			db.prepare(`
 				INSERT INTO operations(
 					generation, principal_id, request_id, fingerprint, kind, target,
