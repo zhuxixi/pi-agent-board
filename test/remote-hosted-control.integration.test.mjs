@@ -118,6 +118,9 @@ test("A04: natural settlement and compaction retain one run identity", async () 
 	await emitOwnedStart(pi, "work");
 	await pi.emit("session_before_compact", { preparation: {} });
 	await pi.emit("session_compact", { result: {} });
+	// Pi can start another agent loop after agent_end without a new prompt.
+	await pi.emit("agent_end", { messages: [] });
+	await pi.emit("agent_start");
 	await pi.emit("message_end", { message: { role: "assistant" } });
 	await pi.emit("agent_end", { messages: [], willRetry: false });
 	assert.equal(ctl.activeRun().phase, "active");
@@ -125,6 +128,7 @@ test("A04: natural settlement and compaction retain one run identity", async () 
 	assert.equal(ctx.aborts.length, 0);
 	assert.equal(ctl.activeRun(), null);
 	assert.equal(observations.at(-1).payload.aborted, false);
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "next" })).code, "submitted");
 	assert.ok(observations.some((observation) => observation.kind === "session_before_compact"));
 	assert.ok(observations.some((observation) => observation.kind === "session_compact"));
 	assert.ok(observations.some((observation) => observation.kind === "message_end"));
@@ -169,6 +173,7 @@ test("A04: observations are retained until adapter acknowledgement", async () =>
 	assert.equal(ctl.pendingObservations().some((observation) => observation.observationId === submitted.observationId), false);
 
 	await emitOwnedStart(pi, "work");
+	await pi.emit("agent_end", { messages: [] });
 	await pi.emit("agent_settled", { aborted: false });
 	assert.equal(ctl.activeRun(), null);
 	assert.ok(ctl.pendingObservations().some((observation) => observation.kind === "agent_settled"));
@@ -309,6 +314,7 @@ test("review important 2: late send rejection cannot change the next run or clea
 	});
 	const first = ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "one" });
 	await emitOwnedStart(pi, "one");
+	await pi.emit("agent_end", { messages: [] });
 	await pi.emit("agent_settled", { aborted: false });
 	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "two" })).code, "submitted");
 	assert.equal(ctl.activeRun().runId, "r2");
@@ -419,6 +425,18 @@ test("review R2 reducer: settled tombstones survive later runs and unknown is te
 	assert.equal(reduceRunObservation(unknown, { kind: "agent_start", runId: "r2", hostInstanceId: "h1" }), unknown);
 });
 
+test("review R4 reducer: active quarantine is identity-fenced and final", () => {
+	const identity = { runId: "r1", hostInstanceId: "h1" };
+	const submitted = reduceRunObservation(null, { ...identity, kind: "submitted" });
+	const active = reduceRunObservation(submitted, { ...identity, kind: "agent_start" });
+	assert.equal(reduceRunObservation(active, { ...identity, kind: "start_deadline" }), active);
+	assert.equal(reduceRunObservation(active, { ...identity, kind: "outcome_unknown", hostInstanceId: "other" }), active);
+	const unknown = reduceRunObservation(active, { ...identity, kind: "outcome_unknown" });
+	assert.deepEqual(unknown, { ...identity, phase: "outcome_unknown", aborted: null });
+	assert.equal(reduceRunObservation(unknown, { ...identity, kind: "agent_settled" }), unknown);
+	assert.equal(reduceRunObservation(unknown, { ...identity, kind: "submitted", runId: "r2" }), unknown);
+});
+
 test("review R2 attempts: stale rejection and timeout cannot touch a same-ID attempt", async () => {
 	const clock = fakeClock();
 	const ctx = fakePiContext();
@@ -437,6 +455,7 @@ test("review R2 attempts: stale rejection and timeout cannot touch a same-ID att
 	const first = ctl.handle({ type: "submit", operationId: "o1", runId: "same-run", text: "one" });
 	const firstTimeout = clock.lastId();
 	await emitOwnedStart(pi, "one");
+	await pi.emit("agent_end", { messages: [] });
 	await pi.emit("agent_settled", { aborted: false });
 	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "same-run", text: "two" })).code, "submitted");
 	assert.equal(clock.size(), 1);
@@ -466,32 +485,76 @@ test("review R2 socket: invalid identifiers receive safe bounded errors before d
 	await channel.hello();
 });
 
-test("review R3 overlap: only idle settlement without pending messages releases the owned run", async () => {
-	const ctx = fakePiContext({ autoSettle: false });
-	const { pi, ctl, observations } = lifecycleControl({ ctx });
+test("review R4: overlapping prompt quarantines the run before an idle settlement", async () => {
+	const { ctx, pi, ctl, observations } = lifecycleControl();
 	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "owned" });
 	await emitOwnedStart(pi, "owned");
+	assert.equal(ctx.isIdle(), false);
 	await pi.emit("before_agent_start", { prompt: "unrelated" });
-	ctx.setPendingMessages(1);
+	const atOverlap = ctl.activeRun();
+	const quarantine = observations.at(-1);
+	const stopWhileBusy = await ctl.handle({ type: "abort", operationId: "stop-busy", runId: "r1" });
 
-	// Pi can emit an unrelated settlement from finally while owned work is
-	// still active or queued. That unkeyed event is not terminal evidence.
+	// Pi's finally resets the session-active flag even though the overlapping
+	// prompt was rejected and the original loop has yet to emit agent_end.
 	await pi.emit("agent_settled", { aborted: false });
-	assert.equal(ctl.activeRun().phase, "active");
-	assert.equal(observations.filter((observation) => observation.kind === "agent_settled").length, 0);
-	assert.equal((await ctl.handle({ type: "abort", operationId: "wrong", runId: "other" })).code, "stale_run");
+	assert.equal(ctx.isIdle(), true);
+	assert.equal(ctx.hasPendingMessages(), false);
+	assert.equal(ctx.pendingPrompts(), 1);
+	assert.equal(observations.some((observation) => observation.kind === "agent_settled"), false);
+	assert.deepEqual(atOverlap, { runId: "r1", hostInstanceId: "h1", phase: "outcome_unknown", aborted: null });
+	assert.equal(quarantine.kind, "outcome_unknown");
+	assert.equal(quarantine.runId, "r1");
+	assert.equal(quarantine.hostInstanceId, "h1");
+	assert.deepEqual(quarantine.payload, { reason: "unexpected_prompt_lifecycle", event: "before_agent_start" });
+	assert.deepEqual(ctl.activeRun(), atOverlap);
+	assert.equal(stopWhileBusy.code, "outcome_unknown");
+	assert.equal((await ctl.handle({ type: "abort", operationId: "stop-idle", runId: "r1" })).code, "outcome_unknown");
 	assert.equal(ctx.aborts.length, 0);
-	assert.equal((await ctl.handle({ type: "abort", operationId: "stop", runId: "r1" })).code, "abort_requested");
-	assert.equal(ctx.aborts.length, 1);
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "next" })).code, "run_pending");
 
-	ctx.setPendingMessages(0);
-	ctx.setIdle(true);
-	await pi.emit("agent_settled", { aborted: true });
-	assert.equal(ctl.activeRun(), null);
-	assert.equal(observations.filter((observation) => observation.kind === "agent_settled").length, 1);
-	assert.equal(observations.find((observation) => observation.kind === "agent_settled").payload.aborted, true);
-	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "next" })).code, "submitted");
+	await pi.emit("agent_end", { messages: [] });
+	await pi.emit("agent_settled", { aborted: false });
+	assert.equal(ctx.pendingPrompts(), 0);
+	assert.deepEqual(ctl.activeRun(), atOverlap);
+	assert.equal(observations.at(-1), quarantine);
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o3", runId: "r3", text: "later" })).code, "run_pending");
+	assert.deepEqual(ctx.prompts.map((prompt) => prompt.text), ["owned"]);
 });
+
+for (const [description, event, payload] of [
+	["identical extension input", "input", { text: "owned", source: "extension" }],
+	["identical before_agent_start", "before_agent_start", { prompt: "owned" }],
+	["a second agent_start before agent_end", "agent_start", {}],
+	["agent_settled before agent_end", "agent_settled", { aborted: false }],
+]) {
+	test(`review R4: ${description} quarantines an active binding`, async () => {
+		const { pi, ctl, observations } = lifecycleControl();
+		await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "owned" });
+		await emitOwnedStart(pi, "owned");
+		await pi.emit(event, payload);
+		assert.equal(ctl.activeRun()?.phase, "outcome_unknown");
+		assert.equal(observations.at(-1).kind, "outcome_unknown");
+	});
+}
+
+for (const [description, event, payload] of [
+	["a second input before before_agent_start", "input", { text: "owned", source: "extension" }],
+	["a mismatched before_agent_start", "before_agent_start", { prompt: "unrelated" }],
+	["agent_start before before_agent_start", "agent_start", {}],
+	["message_start before agent_start", "message_start", { message: { role: "user" } }],
+]) {
+	test(`review R4: ${description} quarantines a submitted binding`, async () => {
+		const clock = fakeClock();
+		const { pi, ctl, observations } = lifecycleControl({ clock });
+		await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "owned" });
+		await pi.emit("input", { text: "owned", source: "extension" });
+		await pi.emit(event, payload);
+		assert.equal(ctl.activeRun().phase, "outcome_unknown");
+		assert.equal(clock.size(), 0);
+		assert.equal(observations.at(-1).kind, "outcome_unknown");
+	});
+}
 
 test("A04: remote load hook requires both child flags and bypasses legacy agent_end", () => {
 	const source = readFileSync(ENTRY, "utf8");

@@ -27,7 +27,6 @@ export interface HostedObservation {
 
 export interface HostedControlContext {
 	isIdle(): boolean;
-	hasPendingMessages(): boolean;
 	abort(): void;
 	sendUserMessage?(text: string): void | Promise<void>;
 	/** Test instrumentation; real Pi contexts simply omit this hook. */
@@ -100,7 +99,8 @@ export function createHostedControlCore(
 	let state: HostedRunState | null = null;
 	let activeAttempt: { runId: string; hostInstanceId: string } | null = null;
 	let boundPrompt: string | null = null;
-	let promptCorrelation: "awaiting_input" | "awaiting_before_agent_start" | "confirmed" = "awaiting_input";
+	let promptStage: "awaiting_input" | "awaiting_before_agent_start" | "awaiting_agent_start"
+		| "agent_running" | "after_agent_end" = "awaiting_input";
 	let closed = false;
 	let sequence = 0;
 	let startDeadline: unknown = null;
@@ -172,62 +172,78 @@ export function createHostedControlCore(
 		if (eventContext) context = eventContext;
 		context.recordLifecycle?.(event);
 		if (closed || state === null || typeof event?.type !== "string") return;
+		// Worker-local recovery must resolve quarantine before any new handoff.
+		if (state.phase === "outcome_unknown" || state.phase === "settled") return;
 		const { type, ...payload } = event;
-		// R2: uncertainty is a quarantined terminal state. Source/text matching
-		// cannot prove identity, so no later Pi event may reassociate this attempt.
-		if (state.phase === "outcome_unknown") return;
 
-		// Pi exposes the originating extension input and the expanded prompt as
-		// separate events. Require both to match this exact submission before any
-		// later agent event can affect its run identity.
-		if (type === "input") {
-			if (promptCorrelation === "confirmed") return;
-			const matches = event.text === boundPrompt && event.source === "extension" && event.streamingBehavior === undefined;
-			if (matches) {
-				promptCorrelation = "awaiting_before_agent_start";
-				reduce(type, payload);
-			} else {
-				promptCorrelation = "awaiting_input";
-			}
-			return;
-		}
-		if (type === "before_agent_start") {
-			// Confirmed ownership survives unrelated overlaps through settlement.
-			if (promptCorrelation === "confirmed") return;
-			if (promptCorrelation === "awaiting_before_agent_start" && event.prompt === boundPrompt) {
-				promptCorrelation = "confirmed";
+		// Pi's events have no submission ID. Any unexpected boundary makes all
+		// subsequent events ambiguous, even when settlement makes Pi report idle.
+		switch (type) {
+			case "input":
+				if (promptStage !== "awaiting_input" || event.text !== boundPrompt
+					|| event.source !== "extension" || event.streamingBehavior !== undefined) {
+					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
+				}
+				promptStage = "awaiting_before_agent_start";
+				break;
+			case "before_agent_start":
+				if (promptStage !== "awaiting_before_agent_start" || event.prompt !== boundPrompt) {
+					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
+				}
+				promptStage = "awaiting_agent_start";
 				clearStartDeadline();
-				reduce(type, payload);
-			} else {
-				promptCorrelation = "awaiting_input";
-			}
-			return;
+				break;
+			case "agent_start":
+				// Pi can start another loop for an automatic continuation.
+				if (promptStage !== "awaiting_agent_start" && promptStage !== "after_agent_end") {
+					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
+				}
+				promptStage = "agent_running";
+				break;
+			case "agent_end":
+				if (promptStage !== "agent_running") {
+					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
+				}
+				promptStage = "after_agent_end";
+				break;
+			case "agent_settled":
+				if (promptStage !== "after_agent_end") {
+					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
+				}
+				break;
+			case "message_start":
+			case "message_update":
+			case "message_end":
+			case "tool_execution_start":
+			case "tool_execution_update":
+			case "tool_execution_end":
+				if (promptStage !== "agent_running") {
+					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
+				}
+				break;
+			default:
+				if (promptStage === "awaiting_input" || promptStage === "awaiting_before_agent_start") return;
 		}
-		if (promptCorrelation !== "confirmed") return;
-		// R3: an unkeyed settlement may belong to rejected overlapping work.
-		// Finalize only when Pi reports no active or queued work at this boundary.
-		if (type === "agent_settled" && (!context.isIdle() || context.hasPendingMessages())) return;
 
-		if (type === "agent_start" || type === "agent_end" || type === "agent_settled") {
-			clearStartDeadline();
-		}
 		const reduced = reduce(type, payload);
 		if (type === "agent_settled" && reduced?.phase === "settled") {
-			// The terminal observation above retains the identity for replay. The
-			// live binding is released only after Pi's notification-only boundary.
+			// The terminal observation above retains the identity for replay.
 			state = null;
 			activeAttempt = null;
 			boundPrompt = null;
-			promptCorrelation = "awaiting_input";
-			clearStartDeadline();
+			promptStage = "awaiting_input";
 		}
 	}
 
-	function markOutcomeUnknown(reason: string, attempt: { runId: string; hostInstanceId: string }): void {
-		// Attempt identity, not reusable run/host strings, fences late callbacks.
-		if (activeAttempt !== attempt || state === null || state.phase !== "submitted") return;
+	function quarantine(payload: { reason: string; event?: string }): void {
 		clearStartDeadline();
-		reduce("outcome_unknown", { reason });
+		reduce("outcome_unknown", payload);
+	}
+
+	function markSubmissionUnknown(reason: string, attempt: { runId: string; hostInstanceId: string }): void {
+		// Attempt identity, not reusable run/host strings, fences late callbacks.
+		if (closed || activeAttempt !== attempt || state?.phase !== "submitted") return;
+		quarantine({ reason });
 	}
 
 	async function handle(message: HostedControlMessage): Promise<HostedControlResult> {
@@ -275,9 +291,9 @@ export function createHostedControlCore(
 			const attempt = { runId: message.runId, hostInstanceId: options.instanceId };
 			activeAttempt = attempt;
 			boundPrompt = message.text;
-			promptCorrelation = "awaiting_input";
+			promptStage = "awaiting_input";
 			startDeadline = clock.setTimeout(() => {
-				markOutcomeUnknown("start_deadline", attempt);
+				markSubmissionUnknown("start_deadline", attempt);
 			}, startDeadlineMs);
 			try {
 				const sending = sendUserMessage(message.text);
@@ -285,7 +301,7 @@ export function createHostedControlCore(
 				if (sending && typeof sending === "object" && "then" in sending) await sending;
 				return { type: "result", code: "submitted", operationId: message.operationId, runId: message.runId };
 			} catch {
-				markOutcomeUnknown("send_user_message_failed", attempt);
+				markSubmissionUnknown("send_user_message_failed", attempt);
 				return { type: "result", code: "outcome_unknown", operationId: message.operationId, runId: message.runId };
 			}
 		}
@@ -299,7 +315,7 @@ export function createHostedControlCore(
 			if (active.hostInstanceId !== options.instanceId || message.instanceId !== undefined && message.instanceId !== active.hostInstanceId) {
 				return { type: "result", code: "stale_host", operationId: message.operationId, runId: message.runId };
 			}
-			if (active.phase === "outcome_unknown" || promptCorrelation !== "confirmed") {
+			if (active.phase === "outcome_unknown" || promptStage === "awaiting_input" || promptStage === "awaiting_before_agent_start") {
 				return { type: "result", code: "outcome_unknown", operationId: message.operationId, runId: message.runId };
 			}
 			if (active.phase !== "active") {

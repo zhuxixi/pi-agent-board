@@ -68,7 +68,8 @@ export function reduceRunObservation(state, observation) {
 			aborted: observation.payload?.aborted ?? observation.aborted ?? false,
 		}, nextTombstones);
 	}
-	if ((kind === "outcome_unknown" || kind === "start_deadline") && current.phase === "submitted") {
+	if (kind === "outcome_unknown" && (current.phase === "submitted" || current.phase === "active")
+		|| kind === "start_deadline" && current.phase === "submitted") {
 		return withTombstones({ ...current, phase: "outcome_unknown" }, tombstones);
 	}
 	// Preview, tool, message, and compaction observations are progress only:

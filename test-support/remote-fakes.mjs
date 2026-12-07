@@ -2,8 +2,7 @@
 export function fakePiContext(options = {}) {
 	let idle = true;
 	let isIdleImpl = options.isIdle ?? (() => idle);
-	let pendingMessages = 0;
-	const autoSettle = options.autoSettle !== false;
+	let agentLoopActive = false;
 	const prompts = [];
 	const aborts = [];
 	const lifecycle = [];
@@ -27,10 +26,7 @@ export function fakePiContext(options = {}) {
 			return prompts.filter((prompt) => !prompt.settled).length;
 		},
 		hasPendingMessages() {
-			return pendingMessages > 0;
-		},
-		setPendingMessages(value) {
-			pendingMessages = value;
+			return false;
 		},
 		setIdle(value) {
 			idle = value;
@@ -38,10 +34,18 @@ export function fakePiContext(options = {}) {
 		},
 		recordLifecycle(event) {
 			lifecycle.push(event);
-			if (event.type === "agent_start" || event.type === "agent_end") idle = false;
-			if (event.type === "agent_settled" && autoSettle) {
+			if (event.type === "agent_start") {
+				idle = false;
+				agentLoopActive = true;
+			}
+			if (event.type === "agent_end") agentLoopActive = false;
+			if (event.type === "agent_settled") {
+				// Pi resets its session-active flag before notifying extensions, even
+				// when a rejected overlapping prompt leaves the agent loop active.
 				idle = true;
-				for (const prompt of prompts) prompt.settled = true;
+				if (!agentLoopActive) {
+					for (const prompt of prompts) prompt.settled = true;
+				}
 			}
 		},
 	};
