@@ -18,9 +18,13 @@ test("a snapshot frame split inside a multibyte character hydrates clean over a 
 		encoding: "utf8",
 		timeout: 60_000,
 	});
-	// The scenario must print exactly one JSON line; parse the whole stdout so any
-	// stray stdout noise fails here instead of being silently skipped.
-	const parsed = JSON.parse(out.trim());
+	// The result channel is exactly one newline-terminated JSON line: reject blank
+	// lines, multiline JSON, and a missing final newline so stray stdout noise or a
+	// truncated write fails here instead of being silently skipped.
+	const lines = out.split("\n");
+	assert.equal(lines.length, 2, "the result channel is exactly one newline-terminated line");
+	assert.equal(lines[1], "", "the result line ends with a single trailing newline");
+	const parsed = JSON.parse(lines[0]);
 	assert.equal(parsed.error, null, `scenario error: ${parsed.error}`);
 	// The cuts really land inside the characters (U+2026 = E2 80 A6; U+1F9E0 = F0 9F A7 A0).
 	assert.equal(parsed.split.headLastByte, 0xe2);

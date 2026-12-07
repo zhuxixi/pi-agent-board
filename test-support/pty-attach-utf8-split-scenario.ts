@@ -241,11 +241,16 @@ const result: Record<string, any> = {
 const cleanups: Array<() => void> = [];
 
 /** Attach a fresh real component to a fresh fake runner serving the split snapshot. */
-async function attachSplit(): Promise<{ component: any; diagnostics: string[]; socket: Socket }> {
+async function attachSplit(opts: { gate?: () => Promise<void> } = {}): Promise<{ component: any; diagnostics: string[]; socket: Socket }> {
 	let component: any = null;
 	let socket: Socket | null = null;
+	let subscriptions = 0;
 	const runner = await startFakeRunner(async (s) => {
 		socket = s;
+		subscriptions++;
+		// The runner holds the replacement snapshot (reconnect or recovery resubscribe)
+		// until the scenario has read the screen it wants to inspect.
+		if (subscriptions > 1) await opts.gate?.();
 		await writeSplitSnapshot(s, () => component);
 	}, (err) => {
 		result.error = err instanceof Error ? err.message : String(err);
@@ -275,7 +280,13 @@ try {
 	}
 
 	// --- A1: the split snapshot frame hydrates clean ---------------------------
-	const first = await attachSplit();
+	// The gate is pending from the start so a recovery resubscribe on a broken build
+	// is held behind the torn-tail readout too; A3 resolves it.
+	let resolveTornReadout: () => void = () => {};
+	const tornReadoutDone = new Promise<void>((resolve) => {
+		resolveTornReadout = resolve;
+	});
+	const first = await attachSplit({ gate: () => tornReadoutDone });
 	result.a1 = readouts(first.component, first.diagnostics);
 
 	// --- A2: a live output line split inside a four-byte character ------------
@@ -293,12 +304,14 @@ try {
 	if (!(await waitFor(() => (first.component.socket?.bytesRead ?? 0) >= liveBase + live.head.length + live.tail.length, 5000))) {
 		throw new Error("the component never read the live tail fragment");
 	}
-	// Row 0 starts as "row01" from the snapshot; the live output overwrites its start
-	// whether decoded correctly or not. Wait for that evidence instead of relying on a
-	// bare drain, which cannot see socket writes the callback has not enqueued yet.
+	// Row 0 starts as "row01" from the snapshot; the live output line begins with the
+	// `中文` prefix, which sits BEFORE the cut and is intact on every build, so it is
+	// positive evidence that the live output — not the snapshot row — has been applied.
+	// The U+FFFD disjunct covers a build that corrupts even the prefix.
 	const liveApplied = await waitFor(() => {
 		const buffer = first.component.term.buffer.active;
-		return !(buffer.getLine(buffer.baseY)?.translateToString(true) ?? "").startsWith("row01");
+		const row0 = buffer.getLine(buffer.baseY)?.translateToString(true) ?? "";
+		return row0.startsWith("中文") || row0.includes("\uFFFD");
 	}, 5000);
 	await drain(first.component);
 	const firstBuffer = first.component.term.buffer.active;
@@ -329,6 +342,8 @@ try {
 		replacementChars: countReplacementChars(tornText),
 		protocolErrors: first.diagnostics.filter((code) => /error/i.test(code)),
 	};
+	// The torn-tail readout is collected; release the runner's replacement snapshot.
+	resolveTornReadout();
 	tornTail.reconnected = await waitFor(() => first.component.connectionToken > firstToken, 5_000);
 	const fresh = await attachSplit();
 	result.a3 = { tornTail, fresh: readouts(fresh.component, fresh.diagnostics) };
