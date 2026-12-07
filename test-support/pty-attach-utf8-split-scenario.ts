@@ -251,6 +251,11 @@ async function attachSplit(opts: { gate?: () => Promise<void> } = {}): Promise<{
 		// The runner holds the replacement snapshot (reconnect or recovery resubscribe)
 		// until the scenario has read the screen it wants to inspect.
 		if (subscriptions > 1) await opts.gate?.();
+		// A reply released by the gate may belong to a socket the scenario has already
+		// ended (a broken build's recovery resubscribe on the original connection): drop
+		// it instead of writing to a dead socket and polling a replacement for bytes that
+		// were never sent on it.
+		if (s.destroyed || s.writableEnded || !s.writable) return;
 		await writeSplitSnapshot(s, () => component);
 	}, (err) => {
 		result.error = err instanceof Error ? err.message : String(err);
