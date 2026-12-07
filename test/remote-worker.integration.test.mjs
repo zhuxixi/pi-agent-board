@@ -5,12 +5,14 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 
 import * as paths from "../src/core/paths.mjs";
+import { readDiagnosticSummary } from "../src/core/diagnostics.mjs";
 import { enqueueFollowUp, readFollowUpQueue } from "../src/core/follow-up-queue.mjs";
 import { captureStartToken } from "../src/core/pid.mjs";
 import { createView, readHost, readMeta, readRoster, readState, updateOwnedHost, writeHost, writeMeta, writeState } from "../src/core/store.mjs";
@@ -27,7 +29,7 @@ const ptyRunner = fileURLToPath(new URL("../runner/pty-runner.mjs", import.meta.
 const controlModule = new URL("../src/remote/hosted-control-server.ts", import.meta.url).href;
 const fakePiModule = new URL("../test-support/remote-fakes.mjs", import.meta.url).href;
 
-function fixture(t, { ptyAvailable = true, launchHost } = {}) {
+function fixture(t, { ptyAvailable = true, launchHost, maxWriters = 3 } = {}) {
 	const directory = mkdtempSync(join(tmpdir(), "ab-rw-"));
 	const root = join(directory, "board");
 	const baseCheckout = join(directory, "repo");
@@ -38,7 +40,7 @@ function fixture(t, { ptyAvailable = true, launchHost } = {}) {
 	writeFileSync(join(baseCheckout, "tracked.txt"), "base content\n");
 	git("add", "tracked.txt");
 	git("-c", "user.name=Worker Test", "-c", "user.email=worker@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "base");
-	const registry = { demo: { baseCheckout, defaultBranch: "main", maxWriters: 3 } };
+	const registry = { demo: { baseCheckout, defaultBranch: "main", maxWriters } };
 	const ledgerPath = join(root, "requests.sqlite");
 	const receiptPath = join(root, "executor.sqlite");
 	const store = openRequestStore(ledgerPath);
@@ -381,8 +383,8 @@ test("A02: real PTY runner reaches hosted control with no initial prompt", async
 	assert.deepEqual(child, { args: ["--session", readMeta(f.root, sessionId).sessionFile], cwd: result.worktreePath, fallback: "0" });
 });
 
-function queueFixture(t, { socket = false, launchHost } = {}) {
-	const f = fixture(t, { launchHost: launchHost ?? ((config) => { f.publishHost(config); return { pid: process.pid }; }) });
+function queueFixture(t, { socket = false, launchHost, maxWriters } = {}) {
+	const f = fixture(t, { maxWriters, launchHost: launchHost ?? ((config) => { f.publishHost(config); return { pid: process.pid }; }) });
 	const executorStore = openRequestStore(f.receiptPath);
 	t.after(() => executorStore.close());
 	for (const ledger of [f.store, executorStore]) ledger.setGeneration("g1");
@@ -807,4 +809,199 @@ test("A03 R1: production hosted socket replays a lost submit receipt without dup
 	assert.equal(worker.observations(f.req.input.sessionId).filter(({ kind, runId }) => kind === "submitted" && runId === f.req.input.runId).length, 1);
 	const prompts = readFileSync(f.promptCapture, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 	assert.deepEqual(prompts, [{ text: "first prompt" }]);
+});
+
+function archiveRequest(f, extra = {}) {
+	return { requestId: randomUUID(), sessionId: f.req.input.sessionId, ...extra };
+}
+
+function archiveFixture(t) {
+	const processes = [];
+	const f = queueFixture(t, { maxWriters: 1, launchHost(config, children) {
+		const [runner, child] = Array.from({ length: 2 }, () => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }));
+		children.push(runner, child);
+		processes.push({ runner, child });
+		updateOwnedHost(config.root, config.viewId, config.instanceId, (host) => ({
+			...host, state: "alive", readyAt: Date.now(), runnerPid: runner.pid, childPid: child.pid,
+			runnerIdentity: { pid: runner.pid, startToken: captureStartToken(runner.pid) },
+			childIdentity: { pid: child.pid, startToken: captureStartToken(child.pid) },
+		}));
+		return { pid: runner.pid };
+	} });
+	return { ...f, processes };
+}
+
+async function terminateArchiveProcess(child) {
+	const exited = once(child, "exit");
+	child.kill("SIGKILL");
+	await exited;
+}
+
+test("A09: archive checks recovery, active run and then queued follow-ups", async (t) => {
+	const f = queueFixture(t);
+	const worker = f.adapter();
+	const archive = archiveRequest(f);
+	f.req.admit();
+	await assert.rejects(worker.archiveSession(archive), { status: 409, code: "session_busy" });
+	assert.equal(f.launches.length, 0);
+	await worker.recoverOperations();
+	const follow = f.follow("still queued");
+	await worker.enqueueFollowUp(follow);
+	await assert.rejects(worker.archiveSession(archive), { status: 409, code: "session_busy" });
+	assert.equal(f.receipt(archive), null);
+	f.start("first prompt");
+	f.settle();
+	await assert.rejects(worker.archiveSession(archive), { status: 409, code: "queued_follow_ups" });
+	assert.equal(f.receipt(follow).state, "queued");
+	const pending = f.adapter({ async hostedExchange(exchange) {
+		if (exchange.command?.type === "submit") return {};
+		return f.exchange(exchange);
+	} });
+	await pending.recoverOperations();
+	assert.equal(f.receipt(follow).state, "outcome_unknown");
+	await assert.rejects(worker.archiveSession({ ...archive, discardQueued: true }), { status: 409, code: "recovery_required" });
+	assert.equal(f.receipt(archive), null);
+});
+
+test("A09: archive serializes with a claimed handoff and rejects delayed work after fencing", async (t) => {
+	const f = archiveFixture(t);
+	const worker = await f.bootstrap();
+	const { sessionId } = f.req.input;
+	const archive = archiveRequest(f);
+	f.start("first prompt");
+	f.settle();
+	const claimed = Promise.withResolvers();
+	const resume = Promise.withResolvers();
+	const delayed = f.follow("delayed follow-up");
+	const submitter = f.adapter({ hooks: { afterClaim(entry) {
+		if (entry.requestId !== delayed.requestId) return;
+		claimed.resolve();
+		return resume.promise;
+	} } });
+	const submitting = submitter.enqueueFollowUp(delayed);
+	await claimed.promise;
+	try {
+		await assert.rejects(worker.archiveSession({ ...archive, discardQueued: true }), { status: 409, code: "session_busy" });
+	} finally {
+		resume.resolve();
+		await submitting;
+	}
+	f.start(delayed.prompt);
+	f.settle();
+	assert.equal((await worker.archiveSession(archive)).state, "archiving");
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
+	const restart = f.adapter();
+	await assert.rejects(restart.enqueueFollowUp(f.follow("arrives after the fence")), { status: 409, code: "session_archiving" });
+	assert.equal((await restart.enqueueFollowUp(delayed)).state, "settled");
+	await assert.rejects(restart.ensureReservedSession({ ...f.req.input, requestId: randomUUID() }), { status: 409, code: "session_archiving" });
+	await restart.recoverOperations();
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", delayed.prompt]);
+	assert.equal(f.launches.length, 1);
+});
+
+test("A09: archive cancellation and checkout release roll back with their ledger events", async (t) => {
+	const f = archiveFixture(t);
+	const { sessionId } = f.req.input;
+	const worker = await f.bootstrap();
+	const follow = f.follow("never submitted");
+	await worker.enqueueFollowUp(follow);
+	f.start("first prompt");
+	f.settle();
+	const archive = archiveRequest(f, { discardQueued: true });
+	const fault = new DatabaseSync(f.ledgerPath);
+	t.after(() => fault.close());
+	function failEvent(kind) {
+		fault.exec(`CREATE TRIGGER fail_archive_event BEFORE INSERT ON events WHEN NEW.kind = '${kind}'
+			BEGIN SELECT RAISE(ABORT, 'archive event unavailable'); END`);
+	}
+	failEvent("archiving");
+	await assert.rejects(worker.archiveSession(archive), /archive event unavailable/);
+	assert.equal(f.receipt(archive), null);
+	assert.equal(f.receipt(follow).state, "queued");
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
+	assert.equal(readHost(f.root, sessionId).state, "alive");
+	fault.exec("DROP TRIGGER fail_archive_event");
+	const crashed = f.adapter({ hooks: { afterApiCommit() { throw new Error("crash before executor fence"); } } });
+	await assert.rejects(crashed.archiveSession(archive), /crash before executor fence/);
+	assert.equal(f.receipt(archive).state, "archiving");
+	assert.equal(f.receipt(follow).state, "cancelled");
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
+	assert.equal(readHost(f.root, sessionId).state, "alive");
+	await assert.rejects(worker.enqueueFollowUp(f.follow("arrives before the executor fence")), { status: 409, code: "session_archiving" });
+	const anchor = f.store.getSessionSnapshot(sessionId);
+	assert.equal(anchor.snapshot.archive.receipt.state, "archiving");
+	assert.deepEqual(anchor.snapshot.archive.cancelled.map(({ requestId, state }) => ({ requestId, state })), [
+		{ requestId: follow.requestId, state: "cancelled" },
+	]);
+	await worker.recoverOperations();
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
+	assert.equal(f.context.prompts.length, 1);
+	const [{ runner, child }] = f.processes;
+	await Promise.all([terminateArchiveProcess(runner), terminateArchiveProcess(child)]);
+	failEvent("archived");
+	await assert.rejects(worker.recoverOperations(), /archive event unavailable/);
+	assert.equal(f.receipt(archive).state, "archiving");
+	assert.ok(f.store.getCheckoutReservation(sessionId));
+	assert.ok(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveExit);
+	fault.exec("DROP TRIGGER fail_archive_event");
+	await f.adapter().recoverOperations();
+	assert.equal(f.receipt(archive).state, "archived");
+	assert.equal(f.store.getCheckoutReservation(sessionId), null);
+	assert.deepEqual(f.store.readEventsAfter({ sessionId, cursor: anchor.cursor }).events.map(({ kind }) => kind), ["archived"]);
+});
+
+test("A09: restart keeps the checkout until both retained processes exit and preserves readable archive history", async (t) => {
+	const f = archiveFixture(t);
+	const closed = [];
+	const hooks = { closeAttach(details) { closed.push(details); } };
+	const worker = await f.bootstrap(f.adapter({ hooks }));
+	const { sessionId, prompt } = f.req.input;
+	const host = readHost(f.root, sessionId);
+	const history = paths.sessionFilePath(f.root, sessionId);
+	mkdirSync(paths.sessionsDir(f.root), { recursive: true });
+	writeFileSync(history, '{"history":"preserved"}\n');
+	const second = f.request("second-session");
+	const archive = archiveRequest(f);
+	f.start(prompt);
+	f.settle();
+	assert.equal((await worker.archiveSession(archive)).state, "archiving");
+	assert.equal(readHost(f.root, sessionId).stopReason, "remote_archive");
+	assert.deepEqual(closed, [{ sessionId, requestId: archive.requestId, destination: "workspace_list" }]);
+	assert.throws(second.admit, { code: "workspace_busy" });
+	const [{ runner, child }] = f.processes;
+	await terminateArchiveProcess(runner);
+	updateOwnedHost(f.root, sessionId, host.instanceId, (current) => ({
+		...current, state: "exited", runnerPid: null, runnerIdentity: null, childPid: null, childIdentity: null,
+	}));
+	const api = openRequestStore(f.ledgerPath);
+	const executor = openRequestStore(f.receiptPath);
+	t.after(() => { api.close(); executor.close(); });
+	const restarted = f.adapter({ store: api, executorStore: executor, hooks });
+	await restarted.recoverOperations();
+	assert.equal(f.receipt(archive).state, "archiving");
+	assert.equal(readDiagnosticSummary(f.root, sessionId).lastCode, "archive_shutdown_unverified");
+	assert.equal(restarted.listSessions()[0].state, "archiving");
+	assert.throws(second.admit, { code: "workspace_busy" });
+	await terminateArchiveProcess(child);
+	await restarted.recoverOperations();
+	assert.equal(f.receipt(archive).state, "archived");
+	assert.equal(f.store.getCheckoutReservation(sessionId), null);
+	assert.deepEqual(restarted.listSessions(), []);
+	const [archived] = restarted.listSessions({ includeArchived: true });
+	assert.equal(archived.state, "archived");
+	assert.equal(archived.sessionId, sessionId);
+	assert.equal(readFileSync(archived.sessionFile, "utf8"), '{"history":"preserved"}\n');
+	assert.equal(readFileSync(join(f.req.plan.worktreePath, "tracked.txt"), "utf8"), "base content\n");
+	assert.throws(f.request(sessionId).admit, { code: "reservation_conflict" });
+	assert.equal(second.admit().created, true);
+	assert.equal((await restarted.ensureReservedSession(second.input)).status, "ready");
+	const reservation = f.store.getCheckoutReservation(second.input.sessionId);
+	assert.notEqual(reservation.worktreePath, f.req.plan.worktreePath);
+	assert.deepEqual(await restarted.archiveSession(archive), f.receipt(archive));
+	await assert.rejects(restarted.archiveSession({ ...archive, discardQueued: true }), { status: 409, code: "request_conflict" });
+	await assert.rejects(restarted.archiveSession({ ...archive, generation: "g0" }), { status: 409, code: "stale_worker_generation" });
+	await assert.rejects(restarted.archiveSession({ ...archive, principalId: "other" }), { status: 409, code: "session_archived" });
+	assert.deepEqual(f.store.getCheckoutReservation(second.input.sessionId), reservation);
+	assert.deepEqual(restarted.listSessions().map((session) => session.sessionId), [second.input.sessionId]);
+	assert.equal(closed.length, 1);
 });

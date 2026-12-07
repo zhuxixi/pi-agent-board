@@ -65,6 +65,10 @@ export function openRequestStore(dbPath) {
 			request_id TEXT NOT NULL UNIQUE,
 			run_id TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS session_archives (
+			session_id TEXT PRIMARY KEY,
+			archive TEXT NOT NULL
+		);
 		CREATE INDEX IF NOT EXISTS checkout_reservations_workspace ON checkout_reservations(workspace_id);
 		CREATE INDEX IF NOT EXISTS operations_request_id ON operations(request_id);
 		CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
@@ -109,26 +113,114 @@ export function openRequestStore(dbPath) {
 			}
 
 			if (input.kind === "create" || input.reservation !== undefined) reserveCheckout(input);
-			db.prepare(`
-				INSERT INTO operations(
-					generation, principal_id, request_id, fingerprint, kind, target,
-					payload, session_id, run_id, state, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
-			`).run(
-				input.generation,
-				input.principalId,
-				input.requestId,
-				fingerprint,
-				input.kind,
-				input.target ?? null,
-				encodeJson(input.payload),
-				input.sessionId ?? null,
-				input.runId ?? null,
-				input.now,
-				input.now,
-			);
-			const inserted = selectOperation(input.generation, input.principalId, input.requestId);
-			return { receipt: operationReceipt(inserted), created: true };
+			if (input.kind === "follow_up" || input.kind === "stop") {
+				const archive = getSessionArchive(input.sessionId);
+				if (archive) {
+					const code = `session_${archive.receipt.state}`;
+					throw new ApiProblem(409, code, code);
+				}
+			}
+			return { receipt: insertOperation(input, fingerprint, "queued"), created: true };
+		});
+	}
+
+	function insertOperation(input, fingerprint, state) {
+		db.prepare(`
+			INSERT INTO operations(
+				generation, principal_id, request_id, fingerprint, kind, target,
+				payload, session_id, run_id, state, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`).run(
+			input.generation,
+			input.principalId,
+			input.requestId,
+			fingerprint,
+			input.kind,
+			input.target ?? null,
+			encodeJson(input.payload),
+			input.sessionId ?? null,
+			input.runId ?? null,
+			state,
+			input.now,
+			input.now,
+		);
+		return getOperation(input);
+	}
+
+	function getSessionArchive(sessionId) {
+		const row = db.prepare("SELECT archive FROM session_archives WHERE session_id = ?").get(sessionId);
+		return row ? decodeJson(row.archive) : null;
+	}
+
+	// The adapter holds its per-view lock from queue reconciliation through
+	// admission. Update the API receipt, each cancellation and the event together.
+	function admitArchive(input, { cancelled, hostInstanceId }) {
+		return transaction(db, () => {
+			if (getGeneration() !== input.generation) throw new ApiProblem(409, "recovery_required", "recovery_required");
+			const fingerprint = requestFingerprint(input);
+			const existing = selectOperation(input.generation, input.principalId, input.requestId);
+			if (existing) {
+				if (existing.fingerprint !== fingerprint) throw new ApiProblem(409, "request_conflict", "request_conflict");
+				return operationReceipt(existing);
+			}
+			const { sessionId, generation, now } = input;
+			const reservation = getCheckoutReservation(sessionId);
+			if (!reservation || getSessionArchive(sessionId) || !hostInstanceId || (cancelled.length && input.payload.discardQueued !== true)) {
+				throw new ApiProblem(409, "recovery_required", "recovery_required");
+			}
+			const cancel = db.prepare(`
+				UPDATE operations SET state = 'cancelled', updated_at = ?
+				WHERE generation = ? AND principal_id = ? AND request_id = ? AND session_id = ?
+					AND kind = 'follow_up' AND state = 'queued'
+			`);
+			for (const operation of cancelled) {
+				if (operation.generation !== generation || cancel.run(now, generation, operation.principalId, operation.requestId, sessionId).changes !== 1) {
+					throw new ApiProblem(409, "recovery_required", "recovery_required");
+				}
+			}
+			const remaining = db.prepare(`SELECT 1 FROM operations
+				WHERE generation = ? AND session_id = ? AND kind IN ('create', 'follow_up', 'stop') AND state IN ('queued', 'running')
+			`).get(generation, sessionId);
+			if (remaining) throw new ApiProblem(409, "recovery_required", "recovery_required");
+			const receipt = insertOperation(input, fingerprint, "archiving");
+			const archive = {
+				receipt, reservation, hostInstanceId,
+				cancelled: cancelled.map(({ generation, principalId, requestId, runId }) => ({ generation, principalId, requestId, runId, state: "cancelled" })),
+			};
+			db.prepare("INSERT INTO session_archives(session_id, archive) VALUES(?, ?)").run(sessionId, encodeJson(archive));
+			writeSessionEvent({ sessionId, kind: "archiving", payload: { archive }, now });
+			return receipt;
+		});
+	}
+
+	function completeArchive(identity, { fence, exit, now }) {
+		return transaction(db, () => {
+			const receipt = getOperation(identity);
+			if (receipt?.kind !== "archive" || receipt.generation !== getGeneration()) throw new ApiProblem(409, "recovery_required", "recovery_required");
+			if (receipt.state === "archived") return receipt;
+			const { sessionId, generation, principalId, requestId } = receipt;
+			const archive = getSessionArchive(sessionId);
+			if (receipt.state !== "archiving" || archive?.receipt.requestId !== requestId
+				|| archive.receipt.principalId !== principalId || archive.receipt.generation !== generation
+				|| fence?.generation !== generation || fence.principalId !== principalId || fence.requestId !== requestId
+				|| fence.sessionId !== sessionId || !fence.hostInstanceId || fence.hostInstanceId !== archive.hostInstanceId
+				|| exit?.hostInstanceId !== fence.hostInstanceId || !Number.isFinite(exit.verifiedAt)
+				|| ![exit.runner, exit.child].every((process) => Number.isSafeInteger(process?.pid) && process.pid > 0)) {
+				throw new ApiProblem(409, "recovery_required", "recovery_required");
+			}
+			const reservation = archive.reservation;
+			const released = db.prepare(`
+				DELETE FROM checkout_reservations
+				WHERE session_id = ? AND workspace_id = ? AND worktree_path = ? AND request_id = ? AND run_id = ?
+			`).run(sessionId, reservation.workspaceId, reservation.worktreePath, reservation.requestId, reservation.runId);
+			if (released.changes !== 1) throw new ApiProblem(409, "recovery_required", "recovery_required");
+			db.prepare(`UPDATE operations SET state = 'archived', updated_at = ?
+				WHERE generation = ? AND principal_id = ? AND request_id = ?`).run(now, generation, principalId, requestId);
+			archive.receipt = getOperation(identity);
+			archive.exit = exit;
+			db.prepare("UPDATE session_archives SET archive = ? WHERE session_id = ?").run(encodeJson(archive), sessionId);
+			writeSessionEvent({ sessionId, kind: "archived", payload: { archive }, now });
+			return archive.receipt;
 		});
 	}
 
@@ -149,8 +241,9 @@ export function openRequestStore(dbPath) {
 			|| !Number.isInteger(maxWriters) || maxWriters < 1 || maxWriters > PILOT_MAX_WRITERS) {
 			throw new ApiProblem(400, "invalid_reservation", "invalid_reservation: invalid checkout reservation for create");
 		}
-		if (db.prepare("SELECT 1 FROM checkout_reservations WHERE session_id = ? OR worktree_path = ? OR request_id = ?")
-			.get(input.sessionId, worktreePath, input.requestId)) {
+		if (getSessionArchive(input.sessionId)
+			|| db.prepare("SELECT 1 FROM checkout_reservations WHERE session_id = ? OR worktree_path = ? OR request_id = ?")
+				.get(input.sessionId, worktreePath, input.requestId)) {
 			throw new ApiProblem(409, "reservation_conflict", "reservation_conflict: checkout or request is already reserved");
 		}
 		const { count } = db.prepare("SELECT COUNT(*) AS count FROM checkout_reservations WHERE workspace_id = ?").get(workspaceId);
@@ -205,29 +298,28 @@ export function openRequestStore(dbPath) {
 	function listUnsettledOperations() {
 		return db.prepare(`
 			SELECT *, rowid AS admission_seq FROM operations
-			WHERE state IN ('queued', 'running')
+			WHERE state IN ('queued', 'running', 'archiving')
 			ORDER BY rowid
 		`).all().map(operationReceipt);
 	}
 
-	function appendSessionEvent({ sessionId, kind, payload, now }) {
-		return transaction(db, () => {
-			const row = db.prepare("SELECT seq FROM session_snapshots WHERE session_id = ?").get(sessionId);
-			const seq = (row?.seq ?? 0) + 1;
-			const encodedPayload = encodeJson(payload);
-			db.prepare(`
-				INSERT INTO events(session_id, seq, kind, payload, snapshot, created_at)
-				VALUES (?, ?, ?, ?, ?, ?)
-			`).run(sessionId, seq, kind, encodedPayload, encodedPayload, now);
-			db.prepare(`
-				INSERT INTO session_snapshots(session_id, seq, snapshot) VALUES (?, ?, ?)
-				ON CONFLICT(session_id) DO UPDATE SET seq = excluded.seq, snapshot = excluded.snapshot
-			`).run(sessionId, seq, encodedPayload);
-			return {
-				cursor: encodeCursor(getGeneration(), sessionId, seq),
-				snapshot: decodeJson(encodedPayload),
-			};
-		});
+	function appendSessionEvent(event) {
+		return transaction(db, () => writeSessionEvent(event));
+	}
+
+	function writeSessionEvent({ sessionId, kind, payload, now }) {
+		const row = db.prepare("SELECT seq FROM session_snapshots WHERE session_id = ?").get(sessionId);
+		const seq = (row?.seq ?? 0) + 1;
+		const encodedPayload = encodeJson(payload);
+		db.prepare(`
+			INSERT INTO events(session_id, seq, kind, payload, snapshot, created_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`).run(sessionId, seq, kind, encodedPayload, encodedPayload, now);
+		db.prepare(`
+			INSERT INTO session_snapshots(session_id, seq, snapshot) VALUES (?, ?, ?)
+			ON CONFLICT(session_id) DO UPDATE SET seq = excluded.seq, snapshot = excluded.snapshot
+		`).run(sessionId, seq, encodedPayload);
+		return { cursor: encodeCursor(getGeneration(), sessionId, seq), snapshot: decodeJson(encodedPayload) };
 	}
 
 	function getSessionSnapshot(sessionId) {
@@ -235,10 +327,7 @@ export function openRequestStore(dbPath) {
 			const generation = getGeneration();
 			const row = db.prepare("SELECT seq, snapshot FROM session_snapshots WHERE session_id = ?").get(sessionId);
 			if (!row) return null;
-			return {
-				cursor: encodeCursor(generation, sessionId, row.seq),
-				snapshot: decodeJson(row.snapshot),
-			};
+			return { cursor: encodeCursor(generation, sessionId, row.seq), snapshot: decodeJson(row.snapshot) };
 		});
 	}
 
@@ -308,6 +397,9 @@ export function openRequestStore(dbPath) {
 
 	return {
 		admitOperation,
+		admitArchive,
+		completeArchive,
+		getSessionArchive,
 		getCheckoutReservation,
 		getOperation,
 		setOperationState,

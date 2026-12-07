@@ -30,8 +30,30 @@ export function requiresRecovery(queue) {
 		|| queue.entries.some(({ state, resolved }) => state === "outcome_unknown" && !resolved);
 }
 
+export function archiveAdmission(queue, discardQueued, hostedBusy) {
+	if (requiresRecovery(queue)) return { code: "recovery_required" };
+	if (hostedBusy || activeRun(queue) || queue.entries.some(({ kind, state }) => state === "claimed" || (kind !== "follow_up" && state === "queued"))) {
+		return { code: "session_busy" };
+	}
+	// A queued prompt has no durable handoff claim, or received a keyed
+	// rejection before Pi accepted it. Claimed work can never be discarded.
+	const cancelled = queue.entries.filter(({ kind, state }) => kind === "follow_up" && state === "queued");
+	return cancelled.length && discardQueued !== true ? { code: "queued_follow_ups" } : { cancelled };
+}
+
 export function reduceQueue(queue, event) {
 	switch (event.type) {
+		case "archive_fence":
+			if (queue.archiveFence) return queue;
+			return {
+				...queue, archiveFence: event.fence,
+				entries: queue.entries.map((entry) => event.cancelled.some((operation) => sameOperation(entry, operation))
+					? { ...entry, state: "cancelled" } : entry),
+			};
+		case "archive_attach_closed":
+			return { ...queue, archiveAttachClosed: true };
+		case "archive_exit":
+			return { ...queue, archiveExit: event.exit };
 		case "enqueue":
 			if (queue.entries.some((entry) => sameOperation(entry, event.operation))) return queue;
 			return { ...queue, entries: [...queue.entries, event.operation] };

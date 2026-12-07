@@ -5,14 +5,14 @@ import { resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { appendDiagnostic } from "../core/diagnostics.mjs";
+import { appendDiagnostic, appendDiagnosticOnce } from "../core/diagnostics.mjs";
 import { tryAcquireOwnedViewLock } from "../core/locks.mjs";
 import { hostPath, hostedControlEndpoint, metaPath, sessionFilePath, statePath } from "../core/paths.mjs";
 import { currentProcessIdentity, isAlive } from "../core/pid.mjs";
 import { readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { addToRoster, createView, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
 import { ApiProblem, requestFingerprint } from "./protocol.mjs";
-import { activeRun, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
+import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
 import { planWorktree, provisionWorktree } from "./workspace-registry.mjs";
 
 const START_TIMEOUT_MS = 15_000;
@@ -27,9 +27,9 @@ export function createExecutorAdapter({
 	root = resolve(root);
 	const receiptFor = (requestId) => receipts.receiptFor(requestId);
 
-	function matchingView({ sessionId, workspaceId, worktreePath }) {
+	function matchingView({ sessionId, workspaceId, worktreePath }, includeArchived = false) {
 		const meta = readMeta(root, sessionId);
-		return meta?.id === sessionId && !meta.archived && meta.remote?.workspaceId === workspaceId
+		return meta?.id === sessionId && (includeArchived || !meta.archived) && meta.remote?.workspaceId === workspaceId
 			&& meta.remote.workerId === workerId && meta.cwd === worktreePath && meta.worktreePath === worktreePath
 			&& meta.sessionFile === sessionFilePath(root, sessionId);
 	}
@@ -75,9 +75,24 @@ export function createExecutorAdapter({
 		return "unresolved";
 	}
 
-	async function ensureReservedSession({ requestId, sessionId, runId, workspaceId, hostInstanceId = randomUUID(), onHostLaunch }) {
+	async function ensureReservedSession(input) {
+		const existing = receiptFor(input.requestId);
+		if (existing) return launchResult(existing);
+		const lock = tryAcquireQueueLock(input.sessionId);
+		if (!lock.acquired) throw problem("session_busy");
+		try {
+			return await ensureReservedSessionLocked(input);
+		} finally {
+			lock.lease.release();
+		}
+	}
+
+	async function ensureReservedSessionLocked({ requestId, sessionId, runId, workspaceId, hostInstanceId = randomUUID(), onHostLaunch }) {
+		if (executorStore) requireStores();
 		const existing = receiptFor(requestId);
 		if (existing) return launchResult(existing);
+		const archival = archiveBlock(sessionId);
+		if (archival) throw problem(archival);
 		const plan = planWorktree({ root, registry, workspaceId, sessionId });
 		const reservation = store.getCheckoutReservation(sessionId);
 		if (!reservation || reservation.requestId !== requestId || reservation.runId !== runId || reservation.workspaceId !== workspaceId
@@ -88,16 +103,8 @@ export function createExecutorAdapter({
 
 		const { receipt, created } = receipts.claim({ ...reservation, hostInstanceId, claimedAt: now() });
 		if (!created) return launchResult(receipt);
-		const lock = tryAcquireOwnedViewLock(root, sessionId, "remote-reservation", { identity: currentProcessIdentity() });
-		if (!lock.acquired) return launchResult(receipt);
-		try {
-			const current = receiptFor(requestId);
-			if (current.phase !== "claimed") return launchResult(current);
-			await hooks.afterClaim?.(receipt);
-			return await startReservedSession(receipt, plan, onHostLaunch);
-		} finally {
-			lock.lease.release();
-		}
+		await hooks.afterClaim?.(receipt);
+		return startReservedSession(receipt, plan, onHostLaunch);
 	}
 
 	async function startReservedSession(receipt, plan, onHostLaunch) {
@@ -140,11 +147,11 @@ export function createExecutorAdapter({
 	async function reconcileReservedViews() {
 		const reconciled = [];
 		for (const receipt of receipts.listReconcilable()) {
-			const lock = tryAcquireOwnedViewLock(root, receipt.sessionId, "remote-reservation", { identity: currentProcessIdentity() });
+			const lock = tryAcquireQueueLock(receipt.sessionId);
 			if (!lock.acquired) continue;
 			try {
 				const current = receiptFor(receipt.requestId);
-				if (current.phase !== receipt.phase) continue;
+				if (current.phase !== receipt.phase || archiveBlock(receipt.sessionId)) continue;
 				const verified = matchingView(receipt) && await verifyHost(receipt) === "ready";
 				reconciled.push(receipts.transition(receipt, verified ? "ready" : "unresolved", verified ? null : "host_unverified"));
 			} finally {
@@ -227,16 +234,40 @@ export function createExecutorAdapter({
 		return admit(input, "stop", { runId: input.runId });
 	}
 
-	async function admit(input, kind, payload) {
+	function operationCandidate(input, kind, payload) {
 		const { sessionId, requestId } = input;
 		const identity = { generation: input.generation ?? generation, principalId: input.principalId ?? principalId, requestId };
 		requireStores(identity.generation);
 		if (typeof identity.principalId !== "string" || !identity.principalId) throw new TypeError("Worker principalId is required");
-		if (!store.getCheckoutReservation(sessionId)) throw new ApiProblem(404, "unknown_session", "unknown_session");
-		const candidate = { ...identity, kind, target: sessionId, payload, sessionId, now: now() };
+		return { ...identity, kind, target: sessionId, payload, sessionId, now: now() };
+	}
+
+	function matchingOperation(candidate) {
+		const existing = store.getOperation(candidate);
+		if (existing && requestFingerprint(existing) !== requestFingerprint(candidate)) throw problem("request_conflict");
+		return existing;
+	}
+
+	function archiveBlock(sessionId, queue = executorStore && readQueue(sessionId)) {
+		const archive = store.getSessionArchive(sessionId);
+		if (archive) return `session_${archive.receipt.state}`;
+		if (queue?.archiveFence) return "session_archiving";
+	}
+
+	async function admit(input, kind, payload) {
+		const { sessionId } = input;
+		const candidate = operationCandidate(input, kind, payload);
+		if (!store.getCheckoutReservation(sessionId) && !store.getSessionArchive(sessionId)) {
+			throw new ApiProblem(404, "unknown_session", "unknown_session");
+		}
 		const result = await withQueueLock(sessionId, async () => {
-			const existing = store.getOperation(identity);
-			if (existing && requestFingerprint(existing) !== requestFingerprint(candidate)) throw problem("request_conflict");
+			const archival = archiveBlock(sessionId);
+			if (archival) {
+				if (matchingOperation(candidate)) return operationResult(candidate);
+				throw problem(archival);
+			}
+			if (!store.getCheckoutReservation(sessionId)) throw new ApiProblem(404, "unknown_session", "unknown_session");
+			const existing = matchingOperation(candidate);
 			let queue = await reconcileQueue(collectOperations(readQueue(sessionId)));
 			if (!existing) {
 				const admission = decideAdmission({
@@ -258,8 +289,97 @@ export function createExecutorAdapter({
 		return result;
 	}
 
+	async function archiveSession(input) {
+		const discardQueued = input.discardQueued === true;
+		const candidate = operationCandidate(input, "archive", discardQueued ? { discardQueued } : {});
+		const { sessionId } = candidate;
+		const reservation = store.getCheckoutReservation(sessionId);
+		const ownership = reservation ?? store.getSessionArchive(sessionId)?.reservation;
+		const pendingView = reservation && fileAbsent(metaPath(root, sessionId));
+		if (!ownership || (!pendingView && !matchingView(ownership, true))) throw new ApiProblem(404, "unknown_session", "unknown_session");
+		const existing = matchingOperation(candidate);
+		if (existing?.state === "archived") return existing;
+		const result = await withQueueLock(sessionId, async () => {
+			const receipt = matchingOperation(candidate);
+			if (receipt?.state === "archived") return receipt;
+			let archive = store.getSessionArchive(sessionId);
+			if (archive && !receipt) throw problem(`session_${archive.receipt.state}`);
+			if (!archive) {
+				let hostedBusy = false;
+				const queue = await reconcileQueue(collectOperations(readQueue(sessionId)), false, (hello) => {
+					hostedBusy = ["run_pending", "session_busy", "pending_messages"].includes(hello?.code);
+				});
+				if (queue.archiveFence) throw problem("recovery_required");
+				const { code, cancelled } = archiveAdmission(queue, discardQueued, hostedBusy);
+				if (code) throw problem(code);
+				if (!queue.hostInstanceId) throw problem("recovery_required");
+				const admitted = store.admitArchive(candidate, { cancelled, hostInstanceId: queue.hostInstanceId });
+				await hooks.afterApiCommit?.(admitted);
+				archive = store.getSessionArchive(sessionId);
+			}
+			return reconcileArchive(archive);
+		});
+		const latest = result ?? matchingOperation(candidate);
+		if (!latest) throw problem("session_busy");
+		return latest;
+	}
+
+	async function reconcileArchive({ receipt, reservation, hostInstanceId, cancelled }) {
+		const { sessionId, generation, principalId, requestId } = receipt;
+		requireStores(generation);
+		let queue = readQueue(sessionId);
+		const fence = { sessionId, generation, principalId, requestId, hostInstanceId };
+		queue = changeQueue(queue, { type: "archive_fence", fence, cancelled });
+		if (!sameOperation(queue.archiveFence, fence) || queue.archiveFence.hostInstanceId !== hostInstanceId) {
+			throw problem("recovery_required");
+		}
+		if (hooks.closeAttach && !queue.archiveAttachClosed) {
+			await hooks.closeAttach({ sessionId, requestId, destination: "workspace_list" });
+			queue = changeQueue(queue, { type: "archive_attach_closed" });
+		}
+		if (!queue.archiveExit) {
+			const host = readHost(root, sessionId);
+			if (host?.viewId === sessionId && host.instanceId === hostInstanceId && matchingView(reservation)) {
+				if (host.state === "alive") queue = rememberHostProcesses(queue, host);
+				service.requestHostStop(sessionId, hostInstanceId, "remote_archive");
+				const stopping = readHost(root, sessionId);
+				const processes = queue.hostProcesses.find((entry) => entry.hostInstanceId === hostInstanceId);
+				if (stopping?.instanceId === hostInstanceId && await verifyHostLoss(sessionId, stopping, queue)
+					&& matchesRetainedProcesses(readHost(root, sessionId), processes)) {
+					queue = changeQueue(queue, { type: "archive_exit", exit: { ...processes, verifiedAt: now() } });
+				}
+			}
+			if (!queue.archiveExit) {
+				appendDiagnosticOnce(root, sessionId, {
+					level: "warn", code: "archive_shutdown_unverified", message: "Waiting for verified remote runner and Pi exit",
+					details: { hostInstanceId, requestId },
+				}, { match: ["hostInstanceId", "requestId"] });
+				return receipt;
+			}
+		}
+		requireStores(generation);
+		return store.completeArchive(receipt, { fence: queue.archiveFence, exit: queue.archiveExit, now: now() });
+	}
+
+	function listSessions({ includeArchived = false } = {}) {
+		requireStores();
+		return readRoster(root).views.flatMap((sessionId) => {
+			const meta = readMeta(root, sessionId);
+			if (meta?.remote?.workerId !== workerId) return [];
+			const archive = store.getSessionArchive(sessionId);
+			if (!archive && !store.getCheckoutReservation(sessionId)) return [];
+			const state = archive?.receipt.state ?? (meta.archived ? "archived" : "current");
+			if (state === "archived" && includeArchived !== true) return [];
+			return [{ sessionId, workspaceId: meta.remote.workspaceId, name: meta.name, state, sessionFile: meta.sessionFile }];
+		});
+	}
+
+	function tryAcquireQueueLock(sessionId) {
+		return tryAcquireOwnedViewLock(root, sessionId, "remote-queue", { identity: currentProcessIdentity() });
+	}
+
 	async function withQueueLock(sessionId, work) {
-		const lock = tryAcquireOwnedViewLock(root, sessionId, "remote-queue", { identity: currentProcessIdentity() });
+		const lock = tryAcquireQueueLock(sessionId);
 		if (!lock.acquired) return null;
 		try {
 			requireStores();
@@ -279,13 +399,18 @@ export function createExecutorAdapter({
 		if (resolveUnknown) sessions.add(resolveUnknown);
 		for (const sessionId of sessions) {
 			await withQueueLock(sessionId, async () => {
-				const queue = await reconcileQueue(collectOperations(readQueue(sessionId)), sessionId === resolveUnknown);
+				const archive = store.getSessionArchive(sessionId);
+				if (archive?.receipt.state === "archiving") await reconcileArchive(archive);
+				if (archive) return;
+				const current = readQueue(sessionId);
+				if (current.archiveFence) return;
+				const queue = await reconcileQueue(collectOperations(current), sessionId === resolveUnknown);
 				await dispatch(queue);
 			});
 		}
 	}
 
-	async function reconcileQueue(queue, resolveUnknown = false) {
+	async function reconcileQueue(queue, resolveUnknown = false, onHello) {
 		queue = await reconcileExpectedHost(queue, resolveUnknown);
 		if (queue.expectedHostInstanceId && queue.expectedHostInstanceId !== queue.hostInstanceId) return queue;
 		const { sessionId, hostInstanceId } = queue;
@@ -302,8 +427,9 @@ export function createExecutorAdapter({
 		// Terminal hosts may still have a runner that's shutting down. Only
 		// proven loss releases a quarantined handoff or authorizes replacement.
 		if (await verifyHostLoss(sessionId, host, queue)) return changeQueue(queue, { type: "host_lost", resolve: resolveUnknown });
-		queue = (await contactHosted(queue)).queue;
-		queue = quarantineClaims(queue, "handoff_unverified");
+		const { queue: observed, hello } = await contactHosted(queue);
+		onHello?.(hello);
+		queue = quarantineClaims(observed, "handoff_unverified");
 		if (resolveUnknown && requiresRecovery(queue)) service.requestHostStop(sessionId, hostInstanceId, "remote_recovery");
 		return queue;
 	}
@@ -312,7 +438,7 @@ export function createExecutorAdapter({
 		const { sessionId, hostInstanceId, expectedHostInstanceId } = queue;
 		if (!expectedHostInstanceId || expectedHostInstanceId === hostInstanceId) return queue;
 		const host = readHost(root, sessionId);
-		if (!host && hostFileAbsent(hostPath(root, sessionId)) && hostInstanceId === null) {
+		if (!host && fileAbsent(hostPath(root, sessionId)) && hostInstanceId === null) {
 			const create = queue.entries.find((entry) => entry.kind === "create" && entry.state === "queued");
 			const reservation = create && store.getCheckoutReservation(sessionId);
 			// expect_host is written before the launch journal claim, and that claim
@@ -375,7 +501,7 @@ export function createExecutorAdapter({
 	}
 
 	async function dispatch(queue) {
-		if (requiresRecovery(queue)) return;
+		if (requiresRecovery(queue) || archiveBlock(queue.sessionId, queue)) return;
 		for (const stop of queue.entries.filter(({ kind, state }) => kind === "stop" && state === "queued")) {
 			const run = activeRun(queue);
 			if (!run || run.runId !== stop.runId || run.hostInstanceId !== queue.hostInstanceId) {
@@ -394,7 +520,7 @@ export function createExecutorAdapter({
 			if (!reservation || reservation.requestId !== next.requestId || reservation.runId !== next.runId) throw problem("recovery_required");
 			const hostInstanceId = queue.expectedHostInstanceId ?? receiptFor(next.requestId)?.hostInstanceId ?? randomUUID();
 			queue = changeQueue(queue, { type: "expect_host", hostInstanceId });
-			const launch = await ensureReservedSession({
+			const launch = await ensureReservedSessionLocked({
 				...reservation, hostInstanceId,
 				onHostLaunch(host) { queue = rememberHostProcesses(queue, host); },
 			});
@@ -416,6 +542,7 @@ export function createExecutorAdapter({
 	}
 
 	async function handoff(queue, operation, type) {
+		if (archiveBlock(queue.sessionId)) return queue;
 		queue = changeQueue(queue, { type: "claim", operation, hostInstanceId: queue.hostInstanceId });
 		await hooks.afterClaim?.(queue.entries.find((entry) => sameOperation(entry, operation)));
 		const { queue: observed, result } = await contactHosted(queue, {
@@ -457,6 +584,7 @@ export function createExecutorAdapter({
 
 	async function replaceHost(queue) {
 		const { sessionId } = queue;
+		if (archiveBlock(sessionId)) return queue;
 		if (!queue.replacementHostId) queue = changeQueue(queue, { type: "plan_replacement", hostInstanceId: randomUUID() });
 		const { replacementHostId } = queue;
 		const host = readHost(root, sessionId);
@@ -491,7 +619,10 @@ export function createExecutorAdapter({
 			: { type: "expected_host_unverified", code: "host_unverified" });
 	}
 
-	return { ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop, recoverOperations, observations, hooks };
+	return {
+		ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop, archiveSession,
+		listSessions, recoverOperations, observations, hooks,
+	};
 }
 
 function hostIsLive(host) {
@@ -540,7 +671,7 @@ function problem(code) {
 	return new ApiProblem(409, code, code);
 }
 
-function hostFileAbsent(path) {
+function fileAbsent(path) {
 	try {
 		lstatSync(path);
 		return false;
@@ -562,6 +693,16 @@ async function spawnedProcessDead(identity) {
 	if (!identity.startToken) return false;
 	const currentToken = await readProcessStartToken(identity.pid);
 	return currentToken != null && currentToken !== identity.startToken;
+}
+
+function matchesRetainedProcesses(host, processes) {
+	return host?.instanceId === processes.hostInstanceId && ["runner", "child"].every((role) => {
+		const identity = host[`${role}Identity`];
+		const pid = host[`${role}Pid`] ?? identity?.pid;
+		const retained = processes[role];
+		return (pid == null || pid === retained.pid) && (!identity || identity.pid === retained.pid)
+			&& (!identity?.startToken || !retained.startToken || identity.startToken === retained.startToken);
+	});
 }
 
 function sameHostProcesses(current, expected) {
