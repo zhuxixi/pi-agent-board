@@ -1219,6 +1219,13 @@ export class PtyAttachComponent implements Component {
 			return;
 		}
 		const socket = createConnection(this.opts.socketPath);
+		// Issue #321: decode with a stateful UTF-8 decoder so a read that ends inside
+		// a multibyte character (CJK text, the `…` in `Working…`) does not turn into
+		// U+FFFD cells. `chunk.toString("utf8")` per `data` event is stateless; it grew
+		// a 36×175 frame by one cell, wrapped its bottom row and tripped the #316
+		// overflow detector. Node's decoder carries the partial character across reads;
+		// this is the socket's only `data` consumer, and `write()` is unaffected.
+		socket.setEncoding("utf8");
 		this.socket = socket;
 		// A partial protocol line left over from a failed socket would prefix the
 		// replacement connection's first line; start each socket with a clean buffer.
@@ -1275,9 +1282,9 @@ export class PtyAttachComponent implements Component {
 			if (!this.emptyResetPending) this.scheduleRender();
 			this.startAttachSettle();
 		});
-		socket.on("data", (chunk) => {
+		socket.on("data", (text: string) => {
 			if (this.socket !== socket) return;
-			this.onSocketData(chunk.toString("utf8"));
+			this.onSocketData(text);
 		});
 		socket.on("close", () => {
 			// A failed socket can close after a replacement connection has already
