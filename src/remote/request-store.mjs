@@ -1,6 +1,8 @@
+import { isAbsolute, normalize, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { ApiProblem, requestFingerprint } from "./protocol.mjs";
+import { PILOT_MAX_WRITERS, worktreePathFor } from "./workspace-registry.mjs";
 
 /**
  * Open the worker-local request ledger and session progress log.
@@ -56,6 +58,14 @@ export function openRequestStore(dbPath) {
 			seq INTEGER NOT NULL,
 			snapshot TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS checkout_reservations (
+			session_id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL,
+			worktree_path TEXT NOT NULL UNIQUE,
+			request_id TEXT NOT NULL UNIQUE,
+			run_id TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS checkout_reservations_workspace ON checkout_reservations(workspace_id);
 		CREATE INDEX IF NOT EXISTS operations_request_id ON operations(request_id);
 		CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
 	`);
@@ -98,6 +108,7 @@ export function openRequestStore(dbPath) {
 				return { receipt: operationReceipt(existing), created: false };
 			}
 
+			if (input.reservation !== undefined) reserveCheckout(input);
 			db.prepare(`
 				INSERT INTO operations(
 					generation, principal_id, request_id, fingerprint, kind, target,
@@ -119,6 +130,37 @@ export function openRequestStore(dbPath) {
 			const inserted = selectOperation(input.generation, input.principalId, input.requestId);
 			return { receipt: operationReceipt(inserted), created: true };
 		});
+	}
+
+	function getCheckoutReservation(sessionId) {
+		const row = db.prepare(`
+			SELECT session_id AS sessionId, workspace_id AS workspaceId, worktree_path AS worktreePath,
+				request_id AS requestId, run_id AS runId
+			FROM checkout_reservations WHERE session_id = ?
+		`).get(sessionId);
+		return row ? { ...row } : null;
+	}
+
+	function reserveCheckout(input) {
+		const { workspaceId, worktreePath, maxWriters = PILOT_MAX_WRITERS } = input.reservation ?? {};
+		if (input.kind !== "create" || input.target !== workspaceId || typeof input.runId !== "string" || !input.runId
+			|| typeof worktreePath !== "string" || !isAbsolute(worktreePath) || normalize(worktreePath) !== worktreePath
+			|| !worktreePath.endsWith(`${sep}${worktreePathFor(workspaceId, input.sessionId)}`)
+			|| !Number.isInteger(maxWriters) || maxWriters < 1 || maxWriters > PILOT_MAX_WRITERS) {
+			throw new ApiProblem(400, "invalid_reservation", "invalid_reservation: invalid checkout reservation for create");
+		}
+		if (db.prepare("SELECT 1 FROM checkout_reservations WHERE session_id = ? OR worktree_path = ? OR request_id = ?")
+			.get(input.sessionId, worktreePath, input.requestId)) {
+			throw new ApiProblem(409, "reservation_conflict", "reservation_conflict: checkout or request is already reserved");
+		}
+		const { count } = db.prepare("SELECT COUNT(*) AS count FROM checkout_reservations WHERE workspace_id = ?").get(workspaceId);
+		if (count >= maxWriters) {
+			throw new ApiProblem(409, "workspace_busy", "workspace_busy: workspace writer limit reached");
+		}
+		db.prepare(`
+			INSERT INTO checkout_reservations(session_id, workspace_id, worktree_path, request_id, run_id)
+			VALUES (?, ?, ?, ?, ?)
+		`).run(input.sessionId, workspaceId, worktreePath, input.requestId, input.runId);
 	}
 
 	function getOperation({ generation, principalId, requestId }) {
@@ -266,6 +308,7 @@ export function openRequestStore(dbPath) {
 
 	return {
 		admitOperation,
+		getCheckoutReservation,
 		getOperation,
 		setOperationState,
 		listUnsettledOperations,

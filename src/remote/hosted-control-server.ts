@@ -1,10 +1,9 @@
-import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { defaultRoot } from "../core/paths.mjs";
+import { defaultRoot, hostedControlEndpoint } from "../core/paths.mjs";
 import { reduceRunObservation } from "./run-lifecycle.mjs";
 
 type RunPhase = "idle" | "submitted" | "active" | "outcome_unknown" | "settled";
@@ -57,6 +56,7 @@ export interface HostedControlResult {
 	instanceId?: string;
 	viewId?: string;
 	observationId?: string;
+	ready?: boolean;
 }
 
 export interface HostedClock {
@@ -74,6 +74,7 @@ export interface HostedControlCoreOptions {
 }
 
 export interface HostedControlCore {
+	hello(): HostedControlResult;
 	handle(message: HostedControlMessage): Promise<HostedControlResult>;
 	emit(event: HostedLifecycleEvent, context?: HostedControlContext): void;
 	activeRun(): HostedRunState | null;
@@ -250,6 +251,19 @@ export function createHostedControlCore(
 		quarantine({ reason });
 	}
 
+	function readinessCode(): string | undefined {
+		if (closed) return "closed";
+		if (state !== null) return "run_pending";
+		if (context.hasPendingMessages() !== false) return "pending_messages";
+		if (context.isIdle() !== true) return "session_busy";
+		return undefined;
+	}
+
+	function hello(): HostedControlResult {
+		const code = readinessCode();
+		return { type: "hello", instanceId: options.instanceId, viewId: options.viewId, ready: code === undefined, code };
+	}
+
 	async function handle(message: HostedControlMessage): Promise<HostedControlResult> {
 		if (!message || typeof message !== "object" || typeof message.type !== "string") {
 			return { type: "result", code: "invalid_message" };
@@ -258,7 +272,7 @@ export function createHostedControlCore(
 			if (message.instanceId !== options.instanceId) {
 				return { type: "result", code: "stale_host", instanceId: options.instanceId };
 			}
-			return { type: "hello", instanceId: options.instanceId, viewId: options.viewId };
+			return hello();
 		}
 		if (message?.type === "ack") {
 			if (typeof message.observationId !== "string") return { type: "result", code: "invalid_message" };
@@ -277,15 +291,8 @@ export function createHostedControlCore(
 				|| message.runId.length === 0 || typeof message.text !== "string" || message.text.length === 0) {
 				return { type: "result", code: "invalid_message", operationId: message.operationId, runId: message.runId };
 			}
-			if (state !== null) {
-				return { type: "result", code: "run_pending", operationId: message.operationId, runId: message.runId };
-			}
-			if (context.hasPendingMessages() !== false) {
-				return { type: "result", code: "pending_messages", operationId: message.operationId, runId: message.runId };
-			}
-			if (context.isIdle() !== true) {
-				return { type: "result", code: "session_busy", operationId: message.operationId, runId: message.runId };
-			}
+			const code = readinessCode();
+			if (code) return { type: "result", code, operationId: message.operationId, runId: message.runId };
 
 			// Identity is bound before crossing into Pi. A throw after this point is
 			// therefore uncertain, never a licence for the adapter to retry blindly.
@@ -339,6 +346,7 @@ export function createHostedControlCore(
 	}
 
 	return {
+		hello,
 		handle,
 		emit,
 		activeRun,
@@ -447,7 +455,7 @@ export function installHostedControl(
 			// A disconnected adapter can reconnect and replay pending observations.
 		});
 		socket.on("close", () => sockets.delete(socket));
-		send(socket, { type: "hello", instanceId: options.instanceId, viewId: options.viewId });
+		send(socket, { type: "hello", instanceId: options.instanceId, viewId: options.viewId, ready: false });
 		socket.on("data", (chunk) => {
 			buffer += decoder.write(chunk);
 			if (buffer.length > 128 * 1024) {
@@ -483,9 +491,15 @@ export function installHostedControl(
 						send(socket, { type: "result", code: "stale_host", instanceId: options.instanceId });
 						continue;
 					}
-					boundSockets.set(socket, true);
-					send(socket, { type: "hello", instanceId: options.instanceId, viewId: options.viewId });
-					replay(socket);
+					try {
+						const hello = core?.hello() ?? { type: "hello", instanceId: options.instanceId, viewId: options.viewId, ready: false, code: "not_ready" };
+						boundSockets.set(socket, true);
+						send(socket, hello);
+						replay(socket);
+					} catch {
+						boundSockets.set(socket, false);
+						sendCommandResult(socket, "internal_error", message);
+					}
 					continue;
 				}
 				if (boundSockets.get(socket) !== true) {
@@ -575,10 +589,4 @@ function boundedControlId(value: unknown): string | undefined {
 
 function validOptionalControlId(value: unknown): boolean {
 	return value === undefined || boundedControlId(value) !== undefined;
-}
-
-function hostedControlEndpoint(root: string, viewId: string, instanceId: string): string {
-	const hash = createHash("sha256").update(`${root}\0${viewId}\0${instanceId}`).digest("hex").slice(0, 16);
-	if (process.platform === "win32") return `\\\\.\\pipe\\pi-agent-board-remote-${hash}`;
-	return join(root, "views", viewId, `remote-control.${hash}.sock`);
 }

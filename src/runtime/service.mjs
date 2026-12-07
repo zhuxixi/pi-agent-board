@@ -416,6 +416,7 @@ export function createService(opts) {
 	 */
 	async function startHostUnderLease(meta, initialPrompt, launchOpts = {}) {
 		const existing = readHost(root, meta.id);
+		if (launchOpts.reservedInstanceId && existsSync(P.hostPath(root, meta.id))) return pendingLaunchResult(existing);
 		if (existing && (existing.state === "starting" || existing.state === "alive" || existing.state === "stopping")) {
 			// An active claim already exists — reuse it, never a second spawn.
 			return existing.state === "alive"
@@ -457,7 +458,7 @@ export function createService(opts) {
 		const modelError = validateViewModelMeta(launchPrefs.model);
 		if (modelError) return { ok: false, error: modelError };
 
-		const instanceId = randomIdImpl();
+		const instanceId = launchOpts.reservedInstanceId ?? randomIdImpl();
 		const configPath = P.hostConfigPathFor(root, meta.id, instanceId);
 		const socketPath = P.hostEndpointPathFor(process.platform, root, meta.id, instanceId);
 		/** @type {import("../core/types.mjs").HostConfig} */
@@ -472,7 +473,13 @@ export function createService(opts) {
 			model: launchPrefs.model,
 			thinkingLevel: launchPrefs.thinkingLevel,
 			tools: null,
-			env: {},
+			env: launchOpts.reservedInstanceId ? {
+				AGENT_BOARD_ALLOW_PIPE_FALLBACK: "0",
+				AGENT_VIEW_ALLOW_PIPE_FALLBACK: "0",
+				AGENT_BOARD_REMOTE_WORKER: "1",
+				AGENT_BOARD_REMOTE_INSTANCE_ID: instanceId,
+				AGENT_BOARD_REMOTE_CONTROL_SOCKET: P.hostedControlEndpoint(root, meta.id, instanceId),
+			} : {},
 			cols: Number(process.env.COLUMNS || 120),
 			rows: Number(process.env.LINES || 36),
 			screenLogMaxBytes: normalizeScreenLogMaxBytes(readLaunchPrefs(root).screenLogMaxSize),
@@ -1104,7 +1111,7 @@ export function createService(opts) {
 			// or attached (attachedClients > 0) since. Never kill a busy/attached
 			// host; graceMs also re-checked in case the host was just restarted.
 			const row = loadRow(root, viewId);
-			if (!row?.hostAlive) continue;
+			if (!row?.hostAlive || row.meta.remote) continue;
 			if (isAgentBusy(row)) continue;
 			if ((row.host?.attachedClients ?? 0) !== 0) continue;
 			if (graceMs > 0 && row.host?.startedAt != null && Date.now() - row.host.startedAt < graceMs) continue;
@@ -1340,6 +1347,7 @@ export function createService(opts) {
 	 * @returns {Promise<{ ok: boolean, recovered?: boolean, instanceId?: string, socketPath?: string|null, error?: string }>}
 	 */
 	async function recoverHost(viewId, expectedInstanceId, sessionFile = loadRow(root, viewId)?.meta.sessionFile ?? null) {
+		if (loadRow(root, viewId)?.meta.remote) return { ok: false, error: "Remote session is owned by its executor" };
 		const ended = hostRoleEnded;
 		const probeMemo = new Map();
 		// Token reads are memoized separately from probes: probe values are objects,
@@ -1488,6 +1496,7 @@ export function createService(opts) {
 	async function ensureHostImpl(viewId) {
 		const row = loadRow(root, viewId);
 		if (!row) return { ok: false, error: "Unknown session" };
+		if (row.meta.remote) return { ok: false, error: "Remote session is owned by its executor" };
 		const host = row.host ?? null;
 		// Adopt-and-spawn (issue #70 Task 12): a `starting` claim whose runner was never
 		// spawned (the launcher crashed between claim and spawn, or recoverHost claimed
@@ -1661,6 +1670,7 @@ export function createService(opts) {
 			if (!row) return { kind: "missing" };
 			const sessionFile = row.meta.sessionFile;
 			const host = row.host ?? null;
+			if (row.meta.remote) return pending(sessionFile, "Remote session is owned by its executor");
 			// A refusal describes a TERMINAL record. Once another launcher's claim is
 			// visible, the reason is stale and must not label a later, unrelated
 			// timeout (CR r1).
@@ -1968,6 +1978,7 @@ export function createService(opts) {
 	 * @returns {Promise<boolean>} whether a managed row was updated
 	 */
 	async function syncRowEvent(row, event) {
+		if (row.meta.remote && event.type === "agent_end") return false;
 		const now = Date.now();
 		const status = statusFromRow(row);
 		// Issue #113: the previous event's projection may still be in flight (the
@@ -2125,7 +2136,7 @@ export function createService(opts) {
 	async function noticeInterruptedBackgroundRuns(now) {
 		for (const row of listRows(root)) {
 			const host = row.host;
-			if (!host || (host.state !== "exited" && host.state !== "failed") || row.hostAlive) continue;
+			if (row.meta.remote || !host || (host.state !== "exited" && host.state !== "failed") || row.hostAlive) continue;
 			const viewId = row.meta.id;
 			const key = `${viewId}:${host.endedAt ?? 0}`;
 			if (noticeProbeMemo.has(key)) continue;
@@ -2260,6 +2271,7 @@ export function createService(opts) {
 			if (!prompt) return { ok: false, error: "Empty reply" };
 			const row = loadRow(root, viewId);
 			if (!row) return { ok: false, error: "Unknown session" };
+			if (row.meta.remote) return { ok: false, error: "Remote session is owned by its executor" };
 			if (hasPendingQuestions(row)) return { ok: false, error: "Attach to answer the pending question" };
 			const delivery = replyOpts.delivery ?? "auto";
 			const kind = replyOpts.kind ?? "reply";
@@ -2415,6 +2427,16 @@ export function createService(opts) {
 	async ensureHost(viewId) {
 		return ensureHostImpl(viewId);
 	},
+
+		/** PTY-only launch from a durable executor claim. @param {string} viewId @param {string} instanceId */
+		async launchReservedHost(viewId, instanceId) {
+			const row = loadRow(root, viewId);
+			if (!row?.meta.remote || row.meta.archived || !instanceId) return { ok: false, code: "pty_launch_failed", error: "Reserved view is unavailable" };
+			const pty = ptySupport();
+			if (!pty.ok) return { ok: false, code: "pty_unavailable", error: nodePtyFallbackMessage(pty) };
+			const result = await launchHost(row.meta, null, { markQueued: false, reservedInstanceId: instanceId });
+			return result.ok ? result : { ...result, code: "pty_launch_failed" };
+		},
 
 		/** @param {string} viewId */
 		async prewarmHost(viewId) {
@@ -2685,6 +2707,7 @@ export function createService(opts) {
 			await noticeInterruptedBackgroundRuns(now);
 			let fixed = 0;
 			for (const row of listRows(root)) {
+				if (row.meta.remote) continue;
 				const s = row.state;
 				const looksActive = s?.processState === "alive" || s?.semanticState === "queued" || s?.semanticState === "working";
 				if (!s || !looksActive) continue;

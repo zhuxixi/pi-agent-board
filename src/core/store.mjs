@@ -467,6 +467,8 @@ export function listRows(root, opts = {}) {
  *   defaultThinking?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|null,
  *   writeCapable?: boolean,
  *   sessionFile?: string,
+ *   remote?: ViewMeta["remote"],
+ *   preserveExisting?: boolean,
  * }} opts
  * @returns {ViewMeta}
  */
@@ -493,9 +495,10 @@ export function createView(root, opts) {
 		writeCapable: opts.writeCapable ?? true,
 		archived: false,
 		source: "agent-board",
+		...(opts.remote ? { remote: opts.remote } : {}),
 	};
 	ensureDir(P.viewDir(root, meta.id));
-	writeMeta(root, meta);
+	if (!opts.preserveExisting || !existsSync(P.metaPath(root, meta.id))) writeMeta(root, meta);
 	/** @type {ViewState} */
 	const state = {
 		version: 1,
@@ -518,7 +521,7 @@ export function createView(root, opts) {
 		lastAgentActivityAt: null,
 		autoState: null,
 	};
-	writeState(root, state);
+	if (!opts.preserveExisting || !existsSync(P.statePath(root, meta.id))) writeState(root, state);
 	addToRoster(root, meta.id);
-	return meta;
+	return opts.preserveExisting ? readMeta(root, meta.id) ?? meta : meta;
 }
