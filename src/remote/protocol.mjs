@@ -30,7 +30,7 @@ export const PROTOCOL_VERSION = 1;
 export const MAX_PROMPT_BYTES = 64 * 1024;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const VERSION_SEGMENT_RE = /^v(\d+)$/;
+const VERSION_PREFIX_RE = /^\/v(\d+)(\/|$)/;
 // Session/workspace/run IDs are worker-allocated; the contract only bounds
 // them to URL-safe, non-empty tokens so a malformed segment cannot smuggle
 // path separators or whitespace into worker-local lookups.
@@ -94,9 +94,9 @@ const PAYLOAD_VALIDATORS = {
 	},
 	stop(body) {
 		requireExactKeys(body, ["runId"]);
-		if (typeof body.runId !== "string" || body.runId.length === 0) {
-			throw invalidPayload("runId must be a non-empty string");
-		}
+		// Run IDs are worker-allocated; bound them to the same URL-safe token
+		// format as session/workspace IDs before they reach worker-local state.
+		requireSafeId(body.runId, "runId");
 		return { runId: body.runId };
 	},
 	archive(body) {
@@ -224,8 +224,11 @@ export function requestFingerprint({ kind, target, payload }) {
 /**
  * Strip terminal control sequences and control bytes from text that will be
  * rendered outside a terminal (previews, transcripts, SSE payloads).
- * Removes CSI/OSC/DCS (plus SOS/PM/APC) sequences, two-byte and charset
- * escape sequences, C0 bytes except `\n` and `\t`, DEL, and C1 bytes.
+ * Handles both the seven-bit (ESC-introduced) and C1 single-byte forms of
+ * CSI and of the string sequences (OSC/DCS/SOS/PM/APC), with both ST
+ * encodings (`ESC \` and C1 0x9C) plus BEL for string termination. Also
+ * removes two-byte/charset escape sequences, C0 bytes except `\n` and `\t`,
+ * DEL, and any remaining C1 bytes.
  *
  * @param {unknown} text
  * @returns {string} sanitized text; non-string input yields "".
@@ -241,30 +244,13 @@ export function sanitizeTerminalText(text) {
 		if (code === ESC) {
 			const introducer = text[i + 1];
 			if (introducer === "[") {
-				// CSI: parameters/intermediates up to one final byte 0x40-0x7E.
-				i += 2;
-				while (i < n) {
-					const c = text.charCodeAt(i);
-					i += 1;
-					if (c >= 0x40 && c <= 0x7e) break;
-				}
+				// Seven-bit CSI.
+				i = skipCsiPayload(text, i + 2);
 				continue;
 			}
 			if (introducer === "]" || introducer === "P" || introducer === "X" || introducer === "^" || introducer === "_") {
-				// OSC/DCS/SOS/PM/APC: payload until ST (ESC \) or BEL.
-				i += 2;
-				while (i < n) {
-					const c = text.charCodeAt(i);
-					if (c === 0x07) {
-						i += 1;
-						break;
-					}
-					if (c === ESC && text[i + 1] === "\\") {
-						i += 2;
-						break;
-					}
-					i += 1;
-				}
+				// Seven-bit OSC/DCS/SOS/PM/APC.
+				i = skipStringPayload(text, i + 2);
 				continue;
 			}
 			// Remaining escape forms: intermediates 0x20-0x2F then one final byte
@@ -278,6 +264,16 @@ export function sanitizeTerminalText(text) {
 			}
 			continue;
 		}
+		if (code === 0x9b) {
+			// C1 CSI: the whole sequence goes, not just the introducer byte.
+			i = skipCsiPayload(text, i + 1);
+			continue;
+		}
+		if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f) {
+			// C1 DCS/SOS/OSC/PM/APC.
+			i = skipStringPayload(text, i + 1);
+			continue;
+		}
 		const isC0 = code < 0x20;
 		const keep = code === 0x0a || code === 0x09;
 		if ((isC0 && !keep) || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
@@ -288,6 +284,34 @@ export function sanitizeTerminalText(text) {
 		i += 1;
 	}
 	return out;
+}
+
+/** Consume CSI parameters/intermediates up to and including the final byte. */
+function skipCsiPayload(text, i) {
+	while (i < text.length) {
+		const c = text.charCodeAt(i);
+		i += 1;
+		if (c >= 0x40 && c <= 0x7e) break;
+	}
+	return i;
+}
+
+/** Consume a string payload (OSC/DCS/SOS/PM/APC) up to and including its
+ *  terminator: ST as `ESC \` or C1 0x9C, or BEL. */
+function skipStringPayload(text, i) {
+	while (i < text.length) {
+		const c = text.charCodeAt(i);
+		if (c === 0x07 || c === 0x9c) {
+			i += 1;
+			break;
+		}
+		if (c === 0x1b && text[i + 1] === "\\") {
+			i += 2;
+			break;
+		}
+		i += 1;
+	}
+	return i;
 }
 
 /**
@@ -329,18 +353,25 @@ function splitPath(path) {
 	return { pathname: rawPathname, query };
 }
 
-/** Split the versioned pathname; reject anything outside `/v1`. */
+/**
+ * Split the versioned pathname; reject anything outside the literal `/v1/`
+ * prefix. The prefix is not normalized: a missing leading slash, a doubled
+ * slash, a trailing slash, or a zero-padded version (`/v01/`) must never
+ * alias a real route.
+ */
 function matchVersion(pathname) {
-	const segments = pathname.split("/").filter((segment) => segment.length > 0).map(decodeSegment);
-	const first = segments[0];
-	const versionMatch = first === undefined ? null : VERSION_SEGMENT_RE.exec(first);
-	if (versionMatch) {
-		if (Number(versionMatch[1]) !== PROTOCOL_VERSION) {
-			throw new ApiProblem(400, "unsupported_version", `unsupported protocol version "${first}"`);
-		}
-		return segments.slice(1);
+	const versionMatch = VERSION_PREFIX_RE.exec(pathname);
+	if (!versionMatch) {
+		throw new ApiProblem(404, "unknown_route", `no route matches ${pathname}`);
 	}
-	throw new ApiProblem(404, "unknown_route", `no route matches ${pathname}`);
+	if (versionMatch[1] !== String(PROTOCOL_VERSION)) {
+		throw new ApiProblem(400, "unsupported_version", `unsupported protocol version "v${versionMatch[1]}"`);
+	}
+	const segments = pathname.slice(versionMatch[0].length).split("/").map(decodeSegment);
+	if (segments.some((segment) => segment.length === 0)) {
+		throw new ApiProblem(404, "unknown_route", `no route matches ${pathname}`);
+	}
+	return segments;
 }
 
 function decodeSegment(segment) {
@@ -428,8 +459,12 @@ function invalidPayload(message) {
 function canonicalize(value) {
 	if (Array.isArray(value)) return value.map(canonicalize);
 	if (value !== null && typeof value === "object") {
+		// Null-prototype accumulator: every own JSON key must survive as data.
+		// On a plain object, assigning an own "__proto__" key would invoke the
+		// inherited setter and silently drop the key, letting two different
+		// payloads collide on one fingerprint.
 		/** @type {Record<string, unknown>} */
-		const out = {};
+		const out = Object.create(null);
 		for (const key of Object.keys(value).sort()) {
 			const item = value[key];
 			if (item === undefined) continue;

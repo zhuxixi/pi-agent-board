@@ -52,6 +52,12 @@ test("A01: route table covers the §4 routes with expected kinds and targets", (
 
 test("A01: request parsers reject bad versions, routes, and methods", () => {
 	assertApiProblem(() => parseRequest({ method: "GET", path: "/v2/sessions", headers: {} }), 400, "unsupported_version");
+	// Only the literal "/v1/" prefix parses: no missing slash, no doubled or
+	// trailing slash, no zero-padded version aliasing v1.
+	assertApiProblem(() => parseRequest({ method: "GET", path: "v1/sessions", headers: {} }), 404, "unknown_route");
+	assertApiProblem(() => parseRequest({ method: "GET", path: "/v1//sessions", headers: {} }), 404, "unknown_route");
+	assertApiProblem(() => parseRequest({ method: "GET", path: "/v1/sessions/", headers: {} }), 404, "unknown_route");
+	assertApiProblem(() => parseRequest({ method: "GET", path: "/v01/sessions", headers: {} }), 400, "unsupported_version");
 	assertApiProblem(() => parseRequest({ method: "GET", path: "/nope", headers: {} }), 404, "unknown_route");
 	assertApiProblem(() => parseRequest({ method: "GET", path: "/v1/nope", headers: {} }), 404, "unknown_route");
 	assertApiProblem(() => parseRequest({ method: "DELETE", path: "/v1/sessions/s1", headers: {} }), 405, "method_not_allowed");
@@ -127,6 +133,19 @@ test("A01: payload keys are validated per route", () => {
 	);
 	// stop requires the expected runId; archive accepts an optional confirmation.
 	assertApiProblem(() => parseRequest({ method: "POST", path: "/v1/sessions/s1/stop", headers, body: {} }), 400, "invalid_payload");
+	// runId is bounded to the worker ID format (URL-safe, <= 128 chars).
+	assertApiProblem(
+		() => parseRequest({ method: "POST", path: "/v1/sessions/s1/stop", headers, body: { runId: "r".repeat(129) } }),
+		400,
+		"invalid_payload",
+	);
+	assertApiProblem(
+		() => parseRequest({ method: "POST", path: "/v1/sessions/s1/stop", headers, body: { runId: "bad/id" } }),
+		400,
+		"invalid_payload",
+	);
+	const stop = parseRequest({ method: "POST", path: "/v1/sessions/s1/stop", headers, body: { runId: "run_01-abc" } });
+	assert.equal(stop.payload.runId, "run_01-abc");
 	const archive = parseRequest({ method: "POST", path: "/v1/sessions/s1/archive", headers, body: { discardQueued: true } });
 	assert.deepEqual(archive.payload, { discardQueued: true });
 });
@@ -156,6 +175,12 @@ test("A01: fingerprints are canonical, stable, and sensitive to kind/target/payl
 	assert.match(a, /^[0-9a-f]{64}$/);
 	assert.notEqual(a, requestFingerprint({ kind: "create", target: "ws2", payload: { prompt: "x", nested: { b: 1, a: 2 } } }));
 	assert.notEqual(a, requestFingerprint({ kind: "create", target: "ws1", payload: { prompt: "y", nested: { b: 1, a: 2 } } }));
+	// An own "__proto__" JSON key is data: payloads differing only by it must
+	// not collide, and it must not vanish from the canonical form.
+	const protoA = requestFingerprint({ kind: "create", target: "ws1", payload: JSON.parse('{"prompt":"x","nested":{"__proto__":"a"}}') });
+	const protoB = requestFingerprint({ kind: "create", target: "ws1", payload: JSON.parse('{"prompt":"x","nested":{"__proto__":"b"}}') });
+	assert.notEqual(protoA, protoB);
+	assert.notEqual(protoA, requestFingerprint({ kind: "create", target: "ws1", payload: { prompt: "x", nested: {} } }));
 });
 
 test("A01: sanitizer strips OSC/DCS/charset sequences and control bytes", () => {
@@ -166,10 +191,18 @@ test("A01: sanitizer strips OSC/DCS/charset sequences and control bytes", () => 
 	assert.equal(sanitizeTerminalText("a\x1bPq1;2;3\x1b\\b"), "ab");
 	// Charset designation and single-char escapes.
 	assert.equal(sanitizeTerminalText("a\x1b(B\x1bc\x1b=b"), "ab");
-	// Control bytes stripped except \n and \t; DEL and C1 (incl. lone CSI 0x9B) stripped.
+	// Control bytes stripped except \n and \t; DEL and non-sequence C1 bytes stripped.
 	assert.equal(sanitizeTerminalText("a\x00\x07\x08\x0b\x0c\x0d\x1f\x7fb\nc\td"), "ab\nc\td");
-	assert.equal(sanitizeTerminalText("a\x9b31mb"), "a31mb"); // lone C1 CSI gone; "31m" are plain bytes
-	assert.equal(sanitizeTerminalText("a\u0080\u009fb"), "ab");
+	assert.equal(sanitizeTerminalText("a\u0080\u0085\u0096b"), "ab");
+	// C1-introduced sequences are consumed whole, parameters and payload too.
+	assert.equal(sanitizeTerminalText("a\x9b31m\x9b2Jb"), "ab"); // C1 CSI
+	assert.equal(sanitizeTerminalText("a\x9d0;title\x9cb"), "ab"); // C1 OSC, C1 ST
+	assert.equal(sanitizeTerminalText("a\x9d0;title\x1b\\b"), "ab"); // C1 OSC, 7-bit ST
+	assert.equal(sanitizeTerminalText("a\x90q1;2\x9cb"), "ab"); // C1 DCS
+	assert.equal(sanitizeTerminalText("a\x9eignored\x9cb"), "ab"); // C1 PM
+	assert.equal(sanitizeTerminalText("a\x1b]0;t\x9cb"), "ab"); // 7-bit OSC, C1 ST
+	// Adjacent text on both sides of a sequence survives intact.
+	assert.equal(sanitizeTerminalText("pre\x9b31mmid\x9d8;;http://x\x07post"), "premidpost");
 	// Non-string input yields an empty string instead of throwing.
 	assert.equal(sanitizeTerminalText(undefined), "");
 	assert.equal(sanitizeTerminalText(null), "");
