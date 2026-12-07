@@ -1,24 +1,28 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { createConnection } from "node:net";
 import { resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { appendDiagnostic } from "../core/diagnostics.mjs";
 import { tryAcquireOwnedViewLock } from "../core/locks.mjs";
 import { hostPath, hostedControlEndpoint, metaPath, sessionFilePath, statePath } from "../core/paths.mjs";
 import { currentProcessIdentity, isAlive } from "../core/pid.mjs";
 import { readProcessStartToken } from "../core/process-identity-probe.mjs";
-import { addToRoster, createView, readHost, readMeta } from "../core/store.mjs";
-import { ApiProblem } from "./protocol.mjs";
+import { addToRoster, createView, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
+import { ApiProblem, requestFingerprint } from "./protocol.mjs";
+import { activeRun, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
 import { planWorktree, provisionWorktree } from "./workspace-registry.mjs";
 
 const START_TIMEOUT_MS = 15_000;
 const HELLO_TIMEOUT_MS = 500;
 
-/** Execute an already admitted create without submitting its first prompt. */
+/** Own remote host launch, queue dispatch, and reconciliation for one worker. */
 export function createExecutorAdapter({
 	root, service, store, receipts, registry, workerId, now = Date.now, hooks = {},
-	hostedControlFactory = readHostedHello,
+	hostedControlFactory = readHostedHello, hostedExchange = exchangeHostedControl,
+	executorStore, generation = store.getGeneration(), principalId,
 }) {
 	root = resolve(root);
 	const receiptFor = (requestId) => receipts.receiptFor(requestId);
@@ -148,7 +152,288 @@ export function createExecutorAdapter({
 		return reconciled;
 	}
 
-	return { ensureReservedSession, receiptFor, reconcileReservedViews, hooks };
+	function requireStores(requestGeneration = generation) {
+		if (!generation || !executorStore || generation !== store.getGeneration() || generation !== executorStore.getGeneration()) {
+			throw problem("recovery_required");
+		}
+		if (requestGeneration !== generation) throw problem("stale_worker_generation");
+	}
+
+	function readQueue(sessionId) {
+		const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
+		if (snapshot && snapshot.generation !== generation) throw problem("recovery_required");
+		return snapshot?.queue ?? emptyQueue(sessionId);
+	}
+
+	function changeQueue(queue, event) {
+		requireStores();
+		const next = reduceQueue(queue, event);
+		if (next !== queue) {
+			executorStore.appendSessionEvent({ sessionId: queue.sessionId, kind: event.type, payload: { generation, queue: next }, now: now() });
+			mirrorReceipts(next);
+		}
+		return next;
+	}
+
+	function mirrorReceipts(queue) {
+		for (const entry of queue.entries) {
+			const operation = store.getOperation(entry);
+			if (!operation) throw problem("recovery_required");
+			if (operation.state !== entry.state) store.setOperationState(entry, { state: entry.state }, now());
+		}
+	}
+
+	function collectOperations(queue) {
+		mirrorReceipts(queue);
+		for (const operation of store.listUnsettledOperations()) {
+			if (operation.generation !== generation || operation.sessionId !== queue.sessionId) continue;
+			if (!["create", "follow_up", "stop"].includes(operation.kind)) continue;
+			if (operation.state !== "queued") throw problem("recovery_required");
+			queue = changeQueue(queue, { type: "enqueue", operation });
+		}
+		return queue;
+	}
+
+	function observations(sessionId) {
+		requireStores();
+		return readQueue(sessionId).observations;
+	}
+
+	function operationResult(input) {
+		const receipt = store.getOperation(input);
+		const entry = readQueue(input.sessionId).entries.find((item) => sameOperation(item, input));
+		if (entry?.kind === "stop" && entry.state === "settled" && entry.code !== "abort_requested") throw problem(entry.code);
+		return entry?.code ? { ...receipt, code: entry.code } : receipt;
+	}
+
+	function enqueueFollowUp(input) {
+		const payload = { prompt: input.prompt, ...(input.resumeInterrupted === true && { resumeInterrupted: true }) };
+		return admit(input, "follow_up", payload);
+	}
+
+	function requestStop(input) {
+		return admit(input, "stop", { runId: input.runId });
+	}
+
+	async function admit(input, kind, payload) {
+		const { sessionId, requestId } = input;
+		const identity = { generation: input.generation ?? generation, principalId: input.principalId ?? principalId, requestId };
+		requireStores(identity.generation);
+		if (typeof identity.principalId !== "string" || !identity.principalId) throw new TypeError("Worker principalId is required");
+		if (!store.getCheckoutReservation(sessionId)) throw new ApiProblem(404, "unknown_session", "unknown_session");
+		const candidate = { ...identity, kind, target: sessionId, payload, sessionId, now: now() };
+		const result = await withQueueLock(sessionId, async () => {
+			const existing = store.getOperation(identity);
+			if (existing && requestFingerprint(existing) !== requestFingerprint(candidate)) throw problem("request_conflict");
+			let queue = await reconcileQueue(collectOperations(readQueue(sessionId)));
+			if (!existing) {
+				const admission = decideAdmission({
+					recoveryRequired: requiresRecovery(queue), interrupted: queue.interrupted,
+					needsAnswer: queue.dialogIds.length > 0,
+				}, { kind, resumeInterrupted: payload.resumeInterrupted });
+				if (admission.problem) throw admission.problem;
+				const run = activeRun(queue);
+				if (kind === "stop" && (!run || run.runId !== payload.runId)) throw problem("stale_run");
+				if (kind === "stop" && readHost(root, sessionId)?.instanceId !== run.hostInstanceId) throw problem("stale_host");
+				const { receipt } = store.admitOperation({ ...candidate, runId: kind === "stop" ? run.runId : randomUUID() });
+				await hooks.afterApiCommit?.(receipt);
+				queue = changeQueue(queue, { type: "enqueue", operation: receipt });
+			}
+			await dispatch(queue);
+			return operationResult(candidate);
+		});
+		if (!result) throw problem("session_busy");
+		return result;
+	}
+
+	async function withQueueLock(sessionId, work) {
+		const lock = tryAcquireOwnedViewLock(root, sessionId, "remote-queue", { identity: currentProcessIdentity() });
+		if (!lock.acquired) return null;
+		try {
+			requireStores();
+			return await work();
+		} finally {
+			lock.lease.release();
+		}
+	}
+
+	async function recoverOperations({ resolveUnknown } = {}) {
+		requireStores();
+		const sessions = new Set(store.listUnsettledOperations().filter((operation) => operation.generation === generation)
+			.map(({ sessionId }) => sessionId).filter(Boolean));
+		for (const sessionId of readRoster(root).views) {
+			if (readMeta(root, sessionId)?.remote?.workerId === workerId && store.getCheckoutReservation(sessionId)) sessions.add(sessionId);
+		}
+		if (resolveUnknown) sessions.add(resolveUnknown);
+		for (const sessionId of sessions) {
+			await withQueueLock(sessionId, async () => {
+				const queue = await reconcileQueue(collectOperations(readQueue(sessionId)), sessionId === resolveUnknown);
+				await dispatch(queue);
+			});
+		}
+	}
+
+	async function reconcileQueue(queue, resolveUnknown = false) {
+		const { sessionId, hostInstanceId } = queue;
+		if (!hostInstanceId || queue.interrupted) {
+			if (resolveUnknown && queue.interrupted && requiresRecovery(queue)) {
+				return changeQueue(queue, { type: "host_lost", resolve: true });
+			}
+			return queue;
+		}
+		const host = readHost(root, sessionId);
+		if (host?.instanceId !== hostInstanceId) {
+			return quarantineClaims(queue, "host_unverified", true);
+		}
+		// Terminal hosts may still have a runner that's shutting down. Only
+		// proven loss releases a quarantined handoff or authorizes replacement.
+		if (await verifyHostLoss(sessionId, host)) return changeQueue(queue, { type: "host_lost", resolve: resolveUnknown });
+		queue = (await contactHosted(queue)).queue;
+		queue = quarantineClaims(queue, "handoff_unverified");
+		if (resolveUnknown && requiresRecovery(queue)) service.requestHostStop(sessionId, hostInstanceId, "remote_recovery");
+		return queue;
+	}
+
+	function quarantineClaims(queue, code, includeSubmitted = false) {
+		for (const entry of queue.entries) {
+			if (entry.state === "claimed" || (includeSubmitted && entry.state === "submitted")) {
+				queue = changeQueue(queue, { type: "result", operation: entry, state: "outcome_unknown", code });
+			}
+		}
+		return queue;
+	}
+
+	async function contactHosted(queue, command) {
+		const { sessionId, hostInstanceId } = queue;
+		const host = readHost(root, sessionId);
+		if (!hostIsLive(host) || host.instanceId !== hostInstanceId || host.viewId !== sessionId || !await verifyLiveIdentity(host)) return { queue };
+		const current = readHost(root, sessionId);
+		if (!sameHostProcesses(current, host) || !hostIsLive(current)) return { queue };
+		requireStores();
+		const received = [];
+		const exchange = await hostedExchange({
+			viewId: sessionId, instanceId: hostInstanceId,
+			endpointPath: hostedControlEndpoint(root, sessionId, hostInstanceId), timeoutMs: HELLO_TIMEOUT_MS,
+			command, onObservation: command ? (observation) => { received.push(observation); } : consume,
+		});
+		if (command?.type === "submit" && (exchange?.result?.code === "submitted" || received.some(({ kind }) => kind === "submitted"))) {
+			const entry = activeRun(queue);
+			await hooks.afterSubmit?.(entry);
+		}
+		for (const observation of received) consume(observation);
+		return { queue, ...exchange };
+
+		function consume(observation) {
+			if (observation.type !== "observation" || observation.hostInstanceId !== hostInstanceId
+				|| typeof observation.observationId !== "string") return false;
+			queue = changeQueue(queue, { type: "observation", observation });
+			return queue.observations.some(({ observationId }) => observationId === observation.observationId);
+		}
+	}
+
+	async function dispatch(queue) {
+		if (requiresRecovery(queue)) return;
+		for (const stop of queue.entries.filter(({ kind, state }) => kind === "stop" && state === "queued")) {
+			const run = activeRun(queue);
+			if (!run || run.runId !== stop.runId || run.hostInstanceId !== queue.hostInstanceId) {
+				queue = changeQueue(queue, { type: "claim", operation: stop, hostInstanceId: queue.hostInstanceId });
+				queue = changeQueue(queue, { type: "result", operation: stop, state: "settled", code: "stale_run" });
+			} else {
+				queue = await handoff(queue, stop, "abort");
+			}
+			if (requiresRecovery(queue)) return;
+		}
+		if (activeRun(queue) || queue.dialogIds.length > 0) return;
+		const next = queue.entries.find(({ kind, state }) => kind !== "stop" && state === "queued");
+		if (!next) return;
+		if (!queue.hostInstanceId && next.kind === "create") {
+			const reservation = store.getCheckoutReservation(queue.sessionId);
+			if (!reservation || reservation.requestId !== next.requestId || reservation.runId !== next.runId) throw problem("recovery_required");
+			const launch = await ensureReservedSession(reservation);
+			if (launch.status !== "ready" && await verifyHost({ sessionId: queue.sessionId, hostInstanceId: launch.hostInstanceId }) !== "ready") return;
+			queue = changeQueue(queue, { type: "bind_host", hostInstanceId: launch.hostInstanceId });
+		}
+		if (queue.interrupted) {
+			if (next.payload.resumeInterrupted !== true) return;
+			queue = await replaceHost(queue);
+			if (queue.interrupted) return;
+		}
+		const { queue: observed, hello } = await contactHosted(queue);
+		if (hello?.ready === true && hello.type === "hello" && hello.instanceId === queue.hostInstanceId
+			&& hello.viewId === queue.sessionId && !requiresRecovery(observed)) await handoff(observed, next, "submit");
+	}
+
+	async function handoff(queue, operation, type) {
+		queue = changeQueue(queue, { type: "claim", operation, hostInstanceId: queue.hostInstanceId });
+		await hooks.afterClaim?.(queue.entries.find((entry) => sameOperation(entry, operation)));
+		const { queue: observed, result } = await contactHosted(queue, {
+			type, operationId: operation.requestId, runId: operation.runId, instanceId: queue.hostInstanceId,
+			...(type === "submit" && { text: operation.payload.prompt }),
+		});
+		let state = "outcome_unknown";
+		let code = "handoff_unverified";
+		if (result?.operationId === operation.requestId && result.runId === operation.runId) {
+			code = result.code;
+			if (type === "submit" && code === "submitted") state = "submitted";
+			if (type === "submit" && ["session_busy", "pending_messages", "not_ready"].includes(code)) state = "queued";
+			if (type === "abort" && ["abort_requested", "stale_run", "stale_host", "run_not_active"].includes(code)) state = "settled";
+		}
+		return changeQueue(observed, { type: "result", operation, state, code });
+	}
+
+	async function verifyHostLoss(sessionId, host) {
+		if (host.viewId !== sessionId || !["alive", "stopping", "exited", "failed"].includes(host.state)) return false;
+		const terminal = host.state === "exited" || host.state === "failed";
+		const runnerPid = host.runnerPid ?? host.runnerIdentity?.pid;
+		const childPid = host.childPid ?? host.childIdentity?.pid;
+		if (!terminal && (!runnerPid || !childPid)) return false;
+		if ((host.runnerIdentity && host.runnerIdentity.pid !== runnerPid) || (host.childIdentity && host.childIdentity.pid !== childPid)
+			|| isAlive(runnerPid) || isAlive(childPid)) return false;
+		if (terminal) return true;
+		let verified = false;
+		updateOwnedHost(root, sessionId, host.instanceId, (current) => {
+			if (!sameHostProcesses(current, host) || current.state !== host.state || isAlive(runnerPid) || isAlive(childPid)) return current;
+			verified = true;
+			return { ...current, state: "failed", endedAt: now(), error: "Remote runner and Pi child exited" };
+		});
+		if (verified) appendDiagnostic(root, sessionId, {
+			source: "service", code: "remote_host_lost", message: "Verified remote runner and Pi child exits",
+			details: { hostInstanceId: host.instanceId, runnerPid, childPid },
+		});
+		return verified;
+	}
+
+	async function replaceHost(queue) {
+		const { sessionId } = queue;
+		if (!queue.replacementHostId) queue = changeQueue(queue, { type: "plan_replacement", hostInstanceId: randomUUID() });
+		const { replacementHostId } = queue;
+		const host = readHost(root, sessionId);
+		if (host?.instanceId !== replacementHostId) {
+			const lock = tryAcquireOwnedViewLock(root, sessionId, "host-start", { identity: currentProcessIdentity() });
+			if (!lock.acquired) return queue;
+			try {
+				const current = readHost(root, sessionId);
+				const file = hostPath(root, sessionId);
+				if (current) {
+					if (current.instanceId !== queue.hostInstanceId || !["failed", "exited"].includes(current.state)
+						|| !await verifyHostLoss(sessionId, current)) return queue;
+					const confirmed = readHost(root, sessionId);
+					if (!sameHostProcesses(confirmed, current) || confirmed.state !== current.state) return queue;
+					renameSync(file, `${file}.${queue.hostInstanceId}.terminal`);
+				} else if (existsSync(file) || !existsSync(`${file}.${queue.hostInstanceId}.terminal`)) {
+					return queue;
+				}
+			} finally {
+				lock.lease.release();
+			}
+			const launch = await service.launchReservedHost(sessionId, replacementHostId);
+			if (!launch.ok) return queue;
+		}
+		const status = await waitForHost({ sessionId, hostInstanceId: replacementHostId });
+		return status === "ready" ? changeQueue(queue, { type: "bind_host", hostInstanceId: replacementHostId }) : queue;
+	}
+
+	return { ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop, recoverOperations, observations, hooks };
 }
 
 function hostIsLive(host) {
@@ -188,6 +473,88 @@ function readHostedHello({ instanceId, endpointPath, timeoutMs }) {
 				buffer = buffer.slice(newline + 1);
 				if (message?.type !== "hello" || message.instanceId !== instanceId || greetingReceived) return finish(message);
 				greetingReceived = true;
+			}
+		});
+	});
+}
+
+function problem(code) {
+	return new ApiProblem(409, code, code);
+}
+
+function sameHostProcesses(current, expected) {
+	return current?.viewId === expected.viewId && current.instanceId === expected.instanceId
+		&& ["runner", "child"].every((role) => current[`${role}Pid`] === expected[`${role}Pid`]
+			&& current[`${role}Identity`]?.pid === expected[`${role}Identity`]?.pid
+			&& current[`${role}Identity`]?.startToken === expected[`${role}Identity`]?.startToken);
+}
+
+async function verifyLiveIdentity(host) {
+	for (const [pid, identity] of [[host.runnerPid, host.runnerIdentity], [host.childPid, host.childIdentity]]) {
+		if (identity && (identity.pid !== pid || (identity.startToken && await readProcessStartToken(pid) !== identity.startToken))) return false;
+	}
+	return true;
+}
+
+/** Read retained observations before returning a probe result or handing work to Pi. */
+function exchangeHostedControl({ viewId, instanceId, endpointPath, timeoutMs, command, onObservation }) {
+	return new Promise((resolve, reject) => {
+		const socket = createConnection(endpointPath);
+		const decoder = new StringDecoder("utf8");
+		const timer = setTimeout(() => finish(), timeoutMs);
+		let buffer = "";
+		let hellos = 0;
+		let hello;
+		let finished = false;
+		const send = (message) => socket.write(`${JSON.stringify(message)}\n`);
+		const bind = () => send({ type: "hello", instanceId });
+		function finish(result, error) {
+			if (finished) return;
+			finished = true;
+			clearTimeout(timer);
+			socket.destroy();
+			if (error) reject(error);
+			else resolve({ hello, result });
+		}
+		socket.once("error", () => finish());
+		socket.once("close", () => finish());
+		socket.once("connect", bind);
+		socket.on("data", (chunk) => {
+			buffer += decoder.write(chunk);
+			while (!finished) {
+				const newline = buffer.indexOf("\n");
+				if (newline < 0) {
+					if (buffer.length > 1024 * 1024) finish();
+					return;
+				}
+				let message;
+				try {
+					message = JSON.parse(buffer.slice(0, newline));
+				} catch {
+					return finish();
+				}
+				buffer = buffer.slice(newline + 1);
+				if (message?.type === "hello") {
+					if (message.viewId !== viewId || message.instanceId !== instanceId) return finish();
+					hellos += 1;
+					if (hellos === 1) continue; // Initial greeting precedes the bound hello.
+					if (hellos === 2) {
+						if (command) send(command);
+						else bind(); // Its reply arrives after the first hello's replay.
+					} else {
+						hello = message;
+						finish();
+					}
+				} else if (message?.type === "observation" && hellos >= 2) {
+					try {
+						if (onObservation(message) === true) send({ type: "ack", observationId: message.observationId });
+					} catch (error) {
+						finish(null, error);
+					}
+				} else if (message?.type === "result" && (message.operationId === command?.operationId
+					|| (message.code === "stale_host" && hellos === 1))) {
+					finish(message);
+				}
 			}
 		});
 	});

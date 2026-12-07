@@ -378,3 +378,199 @@ test("A02: real PTY runner reaches hosted control with no initial prompt", async
 	const child = JSON.parse(readFileSync(f.capture, "utf8"));
 	assert.deepEqual(child, { args: ["--session", readMeta(f.root, sessionId).sessionFile], cwd: result.worktreePath, fallback: "0" });
 });
+
+function queueFixture(t, { socket = false } = {}) {
+	const f = fixture(t, { launchHost(config) { f.publishHost(config); return { pid: process.pid }; } });
+	const executorStore = openRequestStore(f.receiptPath);
+	t.after(() => executorStore.close());
+	for (const ledger of [f.store, executorStore]) ledger.setGeneration("g1");
+	const req = f.request("queue-session");
+	const context = fakePiContext();
+	let control;
+	const exchange = async ({ viewId, instanceId, command, onObservation }) => {
+		if (!control) control = createHostedControlCore(context, { viewId, instanceId });
+		const hello = await control.handle({ type: "hello", instanceId });
+		const result = command && await control.handle(command);
+		for (const observation of control.pendingObservations()) {
+			if (onObservation?.(observation) === true) control.acknowledge(observation.observationId);
+		}
+		return { hello, result };
+	};
+	t.after(() => control?.close());
+	const adapter = (options = {}) => f.adapter({
+		executorStore, generation: "g1", principalId: "operator", hostedExchange: socket ? undefined : exchange,
+		...options,
+	});
+	const follow = (prompt, extra = {}) => ({ sessionId: req.input.sessionId, requestId: randomUUID(), prompt, ...extra });
+	const receipt = (input, principalId = "operator") => f.store.getOperation({ generation: "g1", principalId, requestId: input.requestId });
+	const emit = (type, payload = {}) => control.emit({ type, ...payload });
+	function start(text) {
+		emit("input", { text, source: "extension" });
+		emit("before_agent_start", { prompt: text });
+		emit("agent_start");
+	}
+	function settle(aborted = false) {
+		emit("agent_end");
+		emit("agent_settled", { aborted });
+	}
+	async function bootstrap(worker = adapter()) {
+		req.admit();
+		await worker.recoverOperations();
+		return worker;
+	}
+	return { ...f, req, executorStore, adapter, follow, receipt, exchange, context, emit, start, settle, bootstrap, closeControl: () => { control?.close(); control = null; } };
+}
+
+test("A03: restart after API commit delivers the same IDs once and waits for keyed settlement to drain FIFO", async (t) => {
+	const f = queueFixture(t);
+	await f.bootstrap();
+	assert.equal(f.receipt(f.req.input).state, "submitted");
+	const first = f.follow("queued first");
+	const second = f.follow("queued second");
+	const crashed = f.adapter({ hooks: { afterApiCommit() { throw new Error("after API commit"); } } });
+	await assert.rejects(crashed.enqueueFollowUp(first), /after API commit/);
+	const original = f.receipt(first);
+	assert.equal(original.state, "queued");
+	const recoveredApi = openRequestStore(f.ledgerPath);
+	const recoveredExecutor = openRequestStore(f.receiptPath);
+	t.after(() => { recoveredApi.close(); recoveredExecutor.close(); });
+	const worker = f.adapter({ store: recoveredApi, executorStore: recoveredExecutor });
+	await worker.recoverOperations();
+	assert.equal((await worker.enqueueFollowUp(first)).runId, original.runId);
+	assert.equal((await worker.enqueueFollowUp(second)).state, "queued");
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt"]);
+	f.start("first prompt");
+	f.emit("agent_end");
+	await worker.recoverOperations();
+	assert.equal(f.receipt(f.req.input).state, "submitted");
+	f.emit("agent_settled", { aborted: false });
+	await worker.recoverOperations();
+	assert.equal(f.receipt(first).runId, original.runId);
+	assert.equal(f.receipt(first).state, "submitted");
+	assert.equal(f.receipt(second).state, "queued");
+	f.start(first.prompt);
+	f.settle();
+	await worker.recoverOperations();
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", first.prompt, second.prompt]);
+});
+
+test("A03: claimed without hosted evidence freezes FIFO until verified exit and explicit resume", async (t) => {
+	const f = queueFixture(t);
+	await f.bootstrap();
+	f.start("first prompt");
+	const first = f.follow("uncertain");
+	const follower = f.follow("old follower");
+	const crashed = f.adapter({ hooks: { afterClaim(receipt) {
+		if (receipt.requestId === first.requestId) throw new Error("after executor claim");
+	} } });
+	await crashed.enqueueFollowUp(first);
+	await crashed.enqueueFollowUp(follower);
+	f.settle();
+	await assert.rejects(crashed.recoverOperations(), /after executor claim/);
+	assert.equal(f.receipt(first).state, "claimed");
+	const worker = f.adapter();
+	await worker.recoverOperations();
+	assert.equal(f.receipt(first).state, "outcome_unknown");
+	assert.equal(f.receipt(follower).state, "queued");
+	await assert.rejects(worker.enqueueFollowUp(f.follow("blocked")), { status: 409, code: "recovery_required" });
+	await worker.recoverOperations({ resolveUnknown: first.sessionId });
+	assert.equal(f.receipt(follower).state, "queued", "a stop request alone cannot resolve uncertainty");
+	const host = readHost(f.root, first.sessionId);
+	assert.equal(host.state, "stopping");
+	f.closeControl();
+	updateOwnedHost(f.root, first.sessionId, host.instanceId, (current) => ({
+		...current, state: "exited", runnerPid: null, childPid: null,
+	}));
+	await worker.recoverOperations({ resolveUnknown: first.sessionId });
+	assert.equal(f.receipt(first).state, "outcome_unknown");
+	assert.equal(f.receipt(follower).state, "interrupted");
+	await assert.rejects(worker.enqueueFollowUp(f.follow("implicit")), { status: 409, code: "recovery_required" });
+	const resumed = await worker.enqueueFollowUp(f.follow("explicit resume", { resumeInterrupted: true }));
+	assert.notEqual(resumed.runId, f.receipt(first).runId);
+	assert.notEqual(readHost(f.root, first.sessionId).instanceId, host.instanceId);
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", "explicit resume"]);
+});
+
+test("A03: a lost submit receipt reconciles retained observations without resending", async (t) => {
+	const f = queueFixture(t);
+	const worker = await f.bootstrap();
+	f.start("first prompt");
+	f.settle();
+	await worker.recoverOperations();
+	const input = f.follow("only once");
+	const crash = f.adapter({ hooks: { afterSubmit() { throw new Error("after submit"); } } });
+	await assert.rejects(crash.enqueueFollowUp(input), /after submit/);
+	assert.equal(f.receipt(input).state, "claimed");
+	await worker.recoverOperations();
+	assert.equal((await worker.enqueueFollowUp(input)).state, "submitted");
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", input.prompt]);
+	f.start(input.prompt);
+	f.settle();
+	await worker.recoverOperations();
+	assert.equal(f.receipt(input).state, "settled");
+	assert.equal(worker.observations(input.sessionId).filter(({ kind, runId }) => kind === "agent_settled" && runId === f.receipt(input).runId).length, 1);
+});
+
+test("A03: live question blocks follow-up and stop request is distinct from stopped settlement", async (t) => {
+	const f = queueFixture(t);
+	const worker = await f.bootstrap();
+	const { input } = f.req;
+	f.start(input.prompt);
+	f.emit("tool_execution_start", { toolName: "ask_questions", toolCallId: "question-1" });
+	await assert.rejects(worker.enqueueFollowUp(f.follow("blocked by dialog")), { status: 409, code: "needs_answer" });
+	const stop = { requestId: randomUUID(), sessionId: input.sessionId, runId: input.runId };
+	assert.equal((await worker.requestStop(stop)).code, "abort_requested");
+	assert.equal((await worker.requestStop(stop)).code, "abort_requested");
+	assert.equal(f.context.aborts.length, 1);
+	assert.equal(f.receipt(input).state, "submitted");
+	f.settle(true);
+	await worker.recoverOperations();
+	assert.equal(f.receipt(input).state, "settled");
+	assert.ok(worker.observations(input.sessionId).some(({ kind, payload }) => kind === "agent_settled" && payload.aborted));
+});
+
+test("A03: delayed stop carries the old host identity into the Pi callback", async (t) => {
+	const f = queueFixture(t);
+	await f.bootstrap();
+	const { input } = f.req;
+	f.start(input.prompt);
+	const replacement = createHostedControlCore(f.context, { viewId: input.sessionId, instanceId: "replacement" });
+	t.after(() => replacement.close());
+	f.context.setIdle(true);
+	await replacement.handle({ type: "submit", operationId: "other", runId: input.runId, text: "replacement run" });
+	for (const event of [
+		{ type: "input", text: "replacement run", source: "extension" },
+		{ type: "before_agent_start", prompt: "replacement run" },
+		{ type: "agent_start" },
+	]) replacement.emit(event);
+	const worker = f.adapter({ async hostedExchange(exchange) {
+		if (exchange.command?.type !== "abort") return f.exchange(exchange);
+		return { result: await replacement.handle(exchange.command) };
+	} });
+	await assert.rejects(worker.requestStop({ requestId: randomUUID(), sessionId: input.sessionId, runId: input.runId }), { status: 409, code: "stale_host" });
+	assert.equal(f.context.aborts.length, 0);
+});
+
+test("A03: store restoration and duplicate receipts are fenced by executor generation and full identity", async (t) => {
+	const f = queueFixture(t);
+	const worker = await f.bootstrap();
+	f.start("first prompt");
+	const input = f.follow("same ID across principals");
+	const left = await worker.enqueueFollowUp(input);
+	const right = await worker.enqueueFollowUp({ ...input, principalId: "other" });
+	assert.notEqual(left.runId, right.runId);
+	await assert.rejects(worker.enqueueFollowUp({ ...input, prompt: "different" }), { status: 409, code: "request_conflict" });
+	const recoveredApi = openRequestStore(f.ledgerPath);
+	const recoveredExecutor = openRequestStore(f.receiptPath);
+	t.after(() => { recoveredApi.close(); recoveredExecutor.close(); });
+	const recovered = f.adapter({ store: recoveredApi, executorStore: recoveredExecutor });
+	const originalHost = readHost(f.root, input.sessionId).instanceId;
+	recoveredExecutor.setGeneration("foreign");
+	await assert.rejects(recovered.recoverOperations(), { status: 409, code: "recovery_required" });
+	await assert.rejects(recovered.enqueueFollowUp(f.follow("blocked")), { status: 409, code: "recovery_required" });
+	recoveredExecutor.setGeneration("g1");
+	await recovered.recoverOperations();
+	assert.equal(readHost(f.root, input.sessionId).instanceId, originalHost);
+	assert.equal((await recovered.enqueueFollowUp(input)).runId, left.runId);
+	assert.equal((await recovered.enqueueFollowUp({ ...input, principalId: "other" })).runId, right.runId);
+});
