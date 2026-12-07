@@ -204,9 +204,9 @@ export function openRequestStore(dbPath) {
 
 	function listUnsettledOperations() {
 		return db.prepare(`
-			SELECT * FROM operations
+			SELECT *, rowid AS admission_seq FROM operations
 			WHERE state IN ('queued', 'running')
-			ORDER BY created_at, generation, principal_id, request_id
+			ORDER BY rowid
 		`).all().map(operationReceipt);
 	}
 
@@ -301,7 +301,7 @@ export function openRequestStore(dbPath) {
 
 	function selectOperation(generation, principalId, requestId) {
 		return db.prepare(`
-			SELECT * FROM operations
+			SELECT *, rowid AS admission_seq FROM operations
 			WHERE generation = ? AND principal_id = ? AND request_id = ?
 		`).get(generation, principalId, requestId);
 	}
@@ -371,6 +371,7 @@ function operationReceipt(row) {
 		state: row.state,
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
+		admissionSeq: row.admission_seq,
 	};
 }
 

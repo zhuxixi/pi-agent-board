@@ -89,6 +89,7 @@ test("ledger: duplicate create returns the original receipt; conflict is rejecte
 		state: "queued",
 		createdAt: 1,
 		updatedAt: 1,
+		admissionSeq: 1,
 	});
 
 	const { reservation, ...retry } = input;

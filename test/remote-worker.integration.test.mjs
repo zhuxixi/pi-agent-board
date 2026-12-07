@@ -12,7 +12,8 @@ import { Worker } from "node:worker_threads";
 
 import * as paths from "../src/core/paths.mjs";
 import { enqueueFollowUp, readFollowUpQueue } from "../src/core/follow-up-queue.mjs";
-import { createView, readHost, readMeta, readRoster, readState, updateOwnedHost, writeMeta, writeState } from "../src/core/store.mjs";
+import { captureStartToken } from "../src/core/pid.mjs";
+import { createView, readHost, readMeta, readRoster, readState, updateOwnedHost, writeHost, writeMeta, writeState } from "../src/core/store.mjs";
 import { selectIdleHostsToEvict } from "../src/core/warm-host-sweeper.mjs";
 import { createService } from "../src/runtime/service.mjs";
 import { createHostedControlCore } from "../src/remote/hosted-control-server.ts";
@@ -45,12 +46,13 @@ function fixture(t, { ptyAvailable = true, launchHost } = {}) {
 	const launches = [];
 	const children = [];
 	const capture = join(directory, "child.json");
+	const promptCapture = join(directory, "prompts.jsonl");
 	const fakePi = join(directory, "fake-pi.mjs");
 	writeFileSync(fakePi, `
-		import { writeFileSync } from "node:fs";
+		import { appendFileSync, writeFileSync } from "node:fs";
 		import { installHostedControl } from ${JSON.stringify(controlModule)};
 		import { fakePiApi, fakePiContext } from ${JSON.stringify(fakePiModule)};
-		const context = fakePiContext();
+		const context = fakePiContext({ onPrompt(text) { appendFileSync(${JSON.stringify(promptCapture)}, JSON.stringify({ text }) + "\\n"); } });
 		const control = installHostedControl(fakePiApi(context), {
 			viewId: process.env.AGENT_BOARD_VIEW_ID,
 			instanceId: process.env.AGENT_BOARD_REMOTE_INSTANCE_ID,
@@ -109,7 +111,7 @@ function fixture(t, { ptyAvailable = true, launchHost } = {}) {
 		})).updated, true);
 	}
 
-	return { root, store, receipts, ledgerPath, receiptPath, request, git, adapter, service, launches, capture, publishHost };
+	return { root, store, receipts, ledgerPath, receiptPath, request, git, adapter, service, launches, capture, promptCapture, publishHost };
 }
 
 async function waitFor(predicate, timeoutMs = 5000) {
@@ -379,8 +381,8 @@ test("A02: real PTY runner reaches hosted control with no initial prompt", async
 	assert.deepEqual(child, { args: ["--session", readMeta(f.root, sessionId).sessionFile], cwd: result.worktreePath, fallback: "0" });
 });
 
-function queueFixture(t, { socket = false } = {}) {
-	const f = fixture(t, { launchHost(config) { f.publishHost(config); return { pid: process.pid }; } });
+function queueFixture(t, { socket = false, launchHost } = {}) {
+	const f = fixture(t, { launchHost: launchHost ?? ((config) => { f.publishHost(config); return { pid: process.pid }; }) });
 	const executorStore = openRequestStore(f.receiptPath);
 	t.after(() => executorStore.close());
 	for (const ledger of [f.store, executorStore]) ledger.setGeneration("g1");
@@ -398,7 +400,8 @@ function queueFixture(t, { socket = false } = {}) {
 	};
 	t.after(() => control?.close());
 	const adapter = (options = {}) => f.adapter({
-		executorStore, generation: "g1", principalId: "operator", hostedExchange: socket ? undefined : exchange,
+		executorStore, generation: "g1", principalId: "operator",
+		...(socket ? { hostedExchange: undefined, hostedControlFactory: undefined } : { hostedExchange: exchange }),
 		...options,
 	});
 	const follow = (prompt, extra = {}) => ({ sessionId: req.input.sessionId, requestId: randomUUID(), prompt, ...extra });
@@ -454,8 +457,21 @@ test("A03: restart after API commit delivers the same IDs once and waits for key
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", first.prompt, second.prompt]);
 });
 
-test("A03: claimed without hosted evidence freezes FIFO until verified exit and explicit resume", async (t) => {
-	const f = queueFixture(t);
+test("A03: terminal hosts with cleared PIDs require positive death evidence for both spawned roles", async (t) => {
+	const launches = [];
+	const f = queueFixture(t, { launchHost(config, children) {
+		const runner = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+		const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+		children.push(runner, child);
+		const runnerIdentity = { pid: runner.pid, startToken: captureStartToken(runner.pid) };
+		const childIdentity = { pid: child.pid, startToken: captureStartToken(child.pid) };
+		launches.push({ runner, child, runnerIdentity, childIdentity });
+		assert.equal(updateOwnedHost(config.root, config.viewId, config.instanceId, (host) => ({
+			...host, state: "alive", readyAt: Date.now(),
+			runnerPid: runner.pid, runnerIdentity, childPid: child.pid, childIdentity,
+		})).updated, true);
+		return { pid: runner.pid };
+	} });
 	await f.bootstrap();
 	f.start("first prompt");
 	const first = f.follow("uncertain");
@@ -478,9 +494,24 @@ test("A03: claimed without hosted evidence freezes FIFO until verified exit and 
 	const host = readHost(f.root, first.sessionId);
 	assert.equal(host.state, "stopping");
 	f.closeControl();
+	const [{ runner, child, runnerIdentity, childIdentity }] = launches;
+	const runnerExited = once(runner, "exit");
+	runner.kill("SIGKILL");
+	await runnerExited;
 	updateOwnedHost(f.root, first.sessionId, host.instanceId, (current) => ({
-		...current, state: "exited", runnerPid: null, childPid: null,
+		...current, state: "exited", runnerPid: null, runnerIdentity: null, childPid: null, childIdentity: null,
 	}));
+	await worker.recoverOperations({ resolveUnknown: first.sessionId });
+	assert.equal(f.receipt(first).state, "outcome_unknown");
+	const held = f.executorStore.getSessionSnapshot(first.sessionId).snapshot.queue;
+	assert.equal(held.entries.find(({ requestId }) => requestId === first.requestId).resolved, undefined);
+	assert.deepEqual(held.hostProcesses.find(({ hostInstanceId }) => hostInstanceId === host.instanceId), {
+		hostInstanceId: host.instanceId, runner: runnerIdentity, child: childIdentity,
+	});
+	assert.equal(f.receipt(follower).state, "queued", "a surviving child blocks uncertainty resolution and retirement");
+	const childExited = once(child, "exit");
+	child.kill("SIGKILL");
+	await childExited;
 	await worker.recoverOperations({ resolveUnknown: first.sessionId });
 	assert.equal(f.receipt(first).state, "outcome_unknown");
 	assert.equal(f.receipt(follower).state, "interrupted");
@@ -573,4 +604,136 @@ test("A03: store restoration and duplicate receipts are fenced by executor gener
 	assert.equal(readHost(f.root, input.sessionId).instanceId, originalHost);
 	assert.equal((await recovered.enqueueFollowUp(input)).runId, left.runId);
 	assert.equal((await recovered.enqueueFollowUp({ ...input, principalId: "other" })).runId, right.runId);
+});
+
+test("A03 R1: an expected host lost before queue binding blocks further admission", async (t) => {
+	const f = queueFixture(t);
+	const launchReservedHost = f.service.launchReservedHost.bind(f.service);
+	f.service.launchReservedHost = async (sessionId, instanceId) => {
+		await launchReservedHost(sessionId, instanceId);
+		updateOwnedHost(f.root, sessionId, instanceId, (host) => ({
+			...host, state: "exited", runnerPid: null, runnerIdentity: null, childPid: null, childIdentity: null,
+		}));
+		throw new Error("crash after reserved launch");
+	};
+	const crashed = f.adapter();
+	f.req.admit();
+	await assert.rejects(crashed.recoverOperations(), /crash after reserved launch/);
+	const pending = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
+	assert.equal(typeof pending.expectedHostInstanceId, "string");
+	assert.equal(pending.hostInstanceId, null);
+	const worker = f.adapter();
+	await worker.recoverOperations();
+	await assert.rejects(worker.enqueueFollowUp(f.follow("must not queue behind an unverified launch")), {
+		status: 409, code: "recovery_required",
+	});
+	assert.equal(f.receipt(f.req.input).state, "queued");
+});
+
+test("A03 R1: host mismatch moves submitted work to held unknown without declaring host death", async (t) => {
+	const f = queueFixture(t);
+	const worker = await f.bootstrap();
+	f.start("first prompt");
+	const original = readHost(f.root, f.req.input.sessionId);
+	writeHost(f.root, { ...original, instanceId: "different-live-host" });
+	await worker.recoverOperations();
+	assert.equal(f.receipt(f.req.input).state, "outcome_unknown");
+	const queue = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
+	assert.equal(queue.interrupted, false);
+	assert.equal(queue.entries.find(({ requestId }) => requestId === f.req.input.requestId).code, "host_unverified");
+	await assert.rejects(worker.enqueueFollowUp(f.follow("blocked by host mismatch")), {
+		status: 409, code: "recovery_required",
+	});
+});
+
+test("A03 R1: late keyed submit and settlement evidence resolves adapter handoff timeout", async (t) => {
+	const f = queueFixture(t);
+	await f.bootstrap();
+	f.start("first prompt");
+	f.settle();
+	await f.adapter().recoverOperations();
+	const input = f.follow("timeout is not Pi outcome");
+	const timedOut = f.adapter({ async hostedExchange(exchange) {
+		if (exchange.command?.type !== "submit") {
+			return f.exchange(exchange.command ? exchange : { ...exchange, onObservation: () => false });
+		}
+		const { hello } = await f.exchange({ ...exchange, onObservation: () => false });
+		return { hello };
+	} });
+	assert.equal((await timedOut.enqueueFollowUp(input)).code, "handoff_unverified");
+	assert.equal(f.receipt(input).state, "outcome_unknown");
+	await assert.rejects(timedOut.enqueueFollowUp(f.follow("still fenced")), { status: 409, code: "recovery_required" });
+	f.start(input.prompt);
+	f.settle();
+	const worker = f.adapter();
+	await worker.recoverOperations();
+	assert.equal(f.receipt(input).state, "settled");
+	assert.equal(worker.observations(input.sessionId).filter(({ kind, runId }) => kind === "agent_settled" && runId === f.receipt(input).runId).length, 1);
+});
+
+test("A03 R1: late keyed stop acknowledgement resolves only the adapter stop timeout", async (t) => {
+	const f = queueFixture(t);
+	await f.bootstrap();
+	f.start("first prompt");
+	const stop = { requestId: randomUUID(), sessionId: f.req.input.sessionId, runId: f.req.input.runId };
+	const timedOut = f.adapter({ async hostedExchange(exchange) {
+		if (exchange.command?.type !== "abort") return f.exchange(exchange);
+		const { hello } = await f.exchange({ ...exchange, onObservation: () => false });
+		return { hello };
+	} });
+	assert.equal((await timedOut.requestStop(stop)).code, "handoff_unverified");
+	assert.equal(f.receipt(stop).state, "outcome_unknown");
+	const worker = f.adapter();
+	await worker.recoverOperations();
+	assert.equal(f.receipt(stop).state, "settled");
+	assert.equal(f.receipt(f.req.input).state, "submitted");
+	f.settle(true);
+	await worker.recoverOperations();
+	assert.equal(f.receipt(f.req.input).state, "settled");
+});
+
+test("A03 R1: same-timestamp restart imports operations in API commit order", async (t) => {
+	const f = queueFixture(t);
+	await f.bootstrap();
+	f.start("first prompt");
+	const first = { ...f.follow("committed first"), requestId: "z-lexically-last" };
+	const second = { ...f.follow("committed second"), requestId: "a-lexically-first" };
+	for (const input of [first, second]) {
+		f.store.admitOperation({
+			generation: "g1", principalId: "operator", requestId: input.requestId, kind: "follow_up",
+			target: input.sessionId, sessionId: input.sessionId, runId: randomUUID(), payload: { prompt: input.prompt }, now: 42,
+		});
+	}
+	const worker = f.adapter();
+	await worker.recoverOperations();
+	const queued = f.executorStore.getSessionSnapshot(first.sessionId).snapshot.queue.entries
+		.filter(({ kind, state }) => kind === "follow_up" && state === "queued");
+	assert.deepEqual(queued.map(({ requestId }) => requestId), [first.requestId, second.requestId]);
+	f.settle();
+	await worker.recoverOperations();
+	assert.equal(f.receipt(first).state, "submitted");
+	assert.equal(f.receipt(second).state, "queued");
+	assert.equal(f.context.prompts.at(-1).text, first.prompt);
+});
+
+test("A03 R1: production hosted socket replays a lost submit receipt without duplicate handoff", async (t) => {
+	const f = queueFixture(t, { socket: true, launchHost(config, children) {
+		writeFileSync(config.configPath, JSON.stringify(config));
+		const child = spawn(process.execPath, [ptyRunner, config.configPath], {
+			cwd: config.cwd, stdio: "ignore", env: { ...process.env, AGENT_BOARD_COORDINATOR: "off" },
+		});
+		children.push(child);
+		return { pid: child.pid };
+	} });
+	const crashed = f.adapter({ hooks: { afterSubmit() { throw new Error("socket receipt lost"); } } });
+	f.req.admit();
+	await assert.rejects(crashed.recoverOperations(), /socket receipt lost/);
+	assert.equal(f.receipt(f.req.input).state, "claimed");
+	const worker = f.adapter();
+	await worker.recoverOperations();
+	await worker.recoverOperations();
+	assert.equal(f.receipt(f.req.input).state, "submitted");
+	assert.equal(worker.observations(f.req.input.sessionId).filter(({ kind, runId }) => kind === "submitted" && runId === f.req.input.runId).length, 1);
+	const prompts = readFileSync(f.promptCapture, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	assert.deepEqual(prompts, [{ text: "first prompt" }]);
 });

@@ -11,7 +11,10 @@ export function decideAdmission(view, action) {
 }
 
 export function emptyQueue(sessionId) {
-	return { sessionId, hostInstanceId: null, interrupted: false, entries: [], dialogIds: [], observations: [] };
+	return {
+		sessionId, hostInstanceId: null, expectedHostInstanceId: null, hostProcesses: [], recoveryRequired: false,
+		interrupted: false, entries: [], dialogIds: [], observations: [],
+	};
 }
 
 export function sameOperation(left, right) {
@@ -23,7 +26,8 @@ export function activeRun(queue) {
 }
 
 export function requiresRecovery(queue) {
-	return queue.entries.some(({ state, resolved }) => state === "outcome_unknown" && !resolved);
+	return queue.recoveryRequired === true
+		|| queue.entries.some(({ state, resolved }) => state === "outcome_unknown" && !resolved);
 }
 
 export function reduceQueue(queue, event) {
@@ -31,10 +35,30 @@ export function reduceQueue(queue, event) {
 		case "enqueue":
 			if (queue.entries.some((entry) => sameOperation(entry, event.operation))) return queue;
 			return { ...queue, entries: [...queue.entries, event.operation] };
+		case "expect_host": {
+			if (queue.expectedHostInstanceId === event.hostInstanceId) return queue;
+			return { ...queue, expectedHostInstanceId: event.hostInstanceId, recoveryRequired: false, recoveryCode: null };
+		}
+		case "host_processes":
+			return rememberHostProcesses(queue, event.hostInstanceId, event.processes);
+		case "expected_host_unverified":
+			return { ...queue, recoveryRequired: true, recoveryCode: event.code };
+		case "host_verification_lost":
+			return {
+				...queue, recoveryRequired: true, recoveryCode: event.code, entries: queue.entries.map((entry) => {
+					if (entry.kind !== "stop" && (entry.state === "claimed" || entry.state === "submitted")) {
+						return { ...entry, state: "outcome_unknown", code: event.code };
+					}
+					return entry;
+				}),
+			};
 		case "plan_replacement":
 			return { ...queue, replacementHostId: event.hostInstanceId };
 		case "bind_host":
-			return { ...queue, hostInstanceId: event.hostInstanceId, replacementHostId: null, interrupted: false };
+			return {
+				...queue, hostInstanceId: event.hostInstanceId, expectedHostInstanceId: event.hostInstanceId,
+				replacementHostId: null, recoveryRequired: false, recoveryCode: null, interrupted: false,
+			};
 		case "claim":
 			return updateEntry(queue, event.operation, (entry) => entry.state === "queued"
 				? { ...entry, state: "claimed", hostInstanceId: event.hostInstanceId } : entry);
@@ -45,7 +69,8 @@ export function reduceQueue(queue, event) {
 			return observe(queue, event.observation);
 		case "host_lost":
 			return {
-				...queue, interrupted: true, replacementHostId: null, dialogIds: [], entries: queue.entries.map((entry) => {
+				...queue, interrupted: true, replacementHostId: null, recoveryRequired: false, recoveryCode: null,
+				dialogIds: [], entries: queue.entries.map((entry) => {
 					if (entry.state === "claimed") return { ...entry, state: "outcome_unknown", code: "host_lost", resolved: event.resolve };
 					if (entry.state === "outcome_unknown" && event.resolve) return { ...entry, resolved: true };
 					if (entry.state === "queued" || entry.state === "submitted") return { ...entry, state: "interrupted", code: "host_lost" };
@@ -70,14 +95,16 @@ function observe(queue, observation) {
 	if (!run || queue.observations.some((entry) => entry.observationId === observationId)) return queue;
 	let next = { ...queue, observations: [...queue.observations, observation] };
 	if (kind === "abort_requested") {
-		const stop = queue.entries.find((entry) => entry.kind === "stop" && entry.state === "claimed"
+		const stop = queue.entries.find((entry) => entry.kind === "stop"
+			&& (entry.state === "claimed" || (entry.state === "outcome_unknown" && entry.code === "handoff_unverified"))
 			&& entry.runId === runId && entry.hostInstanceId === hostInstanceId && entry.requestId === payload?.operationId);
 		if (stop) return updateEntry(next, stop, (entry) => ({ ...entry, state: "settled", code: "abort_requested" }));
 	}
-	if (run.state !== "claimed" && run.state !== "submitted") return next;
+	const adapterTimeout = run.state === "outcome_unknown" && run.code === "handoff_unverified";
+	if (run.state !== "claimed" && run.state !== "submitted" && !adapterTimeout) return next;
 	switch (kind) {
 		case "submitted":
-			if (payload?.operationId === run.requestId && run.state === "claimed") {
+			if (payload?.operationId === run.requestId && (run.state === "claimed" || adapterTimeout)) {
 				return updateEntry(next, run, (entry) => ({ ...entry, state: "submitted" }));
 			}
 			break;
@@ -97,6 +124,24 @@ function observe(queue, observation) {
 			break;
 	}
 	return next;
+}
+
+function rememberHostProcesses(queue, hostInstanceId, processes) {
+	const hosts = queue.hostProcesses ?? [];
+	const index = hosts.findIndex((host) => host.hostInstanceId === hostInstanceId);
+	const previous = index >= 0 ? hosts[index] : { hostInstanceId, runner: null, child: null };
+	const runner = mergeProcessIdentity(previous.runner, processes?.runner);
+	const child = mergeProcessIdentity(previous.child, processes?.child);
+	if (runner === previous.runner && child === previous.child && index >= 0) return queue;
+	const next = { ...previous, runner, child };
+	return { ...queue, hostProcesses: index >= 0 ? hosts.with(index, next) : [...hosts, next] };
+}
+
+function mergeProcessIdentity(previous, incoming) {
+	if (!Number.isSafeInteger(incoming?.pid) || incoming.pid <= 0) return previous;
+	if (!previous) return { pid: incoming.pid, startToken: incoming.startToken ?? null };
+	if (previous.pid !== incoming.pid || previous.startToken || !incoming.startToken) return previous;
+	return { ...previous, startToken: incoming.startToken };
 }
 
 const QUESTION_TOOLS = new Set(["ask_user_question", "ask_questions", "question", "questionnaire"]);

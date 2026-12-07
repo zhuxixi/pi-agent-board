@@ -75,7 +75,7 @@ export function createExecutorAdapter({
 		return "unresolved";
 	}
 
-	async function ensureReservedSession({ requestId, sessionId, runId, workspaceId }) {
+	async function ensureReservedSession({ requestId, sessionId, runId, workspaceId, hostInstanceId = randomUUID(), onHostLaunch }) {
 		const existing = receiptFor(requestId);
 		if (existing) return launchResult(existing);
 		const plan = planWorktree({ root, registry, workspaceId, sessionId });
@@ -86,7 +86,7 @@ export function createExecutorAdapter({
 		}
 		if (typeof workerId !== "string" || !workerId) throw new Error("Executor workerId is required");
 
-		const { receipt, created } = receipts.claim({ ...reservation, hostInstanceId: randomUUID(), claimedAt: now() });
+		const { receipt, created } = receipts.claim({ ...reservation, hostInstanceId, claimedAt: now() });
 		if (!created) return launchResult(receipt);
 		const lock = tryAcquireOwnedViewLock(root, sessionId, "remote-reservation", { identity: currentProcessIdentity() });
 		if (!lock.acquired) return launchResult(receipt);
@@ -94,13 +94,13 @@ export function createExecutorAdapter({
 			const current = receiptFor(requestId);
 			if (current.phase !== "claimed") return launchResult(current);
 			await hooks.afterClaim?.(receipt);
-			return await startReservedSession(receipt, plan);
+			return await startReservedSession(receipt, plan, onHostLaunch);
 		} finally {
 			lock.lease.release();
 		}
 	}
 
-	async function startReservedSession(receipt, plan) {
+	async function startReservedSession(receipt, plan, onHostLaunch) {
 		const { sessionId, workspaceId } = receipt;
 		let launchAttempted = false;
 		try {
@@ -123,6 +123,8 @@ export function createExecutorAdapter({
 				launchAttempted = false;
 				throw new ApiProblem(503, launch.code, `${launch.code}: ${launch.error}`);
 			}
+			const launchedHost = readHost(root, sessionId);
+			if (launchedHost?.instanceId === receipt.hostInstanceId) onHostLaunch?.(launchedHost);
 			const status = await waitForHost(receipt);
 			if (status === "failed") {
 				launchAttempted = false;
@@ -163,6 +165,16 @@ export function createExecutorAdapter({
 		const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
 		if (snapshot && snapshot.generation !== generation) throw problem("recovery_required");
 		return snapshot?.queue ?? emptyQueue(sessionId);
+	}
+
+	function rememberHostProcesses(queue, host) {
+		if (!host) return queue;
+		const processes = {
+			runner: spawnedProcess(host, "runner"),
+			child: spawnedProcess(host, "child"),
+		};
+		if (!processes.runner && !processes.child) return queue;
+		return changeQueue(queue, { type: "host_processes", hostInstanceId: host.instanceId, processes });
 	}
 
 	function changeQueue(queue, event) {
@@ -274,6 +286,8 @@ export function createExecutorAdapter({
 	}
 
 	async function reconcileQueue(queue, resolveUnknown = false) {
+		queue = await reconcileExpectedHost(queue, resolveUnknown);
+		if (queue.expectedHostInstanceId && queue.expectedHostInstanceId !== queue.hostInstanceId) return queue;
 		const { sessionId, hostInstanceId } = queue;
 		if (!hostInstanceId || queue.interrupted) {
 			if (resolveUnknown && queue.interrupted && requiresRecovery(queue)) {
@@ -283,20 +297,37 @@ export function createExecutorAdapter({
 		}
 		const host = readHost(root, sessionId);
 		if (host?.instanceId !== hostInstanceId) {
-			return quarantineClaims(queue, "host_unverified", true);
+			return changeQueue(queue, { type: "host_verification_lost", code: "host_unverified" });
 		}
 		// Terminal hosts may still have a runner that's shutting down. Only
 		// proven loss releases a quarantined handoff or authorizes replacement.
-		if (await verifyHostLoss(sessionId, host)) return changeQueue(queue, { type: "host_lost", resolve: resolveUnknown });
+		if (await verifyHostLoss(sessionId, host, queue)) return changeQueue(queue, { type: "host_lost", resolve: resolveUnknown });
 		queue = (await contactHosted(queue)).queue;
 		queue = quarantineClaims(queue, "handoff_unverified");
 		if (resolveUnknown && requiresRecovery(queue)) service.requestHostStop(sessionId, hostInstanceId, "remote_recovery");
 		return queue;
 	}
 
-	function quarantineClaims(queue, code, includeSubmitted = false) {
+	async function reconcileExpectedHost(queue, resolveUnknown) {
+		const { sessionId, hostInstanceId, expectedHostInstanceId } = queue;
+		if (!expectedHostInstanceId || expectedHostInstanceId === hostInstanceId) return queue;
+		const host = readHost(root, sessionId);
+		if (host?.instanceId === expectedHostInstanceId) {
+			queue = rememberHostProcesses(queue, host);
+			if (await verifyHostLoss(sessionId, host, queue)) {
+				return changeQueue(queue, { type: "host_lost", resolve: resolveUnknown });
+			}
+			if (await verifyHost({ sessionId, hostInstanceId: expectedHostInstanceId }) === "ready") {
+				queue = rememberHostProcesses(queue, readHost(root, sessionId));
+				return changeQueue(queue, { type: "bind_host", hostInstanceId: expectedHostInstanceId });
+			}
+		}
+		return changeQueue(queue, { type: "expected_host_unverified", code: "host_unverified" });
+	}
+
+	function quarantineClaims(queue, code) {
 		for (const entry of queue.entries) {
-			if (entry.state === "claimed" || (includeSubmitted && entry.state === "submitted")) {
+			if (entry.state === "claimed") {
 				queue = changeQueue(queue, { type: "result", operation: entry, state: "outcome_unknown", code });
 			}
 		}
@@ -306,6 +337,7 @@ export function createExecutorAdapter({
 	async function contactHosted(queue, command) {
 		const { sessionId, hostInstanceId } = queue;
 		const host = readHost(root, sessionId);
+		if (host?.instanceId === hostInstanceId) queue = rememberHostProcesses(queue, host);
 		if (!hostIsLive(host) || host.instanceId !== hostInstanceId || host.viewId !== sessionId || !await verifyLiveIdentity(host)) return { queue };
 		const current = readHost(root, sessionId);
 		if (!sameHostProcesses(current, host) || !hostIsLive(current)) return { queue };
@@ -349,9 +381,18 @@ export function createExecutorAdapter({
 		if (!queue.hostInstanceId && next.kind === "create") {
 			const reservation = store.getCheckoutReservation(queue.sessionId);
 			if (!reservation || reservation.requestId !== next.requestId || reservation.runId !== next.runId) throw problem("recovery_required");
-			const launch = await ensureReservedSession(reservation);
-			if (launch.status !== "ready" && await verifyHost({ sessionId: queue.sessionId, hostInstanceId: launch.hostInstanceId }) !== "ready") return;
-			queue = changeQueue(queue, { type: "bind_host", hostInstanceId: launch.hostInstanceId });
+			const hostInstanceId = queue.expectedHostInstanceId ?? receiptFor(next.requestId)?.hostInstanceId ?? randomUUID();
+			queue = changeQueue(queue, { type: "expect_host", hostInstanceId });
+			const launch = await ensureReservedSession({
+				...reservation, hostInstanceId,
+				onHostLaunch(host) { queue = rememberHostProcesses(queue, host); },
+			});
+			const host = readHost(root, queue.sessionId);
+			if (host?.instanceId === hostInstanceId) queue = rememberHostProcesses(queue, host);
+			if (launch.status !== "ready" && await verifyHost({ sessionId: queue.sessionId, hostInstanceId }) !== "ready") {
+				return changeQueue(queue, { type: "expected_host_unverified", code: "host_unverified" });
+			}
+			queue = changeQueue(queue, { type: "bind_host", hostInstanceId });
 		}
 		if (queue.interrupted) {
 			if (next.payload.resumeInterrupted !== true) return;
@@ -381,14 +422,14 @@ export function createExecutorAdapter({
 		return changeQueue(observed, { type: "result", operation, state, code });
 	}
 
-	async function verifyHostLoss(sessionId, host) {
+	async function verifyHostLoss(sessionId, host, queue) {
 		if (host.viewId !== sessionId || !["alive", "stopping", "exited", "failed"].includes(host.state)) return false;
+		const spawned = queue.hostProcesses?.find((entry) => entry.hostInstanceId === host.instanceId);
+		if (!spawned?.runner || !spawned?.child) return false;
+		const runnerPid = spawned.runner.pid;
+		const childPid = spawned.child.pid;
+		if (!await spawnedProcessDead(spawned.runner) || !await spawnedProcessDead(spawned.child)) return false;
 		const terminal = host.state === "exited" || host.state === "failed";
-		const runnerPid = host.runnerPid ?? host.runnerIdentity?.pid;
-		const childPid = host.childPid ?? host.childIdentity?.pid;
-		if (!terminal && (!runnerPid || !childPid)) return false;
-		if ((host.runnerIdentity && host.runnerIdentity.pid !== runnerPid) || (host.childIdentity && host.childIdentity.pid !== childPid)
-			|| isAlive(runnerPid) || isAlive(childPid)) return false;
 		if (terminal) return true;
 		let verified = false;
 		updateOwnedHost(root, sessionId, host.instanceId, (current) => {
@@ -416,7 +457,7 @@ export function createExecutorAdapter({
 				const file = hostPath(root, sessionId);
 				if (current) {
 					if (current.instanceId !== queue.hostInstanceId || !["failed", "exited"].includes(current.state)
-						|| !await verifyHostLoss(sessionId, current)) return queue;
+						|| !await verifyHostLoss(sessionId, current, queue)) return queue;
 					const confirmed = readHost(root, sessionId);
 					if (!sameHostProcesses(confirmed, current) || confirmed.state !== current.state) return queue;
 					renameSync(file, `${file}.${queue.hostInstanceId}.terminal`);
@@ -426,11 +467,17 @@ export function createExecutorAdapter({
 			} finally {
 				lock.lease.release();
 			}
+			queue = changeQueue(queue, { type: "expect_host", hostInstanceId: replacementHostId });
 			const launch = await service.launchReservedHost(sessionId, replacementHostId);
-			if (!launch.ok) return queue;
+			if (!launch.ok) return changeQueue(queue, { type: "expected_host_unverified", code: "host_unverified" });
 		}
+		queue = changeQueue(queue, { type: "expect_host", hostInstanceId: replacementHostId });
+		const launchedHost = readHost(root, sessionId);
+		if (launchedHost?.instanceId === replacementHostId) queue = rememberHostProcesses(queue, launchedHost);
 		const status = await waitForHost({ sessionId, hostInstanceId: replacementHostId });
-		return status === "ready" ? changeQueue(queue, { type: "bind_host", hostInstanceId: replacementHostId }) : queue;
+		return changeQueue(queue, status === "ready"
+			? { type: "bind_host", hostInstanceId: replacementHostId }
+			: { type: "expected_host_unverified", code: "host_unverified" });
 	}
 
 	return { ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop, recoverOperations, observations, hooks };
@@ -480,6 +527,21 @@ function readHostedHello({ instanceId, endpointPath, timeoutMs }) {
 
 function problem(code) {
 	return new ApiProblem(409, code, code);
+}
+
+function spawnedProcess(host, role) {
+	const identity = host[`${role}Identity`];
+	const pid = host[`${role}Pid`] ?? identity?.pid;
+	if (!Number.isSafeInteger(pid) || pid <= 0 || (identity && identity.pid !== pid)) return null;
+	return { pid, startToken: identity?.startToken ?? null };
+}
+
+async function spawnedProcessDead(identity) {
+	if (!Number.isSafeInteger(identity?.pid) || identity.pid <= 0) return false;
+	if (!isAlive(identity.pid)) return true;
+	if (!identity.startToken) return false;
+	const currentToken = await readProcessStartToken(identity.pid);
+	return currentToken != null && currentToken !== identity.startToken;
 }
 
 function sameHostProcesses(current, expected) {
