@@ -36,20 +36,30 @@ function lifecycleControl(options = {}) {
 function fakeClock() {
 	let nextId = 1;
 	const jobs = new Map();
+	const callbacks = new Map();
 	return {
 		setTimeout(callback) {
 			const id = nextId++;
 			jobs.set(id, callback);
+			callbacks.set(id, callback);
 			return id;
 		},
 		clearTimeout(id) {
 			jobs.delete(id);
 		},
-		fire() {
-			for (const [id, callback] of [...jobs]) {
+		fire(id) {
+			if (id !== undefined) {
 				jobs.delete(id);
+				callbacks.get(id)?.();
+				return;
+			}
+			for (const [jobId, callback] of [...jobs]) {
+				jobs.delete(jobId);
 				callback();
 			}
+		},
+		lastId() {
+			return nextId - 1;
 		},
 		size() {
 			return jobs.size;
@@ -120,7 +130,7 @@ test("A04: natural settlement and compaction retain one run identity", async () 
 	assert.ok(observations.some((observation) => observation.kind === "message_end"));
 });
 
-test("A04: start deadline is outcome_unknown and a later matching observation resolves it", async () => {
+test("A04: start deadline is outcome_unknown and quarantines later matching work", async () => {
 	const clock = fakeClock();
 	const { pi, ctl, observations } = lifecycleControl({ clock, startDeadlineMs: 25 });
 	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "work" });
@@ -131,10 +141,10 @@ test("A04: start deadline is outcome_unknown and a later matching observation re
 	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "retry" })).code, "run_pending");
 
 	await emitOwnedStart(pi, "work");
-	assert.equal(ctl.activeRun().phase, "active");
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
 	await pi.emit("agent_settled", { aborted: false });
-	assert.equal(ctl.activeRun(), null);
-	assert.equal(observations.at(-1).kind, "agent_settled");
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+	assert.equal(observations.at(-1).kind, "outcome_unknown");
 });
 
 test("A04: observed agent_start cancels the bounded start deadline", async () => {
@@ -379,6 +389,91 @@ test("review important 3: JSON null is rejected without dropping the connection"
 	await waitFor(() => channel.messages.some((message) => message.code === "invalid_message"));
 	await channel.hello();
 	assert.equal(channel.messages.at(-1).type, "hello");
+});
+
+test("review R2 critical: identical extension text cannot reassociate an unknown run", async () => {
+	const clock = fakeClock();
+	const { ctx, pi, ctl } = lifecycleControl({ clock });
+	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "identical" });
+	clock.fire();
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+
+	await emitOwnedStart(pi, "identical");
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+	assert.notEqual((await ctl.handle({ type: "abort", operationId: "stop", runId: "r1" })).code, "abort_requested");
+	assert.equal(ctx.aborts.length, 0);
+	await pi.emit("agent_settled", { aborted: false });
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+});
+
+test("review R2 reducer: settled tombstones survive later runs and unknown is terminal", () => {
+	const r1 = reduceRunObservation(null, { kind: "submitted", runId: "r1", hostInstanceId: "h1" });
+	const r1Active = reduceRunObservation(r1, { kind: "agent_start", runId: "r1", hostInstanceId: "h1" });
+	const r1Settled = reduceRunObservation(r1Active, { kind: "agent_settled", runId: "r1", hostInstanceId: "h1", payload: { aborted: false } });
+	const r2 = reduceRunObservation(r1Settled, { kind: "submitted", runId: "r2", hostInstanceId: "h1" });
+	const r2Active = reduceRunObservation(r2, { kind: "agent_start", runId: "r2", hostInstanceId: "h1" });
+	const r2Settled = reduceRunObservation(r2Active, { kind: "agent_settled", runId: "r2", hostInstanceId: "h1", payload: { aborted: false } });
+	assert.equal(reduceRunObservation(r2Settled, { kind: "submitted", runId: "r1", hostInstanceId: "h1" }), r2Settled);
+	assert.equal(reduceRunObservation(r2Settled, { kind: "agent_end", runId: "r1", hostInstanceId: "h1" }), r2Settled);
+	const unknown = reduceRunObservation(r2, { kind: "start_deadline", runId: "r2", hostInstanceId: "h1" });
+	assert.equal(reduceRunObservation(unknown, { kind: "agent_start", runId: "r2", hostInstanceId: "h1" }), unknown);
+});
+
+test("review R2 attempts: stale rejection and timeout cannot touch a same-ID attempt", async () => {
+	const clock = fakeClock();
+	const ctx = fakePiContext();
+	let rejectFirst;
+	const { pi, ctl } = lifecycleControl({
+		ctx,
+		clock,
+		sendUserMessage: (text) => {
+			ctx.sendUserMessage(text);
+			if (text === "one") return new Promise((_, reject) => {
+				rejectFirst = reject;
+			});
+			return undefined;
+		},
+	});
+	const first = ctl.handle({ type: "submit", operationId: "o1", runId: "same-run", text: "one" });
+	const firstTimeout = clock.lastId();
+	await emitOwnedStart(pi, "one");
+	await pi.emit("agent_settled", { aborted: false });
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "same-run", text: "two" })).code, "submitted");
+	assert.equal(clock.size(), 1);
+
+	clock.fire(firstTimeout);
+	rejectFirst(new Error("late rejection"));
+	assert.equal((await first).code, "outcome_unknown");
+	assert.equal(ctl.activeRun().runId, "same-run");
+	assert.equal(ctl.activeRun().phase, "submitted");
+	assert.equal(clock.size(), 1);
+});
+
+test("review R2 socket: invalid identifiers receive safe bounded errors before dispatch", async (t) => {
+	const { ctx, pi, control } = reviewControl(t);
+	const channel = await reviewChannel(control.endpointPath, t);
+	await channel.hello();
+	channel.send({ type: "submit", operationId: "o1", runId: "r1", text: "work" });
+	await waitFor(() => channel.messages.some((message) => message.operationId === "o1" && message.code === "submitted"));
+	await emitOwnedStart(pi, "work");
+
+	const deepOperationId = `${"[".repeat(10_000)}"deep"${"]".repeat(10_000)}`;
+	channel.socket.write(`{"type":"abort","operationId":${deepOperationId},"runId":"r1"}\n`);
+	await waitFor(() => channel.messages.some((message) => message.code === "invalid_message"));
+	channel.send({ type: "abort", operationId: "too-long", runId: "r".repeat(129) });
+	await waitFor(() => channel.messages.filter((message) => message.code === "invalid_message").length >= 2);
+	assert.equal(ctx.aborts.length, 0);
+	await channel.hello();
+});
+
+test("review R2 overlap: unrelated before_agent_start cannot reset confirmed ownership", async () => {
+	const { pi, ctl } = lifecycleControl();
+	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "owned" });
+	await emitOwnedStart(pi, "owned");
+	await pi.emit("before_agent_start", { prompt: "unrelated" });
+	await pi.emit("agent_settled", { aborted: false });
+	assert.equal(ctl.activeRun(), null);
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "next" })).code, "submitted");
 });
 
 test("A04: remote load hook requires both child flags and bypasses legacy agent_end", () => {

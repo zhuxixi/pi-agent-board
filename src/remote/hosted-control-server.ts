@@ -97,6 +97,7 @@ export function createHostedControlCore(
 ): HostedControlCore {
 	let context = initialContext;
 	let state: HostedRunState | null = null;
+	let activeAttempt: { runId: string; hostInstanceId: string } | null = null;
 	let boundPrompt: string | null = null;
 	let promptCorrelation: "awaiting_input" | "awaiting_before_agent_start" | "confirmed" = "awaiting_input";
 	let closed = false;
@@ -171,26 +172,32 @@ export function createHostedControlCore(
 		context.recordLifecycle?.(event);
 		if (closed || state === null || typeof event?.type !== "string") return;
 		const { type, ...payload } = event;
+		// R2: uncertainty is a quarantined terminal state. Source/text matching
+		// cannot prove identity, so no later Pi event may reassociate this attempt.
+		if (state.phase === "outcome_unknown") return;
 
 		// Pi exposes the originating extension input and the expanded prompt as
 		// separate events. Require both to match this exact submission before any
 		// later agent event can affect its run identity.
 		if (type === "input") {
-			if (promptCorrelation === "confirmed" && state.phase === "active") return;
+			if (promptCorrelation === "confirmed") return;
 			const matches = event.text === boundPrompt && event.source === "extension" && event.streamingBehavior === undefined;
-			if (matches && promptCorrelation !== "confirmed") {
+			if (matches) {
 				promptCorrelation = "awaiting_before_agent_start";
 				reduce(type, payload);
-			} else if (!matches) {
+			} else {
 				promptCorrelation = "awaiting_input";
 			}
 			return;
 		}
 		if (type === "before_agent_start") {
+			// Confirmed ownership survives unrelated overlaps through settlement.
+			if (promptCorrelation === "confirmed") return;
 			if (promptCorrelation === "awaiting_before_agent_start" && event.prompt === boundPrompt) {
 				promptCorrelation = "confirmed";
+				clearStartDeadline();
 				reduce(type, payload);
-			} else if (promptCorrelation !== "confirmed" || event.prompt !== boundPrompt) {
+			} else {
 				promptCorrelation = "awaiting_input";
 			}
 			return;
@@ -205,15 +212,16 @@ export function createHostedControlCore(
 			// The terminal observation above retains the identity for replay. The
 			// live binding is released only after Pi's notification-only boundary.
 			state = null;
+			activeAttempt = null;
 			boundPrompt = null;
 			promptCorrelation = "awaiting_input";
 			clearStartDeadline();
 		}
 	}
 
-	function markOutcomeUnknown(reason: string, expected?: HostedRunState): void {
-		if (state === null || state.phase !== "submitted") return;
-		if (expected && (state.runId !== expected.runId || state.hostInstanceId !== expected.hostInstanceId)) return;
+	function markOutcomeUnknown(reason: string, attempt: { runId: string; hostInstanceId: string }): void {
+		// Attempt identity, not reusable run/host strings, fences late callbacks.
+		if (activeAttempt !== attempt || state === null || state.phase !== "submitted") return;
 		clearStartDeadline();
 		reduce("outcome_unknown", { reason });
 	}
@@ -260,10 +268,12 @@ export function createHostedControlCore(
 				hostInstanceId: options.instanceId,
 			}) as HostedRunState;
 			const bound = state;
+			const attempt = { runId: message.runId, hostInstanceId: options.instanceId };
+			activeAttempt = attempt;
 			boundPrompt = message.text;
 			promptCorrelation = "awaiting_input";
 			startDeadline = clock.setTimeout(() => {
-				if (state === bound) markOutcomeUnknown("start_deadline");
+				markOutcomeUnknown("start_deadline", attempt);
 			}, startDeadlineMs);
 			try {
 				const sending = sendUserMessage(message.text);
@@ -271,7 +281,7 @@ export function createHostedControlCore(
 				if (sending && typeof sending === "object" && "then" in sending) await sending;
 				return { type: "result", code: "submitted", operationId: message.operationId, runId: message.runId };
 			} catch {
-				markOutcomeUnknown("send_user_message_failed", bound);
+				markOutcomeUnknown("send_user_message_failed", attempt);
 				return { type: "result", code: "outcome_unknown", operationId: message.operationId, runId: message.runId };
 			}
 		}
@@ -285,7 +295,7 @@ export function createHostedControlCore(
 			if (active.hostInstanceId !== options.instanceId || message.instanceId !== undefined && message.instanceId !== active.hostInstanceId) {
 				return { type: "result", code: "stale_host", operationId: message.operationId, runId: message.runId };
 			}
-			if (promptCorrelation !== "confirmed") {
+			if (active.phase === "outcome_unknown" || promptCorrelation !== "confirmed") {
 				return { type: "result", code: "outcome_unknown", operationId: message.operationId, runId: message.runId };
 			}
 			if (active.phase !== "active") {
@@ -367,7 +377,27 @@ export function installHostedControl(
 	const boundSockets = new WeakMap<Socket, boolean>();
 
 	function send(socket: Socket, message: HostedObservation | HostedControlResult): void {
-		if (!socket.destroyed) socket.write(`${JSON.stringify(message)}\n`);
+		if (socket.destroyed) return;
+		try {
+			socket.write(`${JSON.stringify(message)}\n`);
+		} catch {
+			// Error replies must not recursively echo the value that failed to
+			// serialize. A static fallback is always safe to write.
+			try {
+				socket.write('{"type":"result","code":"internal_error"}\n');
+			} catch {
+				socket.destroy();
+			}
+		}
+	}
+
+	function sendCommandResult(socket: Socket, code: string, message: HostedControlMessage): void {
+		send(socket, {
+			type: "result",
+			code,
+			operationId: boundedControlId(message.operationId),
+			runId: boundedControlId(message.runId),
+		});
 	}
 
 	function broadcast(observation: HostedObservation): void {
@@ -416,6 +446,10 @@ export function installHostedControl(
 					continue;
 				}
 				const message = parsed as HostedControlMessage;
+				if (!validOptionalControlId(message.operationId) || !validOptionalControlId(message.runId)) {
+					send(socket, { type: "result", code: "invalid_message" });
+					continue;
+				}
 				if (message.type === "hello") {
 					if (message.instanceId !== options.instanceId) {
 						boundSockets.set(socket, false);
@@ -440,7 +474,7 @@ export function installHostedControl(
 					continue;
 				}
 				void core.handle(message).then((result) => send(socket, result)).catch(() => {
-					send(socket, { type: "result", code: "internal_error", operationId: message.operationId, runId: message.runId });
+					sendCommandResult(socket, "internal_error", message);
 				});
 			}
 		});
@@ -506,6 +540,14 @@ export function installHostedControl(
 	}
 
 	return { endpointPath, close };
+}
+
+function boundedControlId(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 && value.length <= 128 ? value : undefined;
+}
+
+function validOptionalControlId(value: unknown): boolean {
+	return value === undefined || boundedControlId(value) !== undefined;
 }
 
 function hostedControlEndpoint(root: string, viewId: string, instanceId: string): string {
