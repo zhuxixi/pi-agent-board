@@ -556,6 +556,56 @@ for (const [description, event, payload] of [
 	});
 }
 
+test("review R5: an idle session with pre-existing queued messages refuses submission", async () => {
+	const clock = fakeClock();
+	const { ctx, ctl } = lifecycleControl({ clock });
+	const submit = { type: "submit", operationId: "o1", runId: "r1", text: "work" };
+	ctx.setPendingMessages(true);
+	assert.equal(ctx.isIdle(), true);
+	assert.deepEqual(await ctl.handle(submit), {
+		type: "result", operationId: "o1", runId: "r1", code: "pending_messages",
+	});
+	assert.equal(ctl.activeRun(), null);
+	assert.deepEqual(ctx.prompts, []);
+	assert.deepEqual(ctl.pendingObservations(), []);
+	assert.equal(clock.size(), 0);
+
+	ctx.setPendingMessages(false);
+	assert.equal((await ctl.handle(submit)).code, "submitted");
+});
+
+test("review R5: ordered settlement with queued messages quarantines the run", async () => {
+	const { ctx, pi, ctl, observations } = lifecycleControl();
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "owned" })).code, "submitted");
+	await emitOwnedStart(pi, "owned");
+	ctx.setPendingMessages(true);
+	await pi.emit("agent_end", { messages: [] });
+	await pi.emit("agent_settled", { aborted: true });
+	assert.equal(ctx.isIdle(), true);
+	assert.equal(ctx.hasPendingMessages(), true);
+	assert.deepEqual(ctl.activeRun(), { runId: "r1", hostInstanceId: "h1", phase: "outcome_unknown", aborted: null });
+	const quarantine = observations.at(-1);
+	assert.equal(quarantine.kind, "outcome_unknown");
+	assert.equal(quarantine.runId, "r1");
+	assert.equal(quarantine.hostInstanceId, "h1");
+	assert.deepEqual(quarantine.payload, { reason: "pending_messages", event: "agent_settled" });
+	assert.ok(ctl.pendingObservations().includes(quarantine));
+	assert.equal(observations.some((observation) => observation.kind === "agent_settled"), false);
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "next" })).code, "run_pending");
+
+	ctx.setPendingMessages(false);
+	await emitOwnedStart(pi, "owned");
+	assert.equal(ctx.isIdle(), false);
+	assert.equal((await ctl.handle({ type: "abort", operationId: "stop", runId: "r1" })).code, "outcome_unknown");
+	assert.deepEqual(ctx.aborts, []);
+	await pi.emit("agent_end", { messages: [] });
+	await pi.emit("agent_settled", { aborted: false });
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+	assert.equal(observations.at(-1), quarantine);
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o3", runId: "r3", text: "later" })).code, "run_pending");
+	assert.deepEqual(ctx.prompts.map((prompt) => prompt.text), ["owned"]);
+});
+
 test("A04: remote load hook requires both child flags and bypasses legacy agent_end", () => {
 	const source = readFileSync(ENTRY, "utf8");
 	assert.match(source, /AGENT_BOARD_CHILD === "1"\s*&&\s*process\.env\.AGENT_BOARD_REMOTE_WORKER === "1"/);

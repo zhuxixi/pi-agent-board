@@ -27,6 +27,7 @@ export interface HostedObservation {
 
 export interface HostedControlContext {
 	isIdle(): boolean;
+	hasPendingMessages(): boolean;
 	abort(): void;
 	sendUserMessage?(text: string): void | Promise<void>;
 	/** Test instrumentation; real Pi contexts simply omit this hook. */
@@ -210,6 +211,9 @@ export function createHostedControlCore(
 				if (promptStage !== "after_agent_end") {
 					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
 				}
+				if (context.hasPendingMessages() !== false) {
+					return quarantine({ reason: "pending_messages", event: type });
+				}
 				break;
 			case "message_start":
 			case "message_update":
@@ -276,7 +280,10 @@ export function createHostedControlCore(
 			if (state !== null) {
 				return { type: "result", code: "run_pending", operationId: message.operationId, runId: message.runId };
 			}
-			if (!context.isIdle()) {
+			if (context.hasPendingMessages() !== false) {
+				return { type: "result", code: "pending_messages", operationId: message.operationId, runId: message.runId };
+			}
+			if (context.isIdle() !== true) {
 				return { type: "result", code: "session_busy", operationId: message.operationId, runId: message.runId };
 			}
 
