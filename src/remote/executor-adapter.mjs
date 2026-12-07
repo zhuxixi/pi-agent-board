@@ -312,6 +312,15 @@ export function createExecutorAdapter({
 		const { sessionId, hostInstanceId, expectedHostInstanceId } = queue;
 		if (!expectedHostInstanceId || expectedHostInstanceId === hostInstanceId) return queue;
 		const host = readHost(root, sessionId);
+		if (!host && hostInstanceId === null) {
+			const create = queue.entries.find((entry) => entry.kind === "create" && entry.state === "queued");
+			const reservation = create && store.getCheckoutReservation(sessionId);
+			// expect_host is written before the launch journal claim, and that claim
+			// precedes every launch side effect. No host plus no matching claim is
+			// therefore the one pending state that can safely retry the same launch.
+			if (create && reservation?.requestId === create.requestId && reservation.runId === create.runId
+				&& !receiptFor(create.requestId)) return queue;
+		}
 		if (host?.instanceId === expectedHostInstanceId) {
 			queue = rememberHostProcesses(queue, host);
 			if (await verifyHostLoss(sessionId, host, queue)) {

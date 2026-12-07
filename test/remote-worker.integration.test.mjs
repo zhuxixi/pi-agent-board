@@ -630,6 +630,36 @@ test("A03 R1: an expected host lost before queue binding blocks further admissio
 	assert.equal(f.receipt(f.req.input).state, "queued");
 });
 
+test("A03 R2: crash after expected-host persistence and before launch claim restarts the identical launch once", async (t) => {
+	const f = queueFixture(t);
+	const appendSessionEvent = f.executorStore.appendSessionEvent;
+	f.executorStore.appendSessionEvent = (event) => {
+		const result = appendSessionEvent(event);
+		if (event.kind === "expect_host") throw new Error("crash before launch claim");
+		return result;
+	};
+	const crashed = f.adapter();
+	f.req.admit();
+	await assert.rejects(crashed.recoverOperations(), /crash before launch claim/);
+	f.executorStore.appendSessionEvent = appendSessionEvent;
+	const pending = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
+	assert.equal(typeof pending.expectedHostInstanceId, "string");
+	assert.equal(pending.hostInstanceId, null);
+	assert.equal(f.receipts.receiptFor(f.req.input.requestId), null);
+	assert.equal(readHost(f.root, f.req.input.sessionId), null);
+	assert.equal(f.launches.length, 0);
+	const worker = f.adapter();
+	await worker.recoverOperations();
+	await worker.recoverOperations();
+	assert.equal(f.receipt(f.req.input).state, "submitted");
+	assert.equal(f.receipt(f.req.input).runId, f.req.input.runId);
+	assert.equal(f.receipts.receiptFor(f.req.input.requestId).hostInstanceId, pending.expectedHostInstanceId);
+	assert.equal(f.launches.length, 1);
+	assert.equal(f.launches[0].config.instanceId, pending.expectedHostInstanceId);
+	assert.equal(f.launches[0].config.cwd, f.req.plan.worktreePath);
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt"]);
+});
+
 test("A03 R1: host mismatch moves submitted work to held unknown without declaring host death", async (t) => {
 	const f = queueFixture(t);
 	const worker = await f.bootstrap();
@@ -664,8 +694,14 @@ test("A03 R1: late keyed submit and settlement evidence resolves adapter handoff
 	assert.equal(f.receipt(input).state, "outcome_unknown");
 	await assert.rejects(timedOut.enqueueFollowUp(f.follow("still fenced")), { status: 409, code: "recovery_required" });
 	f.start(input.prompt);
-	f.settle();
 	const worker = f.adapter();
+	await worker.recoverOperations();
+	assert.equal(f.receipt(input).state, "submitted");
+	const confirmed = await worker.enqueueFollowUp(input);
+	assert.equal(confirmed.state, "submitted");
+	assert.equal(confirmed.code, "submitted");
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", input.prompt]);
+	f.settle();
 	await worker.recoverOperations();
 	assert.equal(f.receipt(input).state, "settled");
 	assert.equal(worker.observations(input.sessionId).filter(({ kind, runId }) => kind === "agent_settled" && runId === f.receipt(input).runId).length, 1);

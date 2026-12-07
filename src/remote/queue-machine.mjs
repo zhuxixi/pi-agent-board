@@ -105,7 +105,7 @@ function observe(queue, observation) {
 	switch (kind) {
 		case "submitted":
 			if (payload?.operationId === run.requestId && (run.state === "claimed" || adapterTimeout)) {
-				return updateEntry(next, run, (entry) => ({ ...entry, state: "submitted" }));
+				return updateEntry(next, run, (entry) => ({ ...entry, state: "submitted", code: "submitted" }));
 			}
 			break;
 		case "agent_settled":
