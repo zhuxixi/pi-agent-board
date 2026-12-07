@@ -1,0 +1,190 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { openRequestStore } from "../src/remote/request-store.mjs";
+import { ApiProblem } from "../src/remote/protocol.mjs";
+
+const DAY_MS = 24 * 3600 * 1000;
+
+function testDatabase(t) {
+	const directory = mkdtempSync(join(tmpdir(), "remote-request-store-"));
+	const stores = [];
+	t.after(() => {
+		for (const store of stores.reverse()) {
+			try {
+				store.close();
+			} catch {
+				// A reopen test may already have closed this handle.
+			}
+		}
+		rmSync(directory, { recursive: true, force: true });
+	});
+	return {
+		path: join(directory, "api.db"),
+		open() {
+			const store = openRequestStore(join(directory, "api.db"));
+			stores.push(store);
+			return store;
+		},
+	};
+}
+
+function operationInput(overrides = {}) {
+	return {
+		generation: "g1",
+		principalId: "p1",
+		requestId: crypto.randomUUID(),
+		kind: "create",
+		target: "ws1",
+		payload: { prompt: "x" },
+		sessionId: "s1",
+		runId: "r1",
+		now: 1,
+		...overrides,
+	};
+}
+
+test("ledger: duplicate create returns the original receipt; conflict is rejected atomically", (t) => {
+	const db = testDatabase(t);
+	const firstStore = db.open();
+	const secondStore = db.open();
+	const input = operationInput();
+	const first = firstStore.admitOperation(input);
+	assert.equal(first.created, true);
+	assert.deepEqual(first.receipt, {
+		generation: "g1",
+		principalId: "p1",
+		requestId: input.requestId,
+		kind: "create",
+		target: "ws1",
+		payload: { prompt: "x" },
+		sessionId: "s1",
+		runId: "r1",
+		state: "queued",
+		createdAt: 1,
+		updatedAt: 1,
+	});
+
+	const again = secondStore.admitOperation({ ...input, payload: { prompt: "x" } });
+	assert.equal(again.created, false);
+	assert.deepEqual(again.receipt, first.receipt);
+	assert.throws(
+		() => secondStore.admitOperation({ ...input, payload: { prompt: "different" } }),
+		(error) => {
+			assert.ok(error instanceof ApiProblem);
+			assert.equal(error.status, 409);
+			assert.equal(error.code, "request_conflict");
+			return true;
+		},
+	);
+	assert.deepEqual(firstStore.getOperation(input), first.receipt);
+	assert.equal(firstStore.getOperation({ ...input, principalId: "other" }), null);
+});
+
+test("ledger: operation state changes are durable and unsettled recovery excludes terminal receipts", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	const first = operationInput();
+	const second = operationInput({ requestId: crypto.randomUUID(), now: 2 });
+	store.admitOperation(first);
+	store.admitOperation(second);
+
+	const running = store.setOperationState(first.requestId, { state: "running", runId: "r-live" }, 3);
+	assert.equal(running.state, "running");
+	assert.equal(running.runId, "r-live");
+	assert.equal(running.createdAt, 1);
+	assert.equal(running.updatedAt, 3);
+	assert.deepEqual(store.listUnsettledOperations().map((receipt) => receipt.requestId).sort(), [first.requestId, second.requestId].sort());
+
+	store.setOperationState(second.requestId, { state: "succeeded", sessionId: null }, 4);
+	assert.deepEqual(store.listUnsettledOperations().map((receipt) => receipt.requestId), [first.requestId]);
+	store.close();
+
+	const reopened = db.open();
+	assert.deepEqual(reopened.listUnsettledOperations().map((receipt) => receipt.requestId), [first.requestId]);
+	assert.equal(reopened.getOperation(second).state, "succeeded");
+	assert.equal(reopened.getOperation(second).sessionId, null);
+	assert.equal(reopened.setOperationState(crypto.randomUUID(), { state: "running" }, 5), null);
+});
+
+test("ledger: snapshot S is followed only by events after S, including duplicate replay reads", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	store.setGeneration("g1");
+	const first = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { preview: "one" }, now: 1 });
+	const second = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { preview: "two" }, now: 2 });
+	assert.deepEqual(first.snapshot, { preview: "one" });
+	assert.deepEqual(store.getSessionSnapshot("s1"), second);
+	assert.equal(store.getSessionSnapshot("missing"), null);
+
+	const expectedCursor = Buffer.from(JSON.stringify({ g: "g1", sessionId: "s1", seq: 1 })).toString("base64url");
+	assert.equal(first.cursor, expectedCursor);
+	const replay = store.readEventsAfter({ sessionId: "s1", cursor: first.cursor });
+	assert.equal(replay.resetRequired, false);
+	assert.deepEqual(replay.events.map((event) => event.cursor), [second.cursor]);
+	assert.deepEqual(replay.events[0].payload, { preview: "two" });
+	assert.deepEqual(store.readEventsAfter({ sessionId: "s1", cursor: first.cursor }), replay);
+	assert.deepEqual(store.readEventsAfter({ sessionId: "s1", cursor: second.cursor }), { events: [], resetRequired: false });
+});
+
+test("ledger: invalid, cross-session, future, and stale-generation cursors require reset", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	store.setGeneration("g1");
+	const first = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { n: 1 }, now: 1 });
+	store.appendSessionEvent({ sessionId: "s2", kind: "session_updated", payload: { n: 1 }, now: 1 });
+	const future = Buffer.from(JSON.stringify({ g: "g1", sessionId: "s1", seq: 99 })).toString("base64url");
+	for (const cursor of ["not-base64url-json", "", future, first.cursor.replace(/.$/, "A")]) {
+		assert.deepEqual(store.readEventsAfter({ sessionId: "s1", cursor }), { events: [], resetRequired: true });
+	}
+	assert.equal(store.readEventsAfter({ sessionId: "s2", cursor: first.cursor }).resetRequired, true);
+	store.setGeneration("g2");
+	assert.equal(store.getGeneration(), "g2");
+	assert.equal(store.readEventsAfter({ sessionId: "s1", cursor: first.cursor }).resetRequired, true);
+});
+
+test("ledger: event sequences are per-session and remain monotonic after retention and reopen", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	store.setGeneration("g1");
+	const a1 = store.appendSessionEvent({ sessionId: "a", kind: "progress", payload: { n: 1 }, now: 1 });
+	const b1 = store.appendSessionEvent({ sessionId: "b", kind: "progress", payload: { n: 1 }, now: 1 });
+	const a2 = store.appendSessionEvent({ sessionId: "a", kind: "progress", payload: { n: 2 }, now: 2 });
+	const a3 = store.appendSessionEvent({ sessionId: "a", kind: "progress", payload: { n: 3 }, now: 3 });
+	assert.equal(decodeCursor(a1.cursor).seq, 1);
+	assert.equal(decodeCursor(b1.cursor).seq, 1);
+	assert.equal(decodeCursor(a2.cursor).seq, 2);
+	assert.equal(decodeCursor(a3.cursor).seq, 3);
+	store.expireProgress({ now: 4, maxAgeMs: DAY_MS, maxPerSession: 1 });
+	assert.equal(store.readEventsAfter({ sessionId: "a", cursor: a2.cursor }).resetRequired, true);
+	store.close();
+
+	const reopened = db.open();
+	const a4 = reopened.appendSessionEvent({ sessionId: "a", kind: "progress", payload: { n: 4 }, now: 4 });
+	const b2 = reopened.appendSessionEvent({ sessionId: "b", kind: "progress", payload: { n: 2 }, now: 4 });
+	assert.equal(decodeCursor(a4.cursor).seq, 4);
+	assert.equal(decodeCursor(b2.cursor).seq, 2);
+	assert.deepEqual(reopened.readEventsAfter({ sessionId: "a", cursor: a3.cursor }).events.map((event) => event.cursor), [a4.cursor]);
+});
+
+test("ledger: expired cursor resets and retention never removes operation receipts", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	store.setGeneration("g1");
+	const operation = operationInput();
+	const admitted = store.admitOperation(operation);
+	const first = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { preview: "one" }, now: 1 });
+	const second = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { preview: "two" }, now: 2 });
+	store.expireProgress({ now: 8 * DAY_MS, maxAgeMs: 7 * DAY_MS, maxPerSession: 1000 });
+	assert.equal(store.readEventsAfter({ sessionId: "s1", cursor: first.cursor }).resetRequired, true);
+	assert.deepEqual(store.readEventsAfter({ sessionId: "s1", cursor: second.cursor }), { events: [], resetRequired: false });
+	assert.deepEqual(store.getSessionSnapshot("s1"), second);
+	assert.deepEqual(store.getOperation(operation), admitted.receipt);
+});
+
+function decodeCursor(cursor) {
+	return JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+}
