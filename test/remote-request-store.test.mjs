@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 
 import { openRequestStore } from "../src/remote/request-store.mjs";
 import { ApiProblem } from "../src/remote/protocol.mjs";
@@ -92,14 +93,14 @@ test("ledger: operation state changes are durable and unsettled recovery exclude
 	store.admitOperation(first);
 	store.admitOperation(second);
 
-	const running = store.setOperationState(first.requestId, { state: "running", runId: "r-live" }, 3);
+	const running = store.setOperationState(first, { state: "running", runId: "r-live" }, 3);
 	assert.equal(running.state, "running");
 	assert.equal(running.runId, "r-live");
 	assert.equal(running.createdAt, 1);
 	assert.equal(running.updatedAt, 3);
 	assert.deepEqual(store.listUnsettledOperations().map((receipt) => receipt.requestId).sort(), [first.requestId, second.requestId].sort());
 
-	store.setOperationState(second.requestId, { state: "succeeded", sessionId: null }, 4);
+	store.setOperationState(second, { state: "succeeded", sessionId: null }, 4);
 	assert.deepEqual(store.listUnsettledOperations().map((receipt) => receipt.requestId), [first.requestId]);
 	store.close();
 
@@ -107,7 +108,40 @@ test("ledger: operation state changes are durable and unsettled recovery exclude
 	assert.deepEqual(reopened.listUnsettledOperations().map((receipt) => receipt.requestId), [first.requestId]);
 	assert.equal(reopened.getOperation(second).state, "succeeded");
 	assert.equal(reopened.getOperation(second).sessionId, null);
-	assert.equal(reopened.setOperationState(crypto.randomUUID(), { state: "running" }, 5), null);
+	assert.equal(reopened.setOperationState({ ...second, requestId: crypto.randomUUID() }, { state: "running" }, 5), null);
+});
+
+test("ledger: state updates use full receipt identity and ambiguous UUID-only writes are rejected", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	const requestId = crypto.randomUUID();
+	const identities = [
+		{ generation: "g1", principalId: "p1" },
+		{ generation: "g1", principalId: "p2" },
+		{ generation: "g2", principalId: "p1" },
+		{ generation: "g2", principalId: "p2" },
+	];
+	const receipts = new Map();
+	for (const identity of identities) {
+		const input = operationInput({ ...identity, requestId });
+		receipts.set(identityKey(identity), store.admitOperation(input).receipt);
+	}
+
+	assert.equal(store.setOperationState(requestId, { state: "failed" }, 2), null);
+	for (const identity of identities) {
+		assert.deepEqual(store.getOperation({ ...identity, requestId }), receipts.get(identityKey(identity)));
+	}
+
+	const intended = { generation: "g2", principalId: "p1", requestId };
+	const updated = store.setOperationState(intended, { state: "running", runId: "r-target" }, 3);
+	assert.equal(updated.state, "running");
+	assert.equal(updated.runId, "r-target");
+	assert.equal(updated.updatedAt, 3);
+	for (const identity of identities) {
+		const key = identityKey(identity);
+		const expected = key === identityKey(intended) ? updated : receipts.get(key);
+		assert.deepEqual(store.getOperation({ ...identity, requestId }), expected, key);
+	}
 });
 
 test("ledger: snapshot S is followed only by events after S, including duplicate replay reads", (t) => {
@@ -180,10 +214,92 @@ test("ledger: expired cursor resets and retention never removes operation receip
 	const second = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { preview: "two" }, now: 2 });
 	store.expireProgress({ now: 8 * DAY_MS, maxAgeMs: 7 * DAY_MS, maxPerSession: 1000 });
 	assert.equal(store.readEventsAfter({ sessionId: "s1", cursor: first.cursor }).resetRequired, true);
-	assert.deepEqual(store.readEventsAfter({ sessionId: "s1", cursor: second.cursor }), { events: [], resetRequired: false });
+	assert.equal(store.readEventsAfter({ sessionId: "s1", cursor: second.cursor }).resetRequired, true);
 	assert.deepEqual(store.getSessionSnapshot("s1"), second);
+	const third = store.appendSessionEvent({ sessionId: "s1", kind: "session_updated", payload: { preview: "three" }, now: 8 * DAY_MS });
+	assert.equal(decodeCursor(third.cursor).seq, 3);
+	assert.deepEqual(store.getSessionSnapshot("s1"), third);
 	assert.deepEqual(store.getOperation(operation), admitted.receipt);
 });
+
+test("ledger: replay resets when age retention creates an internal sequence gap", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	store.setGeneration("g1");
+	const first = store.appendSessionEvent({ sessionId: "s1", kind: "progress", payload: { n: 1 }, now: 100 });
+	store.appendSessionEvent({ sessionId: "s1", kind: "progress", payload: { n: 2 }, now: 1 });
+	const third = store.appendSessionEvent({ sessionId: "s1", kind: "progress", payload: { n: 3 }, now: 100 });
+	store.expireProgress({ now: 100, maxAgeMs: 50, maxPerSession: 1000 });
+	assert.deepEqual(store.readEventsAfter({ sessionId: "s1", cursor: first.cursor }), { events: [], resetRequired: true });
+	assert.deepEqual(store.getSessionSnapshot("s1"), third);
+});
+
+test("ledger: replay generation, anchor, and selection share a transaction during concurrent pruning", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	store.setGeneration("g1");
+	const first = store.appendSessionEvent({ sessionId: "s1", kind: "progress", payload: { n: 1 }, now: 1 });
+	const second = store.appendSessionEvent({ sessionId: "s1", kind: "progress", payload: { n: 2 }, now: 2 });
+	const third = store.appendSessionEvent({ sessionId: "s1", kind: "progress", payload: { n: 3 }, now: 100 });
+	const writer = new DatabaseSync(db.path);
+	writer.exec("PRAGMA busy_timeout = 20");
+	t.after(() => writer.close());
+
+	const originalGet = StatementSync.prototype.get;
+	let intercepted = false;
+	try {
+		StatementSync.prototype.get = function (...args) {
+			const row = Reflect.apply(originalGet, this, args);
+			if (!intercepted && args.length === 2 && args[0] === "s1" && args[1] === 1) {
+				intercepted = true;
+				StatementSync.prototype.get = originalGet;
+				assert.throws(() => writer.exec("DELETE FROM events WHERE created_at < 50"), /busy|locked/i);
+			}
+			return row;
+		};
+		const replay = store.readEventsAfter({ sessionId: "s1", cursor: first.cursor });
+		assert.equal(intercepted, true);
+		assert.equal(replay.resetRequired, false);
+		assert.deepEqual(replay.events.map((event) => event.cursor), [second.cursor, third.cursor]);
+	} finally {
+		StatementSync.prototype.get = originalGet;
+	}
+	store.expireProgress({ now: 100, maxAgeMs: 50, maxPerSession: 1000 });
+	assert.equal(store.readEventsAfter({ sessionId: "s1", cursor: first.cursor }).resetRequired, true);
+});
+
+test("ledger: snapshot generation and row share a transaction during a concurrent generation change", (t) => {
+	const db = testDatabase(t);
+	const store = db.open();
+	store.setGeneration("g1");
+	const first = store.appendSessionEvent({ sessionId: "s1", kind: "progress", payload: { n: 1 }, now: 1 });
+	const writer = new DatabaseSync(db.path);
+	writer.exec("PRAGMA busy_timeout = 20");
+	t.after(() => writer.close());
+
+	const originalGet = StatementSync.prototype.get;
+	let intercepted = false;
+	try {
+		StatementSync.prototype.get = function (...args) {
+			const row = Reflect.apply(originalGet, this, args);
+			if (!intercepted && args.length === 1 && args[0] === "s1") {
+				intercepted = true;
+				StatementSync.prototype.get = originalGet;
+				assert.throws(() => writer.exec("UPDATE meta SET value = 'g2' WHERE key = 'generation'"), /busy|locked/i);
+			}
+			return row;
+		};
+		assert.deepEqual(store.getSessionSnapshot("s1"), first);
+		assert.equal(intercepted, true);
+	} finally {
+		StatementSync.prototype.get = originalGet;
+	}
+	assert.equal(store.getGeneration(), "g1");
+});
+
+function identityKey({ generation, principalId }) {
+	return `${generation}/${principalId}`;
+}
 
 function decodeCursor(cursor) {
 	return JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));

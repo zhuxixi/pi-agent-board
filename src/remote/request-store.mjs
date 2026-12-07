@@ -7,9 +7,9 @@ import { ApiProblem, requestFingerprint } from "./protocol.mjs";
  *
  * Operation admission and event sequence allocation use immediate SQLite
  * transactions so duplicate retries and concurrent session writers cannot
- * create divergent receipts or reuse a sequence number. The latest event is
- * always retained as both the session snapshot and the sequence high-water
- * mark.
+ * create divergent receipts or reuse a sequence number. Session snapshots and
+ * sequence high-water marks live apart from replay history so aging out every
+ * event does not lose the current snapshot or reuse a cursor.
  *
  * @param {string} dbPath SQLite database filename.
  */
@@ -51,8 +51,26 @@ export function openRequestStore(dbPath) {
 			state TEXT,
 			updated_at INTEGER
 		);
+		CREATE TABLE IF NOT EXISTS session_snapshots (
+			session_id TEXT PRIMARY KEY,
+			seq INTEGER NOT NULL,
+			snapshot TEXT NOT NULL
+		);
 		CREATE INDEX IF NOT EXISTS operations_request_id ON operations(request_id);
 		CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
+	`);
+	// Upgrade databases created before snapshots were separated from history.
+	db.exec(`
+		INSERT INTO session_snapshots(session_id, seq, snapshot)
+		SELECT event.session_id, event.seq, event.snapshot FROM events event
+		WHERE event.seq = (
+			SELECT MAX(latest.seq) FROM events latest
+			WHERE latest.session_id = event.session_id
+		)
+		ON CONFLICT(session_id) DO UPDATE SET
+			seq = excluded.seq,
+			snapshot = excluded.snapshot
+		WHERE excluded.seq > session_snapshots.seq;
 	`);
 
 	function getGeneration() {
@@ -108,9 +126,14 @@ export function openRequestStore(dbPath) {
 		return row ? operationReceipt(row) : null;
 	}
 
-	function setOperationState(requestId, patch, now) {
+	function setOperationState(identity, patch, now) {
+		if (!identity || typeof identity !== "object") return null;
+		const { generation, principalId, requestId } = identity;
+		if (typeof generation !== "string" || typeof principalId !== "string" || typeof requestId !== "string") {
+			return null;
+		}
 		return transaction(db, () => {
-			const existing = db.prepare("SELECT * FROM operations WHERE request_id = ? LIMIT 1").get(requestId);
+			const existing = selectOperation(generation, principalId, requestId);
 			if (!existing) return null;
 			const hasSessionId = Object.hasOwn(patch, "sessionId");
 			const hasRunId = Object.hasOwn(patch, "runId");
@@ -120,7 +143,7 @@ export function openRequestStore(dbPath) {
 					session_id = CASE WHEN ? THEN ? ELSE session_id END,
 					run_id = CASE WHEN ? THEN ? ELSE run_id END,
 					updated_at = ?
-				WHERE request_id = ?
+				WHERE generation = ? AND principal_id = ? AND request_id = ?
 			`).run(
 				Object.hasOwn(patch, "state") ? 1 : 0,
 				patch.state ?? null,
@@ -129,10 +152,11 @@ export function openRequestStore(dbPath) {
 				hasRunId ? 1 : 0,
 				hasRunId ? patch.runId : null,
 				now,
+				generation,
+				principalId,
 				requestId,
 			);
-			const updated = db.prepare("SELECT * FROM operations WHERE request_id = ? LIMIT 1").get(requestId);
-			return operationReceipt(updated);
+			return operationReceipt(selectOperation(generation, principalId, requestId));
 		});
 	}
 
@@ -146,13 +170,17 @@ export function openRequestStore(dbPath) {
 
 	function appendSessionEvent({ sessionId, kind, payload, now }) {
 		return transaction(db, () => {
-			const row = db.prepare("SELECT MAX(seq) AS maxSeq FROM events WHERE session_id = ?").get(sessionId);
-			const seq = (row.maxSeq ?? 0) + 1;
+			const row = db.prepare("SELECT seq FROM session_snapshots WHERE session_id = ?").get(sessionId);
+			const seq = (row?.seq ?? 0) + 1;
 			const encodedPayload = encodeJson(payload);
 			db.prepare(`
 				INSERT INTO events(session_id, seq, kind, payload, snapshot, created_at)
 				VALUES (?, ?, ?, ?, ?, ?)
 			`).run(sessionId, seq, kind, encodedPayload, encodedPayload, now);
+			db.prepare(`
+				INSERT INTO session_snapshots(session_id, seq, snapshot) VALUES (?, ?, ?)
+				ON CONFLICT(session_id) DO UPDATE SET seq = excluded.seq, snapshot = excluded.snapshot
+			`).run(sessionId, seq, encodedPayload);
 			return {
 				cursor: encodeCursor(getGeneration(), sessionId, seq),
 				snapshot: decodeJson(encodedPayload),
@@ -161,49 +189,57 @@ export function openRequestStore(dbPath) {
 	}
 
 	function getSessionSnapshot(sessionId) {
-		const row = db.prepare(`
-			SELECT seq, snapshot FROM events
-			WHERE session_id = ? ORDER BY seq DESC LIMIT 1
-		`).get(sessionId);
-		if (!row) return null;
-		return {
-			cursor: encodeCursor(getGeneration(), sessionId, row.seq),
-			snapshot: decodeJson(row.snapshot),
-		};
+		return readTransaction(db, () => {
+			const generation = getGeneration();
+			const row = db.prepare("SELECT seq, snapshot FROM session_snapshots WHERE session_id = ?").get(sessionId);
+			if (!row) return null;
+			return {
+				cursor: encodeCursor(generation, sessionId, row.seq),
+				snapshot: decodeJson(row.snapshot),
+			};
+		});
 	}
 
 	function readEventsAfter({ sessionId, cursor }) {
 		const decoded = decodeCursor(cursor);
-		if (!decoded || decoded.g !== getGeneration() || decoded.sessionId !== sessionId) {
-			return { events: [], resetRequired: true };
-		}
-		const anchor = db.prepare("SELECT 1 FROM events WHERE session_id = ? AND seq = ?").get(sessionId, decoded.seq);
-		if (!anchor) return { events: [], resetRequired: true };
-		const rows = db.prepare(`
-			SELECT seq, kind, payload, created_at AS createdAt FROM events
-			WHERE session_id = ? AND seq > ? ORDER BY seq
-		`).all(sessionId, decoded.seq);
-		return {
-			events: rows.map((row) => ({
-				cursor: encodeCursor(decoded.g, sessionId, row.seq),
-				sessionId,
-				seq: row.seq,
-				kind: row.kind,
-				payload: decodeJson(row.payload),
-				createdAt: row.createdAt,
-			})),
-			resetRequired: false,
-		};
+		return readTransaction(db, () => {
+			const generation = getGeneration();
+			if (!decoded || decoded.g !== generation || decoded.sessionId !== sessionId) {
+				return { events: [], resetRequired: true };
+			}
+			const anchor = db.prepare("SELECT 1 FROM events WHERE session_id = ? AND seq = ?").get(sessionId, decoded.seq);
+			if (!anchor) return { events: [], resetRequired: true };
+			const rows = db.prepare(`
+				SELECT seq, kind, payload, created_at AS createdAt FROM events
+				WHERE session_id = ? AND seq > ? ORDER BY seq
+			`).all(sessionId, decoded.seq);
+			const highWater = db.prepare("SELECT seq FROM session_snapshots WHERE session_id = ?").get(sessionId);
+			let expectedSeq = decoded.seq + 1;
+			for (const row of rows) {
+				if (row.seq !== expectedSeq) return { events: [], resetRequired: true };
+				expectedSeq += 1;
+			}
+			if (!highWater || expectedSeq !== highWater.seq + 1) {
+				return { events: [], resetRequired: true };
+			}
+			return {
+				events: rows.map((row) => ({
+					cursor: encodeCursor(decoded.g, sessionId, row.seq),
+					sessionId,
+					seq: row.seq,
+					kind: row.kind,
+					payload: decodeJson(row.payload),
+					createdAt: row.createdAt,
+				})),
+				resetRequired: false,
+			};
+		});
 	}
 
 	function expireProgress({ now, maxAgeMs, maxPerSession }) {
 		transaction(db, () => {
 			const cutoff = now - maxAgeMs;
-			db.prepare(`
-				DELETE FROM events
-				WHERE created_at < ?
-				AND seq < (SELECT MAX(latest.seq) FROM events latest WHERE latest.session_id = events.session_id)
-			`).run(cutoff);
+			db.prepare("DELETE FROM events WHERE created_at < ?").run(cutoff);
 
 			const keep = Math.max(1, Math.trunc(maxPerSession));
 			const sessions = db.prepare("SELECT session_id AS sessionId, COUNT(*) AS count FROM events GROUP BY session_id").all();
@@ -214,10 +250,9 @@ export function openRequestStore(dbPath) {
 					DELETE FROM events WHERE rowid IN (
 						SELECT rowid FROM events
 						WHERE session_id = ?
-						AND seq < (SELECT MAX(seq) FROM events WHERE session_id = ?)
 						ORDER BY seq LIMIT ?
 					)
-				`).run(session.sessionId, session.sessionId, excess);
+				`).run(session.sessionId, excess);
 			}
 		});
 	}
@@ -258,6 +293,23 @@ function transaction(db, work) {
 			db.exec("ROLLBACK");
 		} catch {
 			// Preserve the original storage or conflict error.
+		}
+		throw error;
+	}
+}
+
+/** Run a read unit against one SQLite snapshot, blocking intervening writes. */
+function readTransaction(db, work) {
+	db.exec("BEGIN");
+	try {
+		const result = work();
+		db.exec("COMMIT");
+		return result;
+	} catch (error) {
+		try {
+			db.exec("ROLLBACK");
+		} catch {
+			// Preserve the original storage error.
 		}
 		throw error;
 	}
