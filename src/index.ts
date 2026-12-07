@@ -22,6 +22,7 @@ const TITLE_RUNNER_SCRIPT = fileURLToPath(new URL("../runner/title-runner.mjs", 
 const AUTO_STATE_RUNNER_SCRIPT = fileURLToPath(new URL("../runner/state-runner.mjs", import.meta.url));
 
 let hostedEditorReporter: { start(): void; stop(): void } | null = null;
+let hostedRemoteControl: { close(): void } | null = null;
 /**
  * Issue #222 (23b1, FW-03/FW-04): hosted-child frame-witness reporter. It is
  * capability-gated by the runner (`frame_witness_enable`) and only exists for hosted
@@ -40,6 +41,7 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 	const { piCommand, piArgsPrefix } = resolvePiInvocation();
 
 	const isHostedChild = process.env.AGENT_BOARD_CHILD === "1" || process.env.AGENT_VIEW_CHILD === "1";
+	const isRemoteWorkerChild = process.env.AGENT_BOARD_CHILD === "1" && process.env.AGENT_BOARD_REMOTE_WORKER === "1";
 	const hostedViewId = process.env.AGENT_BOARD_VIEW_ID ?? process.env.AGENT_VIEW_VIEW_ID;
 
 	const commandOpts = {
@@ -101,6 +103,9 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 		createService({ root, runnerScript: RUNNER_SCRIPT, ptyRunnerScript: PTY_RUNNER_SCRIPT, titleRunnerScript: TITLE_RUNNER_SCRIPT, autoStateRunnerScript: AUTO_STATE_RUNNER_SCRIPT, piCommand, piArgsPrefix, defaultCwd: ctx.cwd, availableModels: availableModelsFor(ctx) });
 
 	const updateStatus = (ctx: ExtensionContext) => {
+		// Remote run identity is authoritative through agent_settled; the legacy
+		// reconcile path may otherwise drain a queue or classify agent_end early.
+		if (isRemoteWorkerChild) return;
 		try {
 			void serviceFor(ctx).reconcile().catch(() => {});
 			const rows = listRows(root);
@@ -168,6 +173,24 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", async (event, ctx) => {
+		if (isRemoteWorkerChild && hostedViewId && !hostedRemoteControl) {
+			const instanceId = process.env.AGENT_BOARD_REMOTE_INSTANCE_ID;
+			if (instanceId) {
+				try {
+					// Remote-only code and its socket server stay out of local startup and
+					// ordinary hosted children.
+					const { installHostedControl } = await import("./remote/hosted-control-server.js");
+					hostedRemoteControl = installHostedControl(pi, {
+						viewId: hostedViewId,
+						instanceId,
+						context: ctx,
+						endpointPath: process.env.AGENT_BOARD_REMOTE_CONTROL_SOCKET,
+					});
+				} catch {
+					/* hosted control must never break the Pi session */
+				}
+			}
+		}
 		if (isHostedChild && !hostedEditorReporter && typeof ctx.ui?.getEditorText === "function" && hostedViewId) {
 			const { createEditorStateReporter } = await import("./core/editor-state-reporter.mjs");
 			hostedEditorReporter = createEditorStateReporter({
@@ -228,10 +251,12 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => {
 		try {
 			hostedFrameWitness?.stop();
+			hostedRemoteControl?.close();
 		} catch {
 			/* best effort */
 		}
 		hostedFrameWitness = null;
+		hostedRemoteControl = null;
 	});
 	pi.on("input", async (event, ctx) => syncForeground(event, ctx));
 	pi.on("before_agent_start", async (event, ctx) => syncForeground(event, ctx));
@@ -240,7 +265,9 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 	pi.on("tool_execution_end", async (event, ctx) => syncForeground(event, ctx));
 	pi.on("message_start", async (event, ctx) => syncForeground(event, ctx));
 	pi.on("message_end", async (event, ctx) => syncForeground(event, ctx));
-	pi.on("agent_end", async (event, ctx) => syncForeground(event, ctx));
+	pi.on("agent_end", async (event, ctx) => {
+		if (!isRemoteWorkerChild) syncForeground(event, ctx);
+	});
 	// Issue #297: compaction is work in progress. Registered separately from the
 	// AgentSessionEvent stream because these three hooks are what a live pi
 	// session actually emits to extensions.
