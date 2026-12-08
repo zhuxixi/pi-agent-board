@@ -223,7 +223,7 @@ export class DashboardComponent implements Component {
 		this.listTargets = groups.flatMap((group): ListTarget[] => [
 			{ kind: "section", state: group.state },
 			...(this.isSectionFolded(group.state) ? [] : group.folders.flatMap((folder) =>
-				folder.rows.map((row): ListTarget => ({ kind: "row", state: group.state, id: row.id })))),
+				folder.rows.map((row): ListTarget => ({ kind: "row", state: group.state, id: row.rowKey })))),
 		]);
 		this.orderedIds = this.listTargets.flatMap((target) => target.kind === "row" ? [target.id] : []);
 		const visibleIds = new Set(this.orderedIds);
@@ -232,7 +232,7 @@ export class DashboardComponent implements Component {
 			this.selectedSection = null;
 		} else if (this.selectedId) {
 			// A row can move into a folded section while the board is polling.
-			const row = this.rows.find((row) => row.meta.id === this.selectedId);
+			const row = this.rows.find((row) => rowKey(row) === this.selectedId);
 			this.selectedSection = row ? rowState(row) : null;
 			this.selectedId = null;
 		}
@@ -280,7 +280,7 @@ export class DashboardComponent implements Component {
 
 	private selectedRow(): Row | null {
 		const id = this.mode === "peek" || this.mode === "reply" ? this.peekId : this.selectedId;
-		return id ? (this.rows.find((r) => r.meta.id === id) ?? this.deps.service.row(id)) : null;
+		return id ? (this.rows.find((r) => rowKey(r) === id) ?? this.deps.service.row(id)) : null;
 	}
 
 	private serviceFor(row: Row): Service {
@@ -337,7 +337,7 @@ export class DashboardComponent implements Component {
 	}
 
 	private selectedBatchRows(): Row[] {
-		return [...this.selectedIds].map((id) => this.deps.service.row(id)).filter((row): row is Row => Boolean(row));
+		return [...this.selectedIds].map((id) => this.rows.find((row) => rowKey(row) === id) ?? this.deps.service.row(id)).filter((row): row is Row => Boolean(row));
 	}
 
 	private moveSelection(delta: number): void {
@@ -394,7 +394,7 @@ export class DashboardComponent implements Component {
 		// yet. Claim the id first so two debounce ticks cannot double-launch.
 		if (this.prewarmingId === id) return;
 		const row = this.selectedRow();
-		if (!row) return;
+		if (!row || row.meta.remote) return;
 		// hostActive claims (starting/alive/stopping) already have a launch — mark
 		// them prewarmed without another service call; a pending claim is not a
 		// failure to retry on every debounce tick (issue #70 A14).
@@ -1116,8 +1116,10 @@ export class DashboardComponent implements Component {
 		const row = this.selectedRow();
 		if (!row) return;
 		if (!row.alive && !row.hostAlive) return this.notice("No active run or host to stop", "warn");
-		const res = this.serviceFor(row).stop(row.meta.id);
-		this.notice(res.ok ? "Stopping…" : (res.error ?? "Stop failed"), res.ok ? "info" : "warn");
+		void Promise.resolve(this.serviceFor(row).stop(row.meta.id)).then((res) => {
+			this.notice(res.ok ? "Stopping…" : (res.error ?? "Stop failed"), res.ok ? "info" : "warn");
+			this.refresh();
+		}).catch(() => this.notice("Stop failed", "error"));
 	}
 
 	private confirmDone(): void {
@@ -1365,6 +1367,10 @@ export class DashboardComponent implements Component {
 	}
 
 	private requestAttach(row: Row): void {
+		if (row.meta.remote) {
+			this.notice("Remote attach is not available until the remote relay is implemented", "warn");
+			return;
+		}
 		// hostActive rows (starting/alive/stopping) attach directly — the async
 		// resolver owns the starting/stopping wait, so no interrupt confirm even
 		// when the row is busy (issue #70 A14).
@@ -1620,7 +1626,7 @@ export class DashboardComponent implements Component {
 			for (const folder of g.folders) {
 				if (showFolderHeaders) out.push(this.renderFolderHeader(g.state, folder, width));
 				for (const rv of folder.rows) {
-					if (rv.id === this.selectedId) this.selectedBodyLine = out.length;
+					if (rv.rowKey === this.selectedId) this.selectedBodyLine = out.length;
 					out.push(this.renderRow(rv, width, { showFolder: !showFolderHeaders, indent: showFolderHeaders ? 4 : 2 }));
 				}
 			}
@@ -1642,7 +1648,7 @@ export class DashboardComponent implements Component {
 	private renderFolderHeader(state: keyof typeof GROUP_LABELS, folder: ReturnType<typeof groupRowsByFolder>[number]["folders"][number], width: number): string {
 		const t = this.theme;
 		const count = folder.rows.length;
-		const selectedInside = folder.rows.some((row) => row.id === this.selectedId);
+		const selectedInside = folder.rows.some((row) => row.rowKey === this.selectedId);
 		const rail = selectedInside ? stageFg(state, "▌") : t.fg("dim", " ");
 		const name = t.fg(selectedInside ? "text" : "muted", `▾ ${folder.name}`);
 		const countText = t.fg("dim", ` ${count}`);
@@ -1653,12 +1659,12 @@ export class DashboardComponent implements Component {
 
 	private renderRow(rv: ReturnType<typeof import("../core/rows.mjs")["rowView"]>, width: number, opts: { showFolder?: boolean; indent?: number } = {}): string {
 		const t = this.theme;
-		const selected = rv.id === this.selectedId;
+		const selected = rv.rowKey === this.selectedId;
 		const indent = opts.indent ?? 0;
 		const contentWidth = Math.max(20, width - indent);
 		const glyph = stateGlyph(rv.state, rv.alive, rv.hostAlive, rv.unread);
 		const marker = stageFg(rv.state, selected ? `›${glyph}` : ` ${glyph}`);
-		const statusBadges = `${rv.reviewReady ? "✓ " : ""}${rv.diagnosticStalled ? "⏳ " : ""}${rv.staleHost ? "⌁ " : ""}${rv.evidenceErrorCount || rv.diagnosticErrorCount ? "! " : ""}${rv.followUpCount ? `q${rv.followUpCount} ` : ""}${rv.steeringState && rv.steeringState !== "none" ? "π " : ""}`;
+		const statusBadges = `${rv.reviewReady ? "✓ " : ""}${rv.diagnosticStalled ? "⏳ " : ""}${rv.connectivityStale ? "◌ stale " : ""}${rv.staleHost ? "⌁ " : ""}${rv.evidenceErrorCount || rv.diagnosticErrorCount ? "! " : ""}${rv.followUpCount ? `q${rv.followUpCount} ` : ""}${rv.steeringState && rv.steeringState !== "none" ? "π " : ""}`;
 		const refsBadge = rv.refsBadge ? (rv.refsLowConfidence ? t.fg("dim", rv.refsBadge) : rv.refsBadge) : "";
 		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.id) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.worktree ? "⌥ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
 		const ageRaw = ` ${rv.age}`;
@@ -2285,6 +2291,8 @@ function displayPath(path: string): string {
 function clamp(n: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, n));
 }
+
+function rowKey(row: Row): string { return row.meta.remote ? `remote:${row.meta.remote.workerId}:${row.meta.id}` : row.meta.id; }
 
 function editorTheme(theme: ThemeLike): EditorTheme {
 	return {

@@ -20,6 +20,7 @@ const STALE_HOST_MS = 10_000;
 /**
  * @typedef {Object} RowView
  * @property {string} id
+ * @property {string} rowKey
  * @property {string} name
  * @property {string} summary
  * @property {string} age
@@ -33,6 +34,7 @@ const STALE_HOST_MS = 10_000;
  * @property {boolean} hostAlive
  * @property {boolean} staleHost True when host.json claims alive but the runner
  *   process is gone and the heartbeat is stale (display-only crash marker).
+ * @property {boolean} connectivityStale Remote snapshot has lost connectivity.
  * @property {boolean} needsInput
  * @property {boolean} hasError
  * @property {boolean} worktree
@@ -146,6 +148,7 @@ export function rowView(row, now) {
 	);
 	return {
 		id: row.meta.id,
+		rowKey: row.meta.remote ? `remote:${row.meta.remote.workerId}:${row.meta.id}` : row.meta.id,
 		name: row.meta.name,
 		summary,
 		age: relativeTime(lastActivityAt, now),
@@ -158,6 +161,7 @@ export function rowView(row, now) {
 		alive: Boolean(row.alive),
 		hostAlive: Boolean(row.hostAlive),
 		staleHost,
+		connectivityStale: row.stale === true,
 		needsInput: state === "needs_input",
 		hasError: state === "failed",
 		worktree,
