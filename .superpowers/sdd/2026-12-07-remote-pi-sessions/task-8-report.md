@@ -66,3 +66,20 @@
 
 ### Remaining concerns
 - None identified for this fix round. Component harness directly verifies rendered recovery notices and bulk action routing; SSE cursor/replay/reset/heartbeat and isolated 503 behavior are exercised against the TLS backend fixture.
+
+## Fix round 5 (final verification)
+
+### Exact changes
+- Replaced the component harness's synthetic remote backend/state mutations with a real `createRemoteBackend` connected to the harness's mTLS HTTPS fixture. The `DashboardComponent` now receives actual backend rows/transitions for this coverage.
+- Exercised component-rendered SSE state through the real backend refresh path: a heartbeat while cursor `c1` is applied keeps the row fresh and renders the `c1` snapshot; transport loss renders stale; reconnect applies replay cursor `c2`; a reset snapshot applies cursor `c3` and clears stale.
+- Exercised unresolved notices through component calls to the real remote service: actual socket failure yields `outcome_unknown`, backend `needs_answer` rejection yields `needs_answer`, refresh performs operation receipt lookup and yields `queued`, and a later refresh seeing a new generation invalidates both operations to `recovery_required`. Assertions verify notice values, rendered frames, receipt lookup count, and observed generation.
+- For remote-only bulk completion and deletion, captured local row and local-call-count snapshots before and after and asserted equality. Mixed-collision completion/deletion confirm and invoke local bulk APIs only with the colliding local ID; separate local-only deletion still invokes and updates the local row.
+- Kept the independent client-level SSE test's post-`c1` heartbeat cursor assertion immediate, and held the isolated 503 event request until asserting the newly-listed session was fresh before observing stale.
+
+### Commands and outputs
+- `node --test test/dashboard-remote.test.mjs test/remote-transport.integration.test.mjs test/remote-progress.integration.test.mjs && npm run typecheck` — PASS. TAP: 20 tests, 20 passed, 0 failed; `tsc --noEmit` passed.
+- `git diff --check` — PASS.
+- The two previous full `npm run verify` attempts exceeded command/time limits; neither was a clean pass. Per task instruction, no further full verify was run.
+
+### Remaining concerns
+- The full verification gate remains unverified because both previous full-verify attempts exceeded limits. Focused tests and typecheck passed.
