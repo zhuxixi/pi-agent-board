@@ -40,6 +40,12 @@ export function runRemoteApi({
 			root, service, store, receipts, registry, workerId, now: clock, executorStore, generation: activeGeneration,
 		});
 		const admission = createAdmissionService({ store, executor, now: clock });
+		const executorRecovery = executor.recoverOperations.bind(executor);
+		const recover = async (options) => {
+			const blockedSessions = await admission.recoverArchives();
+			await executorRecovery({ ...options, skipSessions: blockedSessions });
+		};
+		const coordinatedExecutor = { ...executor, recoverOperations: recover };
 		// R13: progress methods come only from the executor's queue log. All
 		// receipt, reservation, and grant methods remain those of the API ledger.
 		const composedStore = {
@@ -47,11 +53,13 @@ export function runRemoteApi({
 			getSessionSnapshot: executorStore.getSessionSnapshot,
 			readEventsAfter: executorStore.readEventsAfter,
 		};
-		const api = createRemoteApi({ store: composedStore, executor, admission, registry, authorizer, tls, clock, workerId, root });
+		const api = createRemoteApi({ store: composedStore, executor: coordinatedExecutor, admission, recover, registry, authorizer, tls, clock, workerId, root });
 		return {
 			...api,
-			executor,
+			executor: coordinatedExecutor,
+			executorAdapter: executor,
 			admission,
+			recover,
 			authorizer,
 			store,
 			executorStore,

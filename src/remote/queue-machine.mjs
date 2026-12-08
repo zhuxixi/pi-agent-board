@@ -90,6 +90,9 @@ export function reduceQueue(queue, event) {
 		case "result":
 			return updateEntry(queue, event.operation, (entry) => entry.state === "claimed"
 				? { ...entry, state: event.state, code: event.code } : entry);
+		case "cancel_undispatched":
+			return updateEntry(queue, event.operation, (entry) => entry.state === "queued"
+				? { ...entry, state: "cancelled", code: "session_archiving" } : entry);
 		case "observation":
 			return observe(queue, event.observation);
 		case "host_lost":

@@ -16,12 +16,13 @@ const POLL_MS = 50;
 const HEARTBEAT_MS = 15_000;
 
 /** HTTPS/mTLS transport for protocol v1. WebSocket upgrades go to the attach relay. */
-export function createRemoteApi({ store, executor, admission = null, registry, authorizer, tls, clock = Date.now, workerId = null, root = process.cwd(), attachRelay = null }) {
+export function createRemoteApi({ store, executor, admission = null, recover = null, registry, authorizer, tls, clock = Date.now, workerId = null, root = process.cwd(), attachRelay = null }) {
 	if (!store || !executor || !registry || !authorizer || !tls) throw new TypeError("Remote API dependencies are required");
 	admission ??= executor.prepareArchive ? createAdmissionService({ store, executor, now: clock }) : null;
 	if (store.getSessionSnapshot === undefined || store.readEventsAfter === undefined) {
 		throw new TypeError("The composed store must expose the executor progress log");
 	}
+	const recoveryReady = Promise.resolve().then(() => recover?.());
 	const sockets = new Set();
 	const authenticatedSockets = new Map();
 	const streams = new Set();
@@ -45,7 +46,7 @@ export function createRemoteApi({ store, executor, admission = null, registry, a
 	const relay = attachRelay ?? (executor.resolveAttachTarget ? createAttachRelay({ authorizer, executor }) : null);
 	const relayUpgrade = (req, socket, head) => {
 		if (ATTACH_UPGRADE_PATH.test(req.url ?? "")) {
-			Promise.resolve().then(() => relay.handleUpgrade(req, socket, head)).catch(() => socket.destroy());
+			recoveryReady.then(() => relay.handleUpgrade(req, socket, head)).catch(() => socket.destroy());
 		} else socket.destroy();
 	};
 	if (relay) server.on("upgrade", relayUpgrade);
@@ -78,6 +79,7 @@ export function createRemoteApi({ store, executor, admission = null, registry, a
 	}) ?? (() => {});
 
 	async function handle(req, res) {
+		await recoveryReady;
 		res.setHeader("content-security-policy", "default-src 'none'");
 		res.setHeader("x-content-type-options", "nosniff");
 		const certificateFingerprint = peerFingerprint(req.socket);
@@ -156,7 +158,7 @@ export function createRemoteApi({ store, executor, admission = null, registry, a
 			now: clock(),
 			reservation: { workspaceId: request.target, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters },
 		});
-		await executor.recoverOperations({ resolveUnknown: admitted.receipt.sessionId });
+		await (recover ?? executor.recoverOperations.bind(executor))({ resolveUnknown: admitted.receipt.sessionId });
 		const receipt = store.getOperation(admitted.receipt) ?? admitted.receipt;
 		return sendJson(res, 202, publicReceipt(receipt));
 	}
@@ -407,7 +409,7 @@ export function createRemoteApi({ store, executor, admission = null, registry, a
 		await new Promise((resolve) => server.close(resolve));
 	}
 
-	return { server, close, attachRelay: relay };
+	return { server, close, attachRelay: relay, recoveryReady };
 }
 
 function publicSession(session) {

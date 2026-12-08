@@ -214,12 +214,17 @@ export function createExecutorAdapter({
 		for (const entry of queue.entries) {
 			const operation = store.getOperation(entry);
 			if (!operation) throw problem("recovery_required");
-			if (operation.state !== entry.state) store.setOperationState(entry, { state: entry.state }, now());
+			if (operation.state === "cancelled" && entry.state === "queued") {
+				queue = changeQueue(queue, { type: "cancel_undispatched", operation: entry });
+				continue;
+			}
+			if (operation.state !== entry.state && operation.state !== "cancelled") store.setOperationState(entry, { state: entry.state }, now());
 		}
+		return queue;
 	}
 
 	function collectOperations(queue) {
-		mirrorReceipts(queue);
+		queue = mirrorReceipts(queue);
 		for (const operation of store.listUnsettledOperations()) {
 			if (operation.generation !== generation || operation.sessionId !== queue.sessionId) continue;
 			if (!["create", "follow_up", "stop"].includes(operation.kind)) continue;
@@ -327,14 +332,17 @@ export function createExecutorAdapter({
 			});
 			if (!queue.archiveFence) {
 				const eligible = archiveAdmission(queue, receipt.payload.discardQueued === true, hostedBusy);
-				const sameCancelled = (eligible.cancelled ?? []).length === cancelled.length
-					&& cancelled.every((item) => eligible.cancelled?.some((candidate) => sameOperation(item, candidate)));
+				const admittedCancelled = cancelled ?? [];
+				const admittedQueued = queue.entries.filter((entry) => entry.kind === "follow_up" && entry.state === "queued");
+				const sameCancelled = (eligible.cancelled ?? []).every((candidate) => admittedCancelled.some((item) => sameOperation(item, candidate)))
+					&& admittedCancelled.every((item) => queue.entries.some((entry) => sameOperation(entry, item)
+						&& (entry.state === "cancelled" || admittedQueued.some((candidate) => sameOperation(candidate, item)))));
 				if (eligible.code || !sameCancelled || queue.hostInstanceId !== hostInstanceId) {
 					appendDiagnosticOnce(root, sessionId, { level: "warn", code: "archive_admission_retry", message: "Archive admission changed before executor fencing", details: { requestId } }, { match: ["requestId"] });
 					return { retry: true };
 				}
 				const fence = { sessionId, generation: receipt.generation, principalId: receipt.principalId, requestId, hostInstanceId };
-				queue = changeQueue(queue, { type: "archive_fence", fence, cancelled });
+				queue = changeQueue(queue, { type: "archive_fence", fence, cancelled: admittedCancelled });
 			}
 			if (!sameOperation(queue.archiveFence, receipt) || queue.archiveFence.hostInstanceId !== hostInstanceId) throw problem("recovery_required");
 			publishArchiveTransition(receipt, queue, "archiving");
@@ -440,8 +448,9 @@ export function createExecutorAdapter({
 		}
 	}
 
-	async function recoverOperations({ resolveUnknown } = {}) {
+	async function recoverOperations({ resolveUnknown, skipSessions = [] } = {}) {
 		requireStores();
+		const excluded = new Set(skipSessions);
 		const sessions = new Set(store.listUnsettledOperations().filter((operation) => operation.generation === generation)
 			.map(({ sessionId }) => sessionId).filter(Boolean));
 		for (const sessionId of readRoster(root).views) {
@@ -449,6 +458,7 @@ export function createExecutorAdapter({
 		}
 		if (resolveUnknown) sessions.add(resolveUnknown);
 		for (const sessionId of sessions) {
+			if (excluded.has(sessionId)) continue;
 			await withQueueLock(sessionId, async () => {
 				const current = readQueue(sessionId);
 				if (current.archiveFence) return;

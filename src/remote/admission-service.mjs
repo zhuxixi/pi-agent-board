@@ -44,7 +44,7 @@ export function createAdmissionService({ store, executor, now = Date.now }) {
 		const evidence = await executor.archiveEvidence({ requestId: receipt.requestId, sessionId: receipt.sessionId });
 		if (!evidence?.fence) {
 			const prepared = await executor.prepareArchive({ sessionId: receipt.sessionId, discardQueued: receipt.payload.discardQueued === true });
-			const begun = await executor.beginArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation, cancelled: prepared.cancelled, hostInstanceId: prepared.hostInstanceId });
+			const begun = await executor.beginArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation, cancelled: cancelled ?? [], hostInstanceId: hostInstanceId ?? prepared?.hostInstanceId });
 			if (begun?.retry) throw new ApiProblem(409, "recovery_required", "recovery_required");
 			return completeIfVerified(receipt, begun);
 		}
@@ -63,11 +63,19 @@ export function createAdmissionService({ store, executor, now = Date.now }) {
 
 	async function recoverArchives() {
 		const operations = store.listUnsettledOperations().filter((operation) => operation.kind === "archive");
-		for (const receipt of operations) await reconcile(receipt);
+		const blockedSessions = operations.map(({ sessionId }) => sessionId);
+		for (const receipt of operations) {
+			try {
+				await reconcile(receipt);
+			} catch (error) {
+				if (error?.code !== "recovery_required" && error?.code !== "session_busy") throw error;
+			}
+		}
 		for (const receipt of store.listTerminalArchiveSessionIds(store.getGeneration())
 			.map((sessionId) => store.getSessionArchive(sessionId)?.receipt).filter(Boolean)) {
 			executor.publishArchiveTerminal?.(receipt);
 		}
+		return blockedSessions;
 	}
 
 	return { archive, recoverArchives };

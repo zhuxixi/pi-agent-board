@@ -416,6 +416,7 @@ function queueFixture(t, { socket = false, launchHost, maxWriters } = {}) {
 		const admission = createAdmissionService({ store: options.store ?? f.store, executor, now: () => 42 });
 		return {
 			...executor,
+			executorAdapter: executor,
 			archiveSession: (input) => admission.archive({ generation: "g1", principalId: "operator", ...input }),
 			async recoverOperations(input) {
 				await executor.recoverOperations(input);
@@ -916,6 +917,34 @@ test("A09: archive serializes with a claimed handoff and rejects delayed work af
 	assert.equal(f.launches.length, 1);
 });
 
+test("A09: production recovery fences cancelled queued prompts before executor dispatch", async (t) => {
+	const f = archiveFixture(t);
+	const worker = await f.bootstrap();
+	const { sessionId } = f.req.input;
+	f.start("first prompt");
+	f.settle();
+	const queued = {
+		generation: "g1", principalId: "operator", requestId: randomUUID(), kind: "follow_up",
+		target: sessionId, payload: { prompt: "must remain cancelled" }, sessionId, runId: randomUUID(), now: 43,
+	};
+	f.store.admitOperation(queued);
+	const { tls } = remoteTlsCertificates(t, []);
+	const api = runRemoteApi({ root: f.root, workerId: "worker-a", registry: f.registry, tls,
+		store: f.store, receipts: f.receipts, service: f.service, executor: worker.executorAdapter, executorStore: f.executorStore });
+	t.after(() => api.close());
+	const archive = { generation: "g1", principalId: "operator", requestId: randomUUID(), sessionId, discardQueued: true };
+	const crashed = f.adapter({ hooks: { afterApiCommit() { throw new Error("crash after archive admission"); } } });
+	const crashedAdmission = createAdmissionService({ store: f.store, executor: crashed, now: () => 44 });
+	await assert.rejects(crashedAdmission.archive(archive), /crash after archive admission/);
+	assert.equal(f.receipt(queued).state, "cancelled");
+	const promptsBeforeRecovery = f.context.prompts.map(({ text }) => text);
+	await api.recover();
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), promptsBeforeRecovery);
+	assert.equal(f.receipt(queued).state, "cancelled");
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
+	assert.ok(f.store.getCheckoutReservation(sessionId));
+});
+
 test("A09: archive ledger transitions are atomic and missed executor publications recover once", async (t) => {
 	const f = archiveFixture(t);
 	const { sessionId } = f.req.input;
@@ -1090,7 +1119,7 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
 	const options = { root: f.root, registry: f.registry, workerId: "worker-a", store: f.store, receipts: f.receipts, service: f.service, tls };
 	assert.throws(() => runRemoteApi(options), /existing executorStore/);
-	const api = runRemoteApi({ ...options, executor: worker, executorStore: f.executorStore });
+	const api = runRemoteApi({ ...options, executor: worker.executorAdapter, executorStore: f.executorStore });
 	t.after(() => api.close());
 	api.authorizer.grant({ certificateFingerprint: operator.fingerprint, principalId: "operator", workspaceIds: ["demo"] });
 	api.server.listen(0, "127.0.0.1");
@@ -1189,7 +1218,7 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 
 	const [{ runner, child }] = f.processes;
 	await Promise.all([terminateArchiveProcess(runner), terminateArchiveProcess(child)]);
-	await api.executor.recoverOperations();
+	await api.recover();
 	assert.equal(f.store.getCheckoutReservation(sessionId), null);
 	await expectAttachRefused();
 	assert.equal(hostConnections, beforeArchive);
