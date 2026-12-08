@@ -1289,13 +1289,15 @@ export class DashboardComponent implements Component {
 		const rows = this.selectedBatchRows();
 		if (rows.length === 0) return this.notice("Select one or more Done sessions first", "warn");
 		if (rows.some((row) => rowState(row) !== "completed")) return this.notice("Only Done sessions can be batch deleted", "warn");
-		if (rows.some((row) => row.meta.remote)) return this.notice("Remote sessions are excluded from local bulk actions", "warn");
+		const localRows = rows.filter((row) => !row.meta.remote);
+		if (localRows.length !== rows.length) this.notice("Remote sessions are excluded from local bulk actions", "warn");
+		if (localRows.length === 0) return;
 		this.pending = {
-			prompt: `Delete ${rows.length} done session${rows.length === 1 ? "" : "s"}? Session files are preserved. (y/N)`,
+			prompt: `Delete ${localRows.length} done session${localRows.length === 1 ? "" : "s"}?${localRows.length !== rows.length ? ` ${rows.length - localRows.length} remote will be excluded.` : ""} Session files are preserved. (y/N)`,
 			returnMode: "select",
 			onYes: () => {
 				// archiveMany is async (coordinator-routed, issue #91).
-				void Promise.resolve(this.deps.service.archiveMany?.(rows.map((row) => row.meta.id)) ?? { ok: true, archived: 0, skipped: rows.length }).then((res) => {
+				void Promise.resolve(this.deps.service.archiveMany?.(localRows.map((row) => row.meta.id)) ?? { ok: true, archived: 0, skipped: localRows.length }).then((res) => {
 					if (!res.ok) this.notice("Delete failed", "error");
 					else this.notice(`Deleted ${res.archived}${res.skipped ? ` · skipped ${res.skipped}` : ""}`, "info");
 					this.exitSelectionMode(true);

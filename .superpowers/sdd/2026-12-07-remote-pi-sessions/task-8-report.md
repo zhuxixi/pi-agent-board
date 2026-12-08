@@ -50,3 +50,19 @@
 - `node --test test/dashboard-remote.test.mjs test/remote-transport.integration.test.mjs test/remote-progress.integration.test.mjs && npm run typecheck` — PASS, 19 tests passed (7 focused + 12 existing transport/progress), typecheck passed.
 - `node --test test/dashboard-render.test.mjs test/dashboard-navigation.test.mjs test/dashboard-tui-modes.test.mjs test/dashboard-selection.test.mjs` — PASS, 11 tests passed.
 - `git diff --check` — PASS.
+
+## Fix round 4 (verification gaps)
+
+### Exact changes
+- Reworked client SSE verification so `c1` is applied first, a heartbeat is then sent on that already-open stream, and the cache cursor is checked immediately to remain `c1`. Replay from `c1` and reset from `c2` remain covered.
+- Split the 503 case into its own fresh session. The server returns a successful session listing and a 503 on its first SSE request; the test observes `stale` without destroying a previously-open server response or stream.
+- Expanded the real `DashboardComponent` harness to render unresolved-operation notices for `outcome_unknown` (transport failure), `needs_answer` (deterministic protocol rejection), `queued` (reconnect lookup), and `recovery_required` (generation invalidation), and assert each rendered label after component calls/state transitions.
+- Extended bulk-action assertions across remote-only, mixed colliding local/remote IDs, and local-only selections. Mixed completion invokes `markCompletedMany` only for the local ID and the local row transitions to completed. Remote-only completion/deletion do not invoke local mutations. Mixed deletion now confirms and invokes `archiveMany` with the local ID only; local-only deletion separately confirms invocation and local archive state. `DashboardComponent.confirmDeleteSelection()` filters remote rows before calling local `archiveMany`, matching existing bulk-completion handling.
+
+### Commands and outputs
+- `node --test test/dashboard-remote.test.mjs test/remote-transport.integration.test.mjs test/remote-progress.integration.test.mjs && npm run typecheck` — PASS, 20 tests passed (8 dashboard-remote, 12 transport/progress), typecheck passed.
+- `node --test test/dashboard-render.test.mjs test/dashboard-navigation.test.mjs test/dashboard-tui-modes.test.mjs test/dashboard-selection.test.mjs` — PASS, 11 tests passed.
+- `git diff --check` — PASS after final whitespace cleanup.
+
+### Remaining concerns
+- None identified for this fix round. Component harness directly verifies rendered recovery notices and bulk action routing; SSE cursor/replay/reset/heartbeat and isolated 503 behavior are exercised against the TLS backend fixture.
