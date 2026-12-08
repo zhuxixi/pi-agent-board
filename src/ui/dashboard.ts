@@ -123,7 +123,7 @@ interface LaunchState {
 
 export interface DashboardDeps {
 	service: Service;
-	remoteBackend?: Pick<Service, "rows" | "dispatch" | "reply" | "stop" | "archive"> & { workspaces?: () => Promise<unknown[]>; attachTarget?: (id: string) => Promise<unknown> };
+	remoteBackend?: Pick<Service, "rows" | "dispatch" | "reply" | "stop" | "archive"> & { workspaces?: () => Promise<unknown[]>; attachTarget?: (id: string) => Promise<unknown>; unresolvedOperations?: () => Array<{ requestId: string; notice?: string; sessionId?: string | null }> };
 	root: string;
 	defaultCwd: string;
 	availableModels: LaunchModel[];
@@ -1180,7 +1180,9 @@ export class DashboardComponent implements Component {
 	private confirmDoneSelection(): void {
 		const rows = this.selectedBatchRows();
 		if (rows.length === 0) return this.notice("Select one or more sessions first", "warn");
-		const doneIds = rows.filter((row) => !isAgentBusy(row) && row.state?.semanticState !== "completed").map((row) => row.meta.id);
+		const localRows = rows.filter((row) => !row.meta.remote);
+		if (localRows.length !== rows.length) this.notice("Remote sessions are excluded from local bulk actions", "warn");
+		const doneIds = localRows.filter((row) => !isAgentBusy(row) && row.state?.semanticState !== "completed").map((row) => row.meta.id);
 		const skipped = rows.length - doneIds.length;
 		if (doneIds.length === 0) return this.notice("No inactive sessions in the selection can be moved to Done", "warn");
 		this.pending = {
@@ -1286,6 +1288,7 @@ export class DashboardComponent implements Component {
 		const rows = this.selectedBatchRows();
 		if (rows.length === 0) return this.notice("Select one or more Done sessions first", "warn");
 		if (rows.some((row) => rowState(row) !== "completed")) return this.notice("Only Done sessions can be batch deleted", "warn");
+		if (rows.some((row) => row.meta.remote)) return this.notice("Remote sessions are excluded from local bulk actions", "warn");
 		this.pending = {
 			prompt: `Delete ${rows.length} done session${rows.length === 1 ? "" : "s"}? Session files are preserved. (y/N)`,
 			returnMode: "select",
@@ -1524,6 +1527,8 @@ export class DashboardComponent implements Component {
 		}
 		const notice = this.currentInputNotice();
 		if (notice) lines.push(clip(t.fg(notice.color, `ⓘ ${notice.text}`), width));
+		const unresolved = this.deps.remoteBackend?.unresolvedOperations?.() ?? [];
+		if (unresolved.length) lines.push(clip(t.fg("warning", `Remote operations unresolved: ${unresolved.map((item) => item.notice ?? "outcome_unknown").join(", ")}`), width));
 		lines.push(t.fg(modeColor, "─".repeat(width)));
 		return lines;
 	}
@@ -1666,7 +1671,7 @@ export class DashboardComponent implements Component {
 		const marker = stageFg(rv.state, selected ? `›${glyph}` : ` ${glyph}`);
 		const statusBadges = `${rv.reviewReady ? "✓ " : ""}${rv.diagnosticStalled ? "⏳ " : ""}${rv.connectivityStale ? "◌ stale " : ""}${rv.staleHost ? "⌁ " : ""}${rv.evidenceErrorCount || rv.diagnosticErrorCount ? "! " : ""}${rv.followUpCount ? `q${rv.followUpCount} ` : ""}${rv.steeringState && rv.steeringState !== "none" ? "π " : ""}`;
 		const refsBadge = rv.refsBadge ? (rv.refsLowConfidence ? t.fg("dim", rv.refsBadge) : rv.refsBadge) : "";
-		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.id) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.worktree ? "⌥ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
+		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.rowKey) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.worktree ? "⌥ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
 		const ageRaw = ` ${rv.age}`;
 		const nameW = clamp(Math.floor(contentWidth * 0.34), 18, 30);
 		const folderW = opts.showFolder !== false ? (contentWidth >= 72 ? clamp(Math.floor(contentWidth * 0.16), 10, 22) : contentWidth >= 56 ? 10 : 0) : 0;

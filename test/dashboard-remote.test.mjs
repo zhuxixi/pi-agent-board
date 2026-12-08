@@ -4,69 +4,28 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createRemoteBackend } from "../src/remote/client-backend.mjs";
 import { groupRowsByFolder } from "../src/core/rows.mjs";
 
+const harness = fileURLToPath(new URL("../test-support/dashboard-remote-harness.ts", import.meta.url));
 async function fakeRemote(t, handler) {
-	const dir = mkdtempSync(join(tmpdir(), "remote-client-"));
-	const run = (...args) => execFileSync("openssl", args, { stdio: ["ignore", "ignore", "pipe"] });
-	run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Test CA", "-keyout", join(dir,"ca.key"), "-out", join(dir,"ca.pem"));
-	run("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", join(dir,"server.key"), "-out", join(dir,"server.csr"));
-	writeFileSync(join(dir,"ext"), "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n");
-	run("x509", "-req", "-in", join(dir,"server.csr"), "-CA", join(dir,"ca.pem"), "-CAkey", join(dir,"ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir,"ext"), "-out", join(dir,"server.pem"));
-	run("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=client", "-keyout", join(dir,"client.key"), "-out", join(dir,"client.csr"));
-	writeFileSync(join(dir,"cext"), "extendedKeyUsage=clientAuth\n");
-	run("x509", "-req", "-in", join(dir,"client.csr"), "-CA", join(dir,"ca.pem"), "-CAkey", join(dir,"ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir,"cext"), "-out", join(dir,"client.pem"));
-	const server = https.createServer({ key: readFileSync(join(dir,"server.key")), cert: readFileSync(join(dir,"server.pem")), ca: readFileSync(join(dir,"ca.pem")), requestCert:true, rejectUnauthorized:true }, handler);
-	await new Promise((resolve) => server.listen(0,"127.0.0.1",resolve));
-	const addr=server.address(); const cacheDir=join(dir,"cache");
-	const backend=createRemoteBackend({baseUrl:`https://127.0.0.1:${addr.port}`,certificate:{cert:readFileSync(join(dir,"client.pem")),key:readFileSync(join(dir,"client.key"))},ca:readFileSync(join(dir,"ca.pem")),cacheDir});
-	t.after(async()=>{await backend.close(); await new Promise(resolve=>server.close(resolve)); rmSync(dir,{recursive:true,force:true});});
-	return {backend,cacheDir,server};
+	const dir=mkdtempSync(join(tmpdir(),"remote-client-")); const run=(...args)=>execFileSync("openssl",args,{stdio:["ignore","ignore","pipe"]});
+	run("req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=Test CA","-keyout",join(dir,"ca.key"),"-out",join(dir,"ca.pem"));
+	run("req","-newkey","rsa:2048","-nodes","-subj","/CN=localhost","-keyout",join(dir,"server.key"),"-out",join(dir,"server.csr"));
+	writeFileSync(join(dir,"ext"),"subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n");
+	run("x509","-req","-in",join(dir,"server.csr"),"-CA",join(dir,"ca.pem"),"-CAkey",join(dir,"ca.key"),"-CAcreateserial","-days","1","-extfile",join(dir,"ext"),"-out",join(dir,"server.pem"));
+	run("req","-newkey","rsa:2048","-nodes","-subj","/CN=client","-keyout",join(dir,"client.key"),"-out",join(dir,"client.csr"));
+	writeFileSync(join(dir,"cext"),"extendedKeyUsage=clientAuth\n");run("x509","-req","-in",join(dir,"client.csr"),"-CA",join(dir,"ca.pem"),"-CAkey",join(dir,"ca.key"),"-CAcreateserial","-days","1","-extfile",join(dir,"cext"),"-out",join(dir,"client.pem"));
+	const server=https.createServer({key:readFileSync(join(dir,"server.key")),cert:readFileSync(join(dir,"server.pem")),ca:readFileSync(join(dir,"ca.pem")),requestCert:true,rejectUnauthorized:true},handler); await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+	const cacheDir=join(dir,"cache"),port=server.address().port;const backend=createRemoteBackend({baseUrl:`https://127.0.0.1:${port}`,certificate:{cert:readFileSync(join(dir,"client.pem")),key:readFileSync(join(dir,"client.key"))},ca:readFileSync(join(dir,"ca.pem")),cacheDir});
+	t.after(async()=>{await backend.close();await new Promise(resolve=>server.close(resolve));rmSync(dir,{recursive:true,force:true});});return{backend,cacheDir,server};
 }
-
-test("remote rows group by workspace without disturbing local folders", () => {
-	const rows = ["a", "b", "c"].map((id) => ({ meta:{id,name:id,cwd:"/work",repoCwd:"/work",remote:{workerId:"worker",workspaceId:"pilot"},createdAt:1},state:{semanticState:"working",summary:`preview ${id}`},alive:true,hostAlive:true }));
-	const groups=groupRowsByFolder(rows,Date.now()); assert.equal(groups.reduce((sum,g)=>sum+g.rowCount,0),3); assert.equal(groups.flatMap(g=>g.folders).length,1);
-});
-
-test("client subscribes and persists SSE snapshots/cursors, accepts reset snapshot, and marks stream disconnect stale", async (t) => {
-	let requests=[]; let stream; let serverRequest;
-	const f=await fakeRemote(t,(req,res)=>{
-		requests.push(req.url);
-		if(req.url.startsWith("/v1/sessions/s1/events")) serverRequest=req;
-		if(req.url==="/v1/workspaces") return json(res,{workerId:"worker",generation:"g1",workspaces:[{workspaceId:"ws",displayName:"Workspace"}]});
-		if(req.url==="/v1/workspaces/ws/sessions") return json(res,{sessions:[{sessionId:"s1",workspaceId:"ws",name:"Remote",state:"working",latestAssistantPreview:"discovered"}]});
-		if(req.url.startsWith("/v1/sessions/s1/events")) { stream=res; res.writeHead(200,{"content-type":"text/event-stream"}); res.write('event: snapshot\ndata: {"sessionId":"s1","cursor":"c1","snapshot":{"sessionId":"s1","workspaceId":"ws","name":"Remote","state":"working","latestAssistantPreview":"SSE preview","toolActivity":"tool"}}\n\n'); return; }
-		res.writeHead(404);res.end();
-	});
-	await f.backend.refresh(); for(let i=0;i<30;i++){await sleep(30); try {if(JSON.parse(readFileSync(join(f.cacheDir,"sessions.json"),"utf8")).s1.cursor==="c1") break;}catch{}}
-	let row=f.backend.rows()[0]; assert.equal(row.state.summary,"SSE preview"); assert.equal(row.state.toolActivity,"tool");
-	let cache=JSON.parse(readFileSync(join(f.cacheDir,"sessions.json"),"utf8")); assert.equal(cache.s1.cursor,"c1");
-	f.server.closeAllConnections(); let sawStale=false; for(let i=0;i<50;i++){await sleep(2); const cached=JSON.parse(readFileSync(join(f.cacheDir,"sessions.json"),"utf8")); if(cached.s1.stale){sawStale=true;break;}}
-	assert.equal(sawStale,true, "transport disconnect marks last snapshot stale");
-	for(let i=0;i<60 && requests.filter(path=>path.includes("/events")).length<2;i++) await sleep(20);
-	assert.ok(requests.filter(path=>path.includes("/events")).length>=2, "client reconnects after transport loss");
-});
-
-test("confirmed mutation receipt clears prompt from memory and cache; stop uses nested run ID and attach metadata is returned", async(t)=>{
-	let mutationBody; let operations=[];
-	const f=await fakeRemote(t,(req,res)=>{
-		if(req.url==="/v1/workspaces") return json(res,{workerId:"w",generation:"g1",workspaces:[{workspaceId:"ws"}]});
-		if(req.url==="/v1/workspaces/ws/sessions") return json(res,{sessions:[{sessionId:"s1",workspaceId:"ws",name:"S",state:{semanticState:"working",currentRunId:"run-7"}}]});
-		if(req.url==="/v1/sessions/s1") return json(res,{session:{sessionId:"s1",workspaceId:"ws"}});
-		if(req.method==="POST") { operations.push(req.url); let body=""; req.on("data",c=>body+=c); req.on("end",()=>{ mutationBody=JSON.parse(body); json(res,{state:"observed",requestId:req.headers["idempotency-key"]}); }); return; }
-		if(req.url.includes("/events")){res.writeHead(200,{"content-type":"text/event-stream"});return;}
-		res.writeHead(404);res.end();
-	});
-	await f.backend.refresh(); const reply=await f.backend.reply("s1","secret prompt"); assert.equal(reply.sent,true);
-	assert.equal(f.backend.unresolvedOperations().length,0); assert.doesNotMatch(readFileSync(join(f.cacheDir,"mutations.json"),"utf8"),/secret prompt/);
-	assert.equal(mutationBody.prompt,"secret prompt");
-	const stop=await f.backend.stop("s1"); assert.equal(stop.sent,true); assert.deepEqual(mutationBody,{runId:"run-7"});
-	const target=await f.backend.attachTarget("s1"); assert.equal(target.workerId,"w");assert.equal(target.workspaceId,"ws");assert.match(target.url,/sessions\/s1\/attach$/);
-	assert.ok(operations.some(path=>path.endsWith("/stop")));
-});
-
-function json(res,value){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify(value));}
+test("remote workspace grouping",()=>{const rows=["a","b","c"].map(id=>({meta:{id,name:id,cwd:"/work",repoCwd:"/work",remote:{workerId:"worker",workspaceId:"pilot"},createdAt:1},state:{semanticState:"working",summary:`preview ${id}`},alive:true,hostAlive:true}));const groups=groupRowsByFolder(rows,Date.now());assert.equal(groups.reduce((sum,g)=>sum+g.rowCount,0),3);assert.equal(groups.flatMap(g=>g.folders).length,1);});
+test("SSE applies snapshot/replay cursor, ignores heartbeat cursor, recovers on reset, and stales disconnected rows",async t=>{let eventCount=0,requests=[];let serverRequest;const f=await fakeRemote(t,(req,res)=>{requests.push(req.url);if(req.url==="/v1/workspaces")return json(res,{workerId:"w",generation:"g1",workspaces:[{workspaceId:"ws"}]});if(req.url==="/v1/workspaces/ws/sessions")return json(res,{sessions:[{sessionId:"s1",workspaceId:"ws",name:"S",state:"working",latestAssistantPreview:"list"}]});if(req.url.startsWith("/v1/sessions/s1/events")){eventCount++;serverRequest=req;if(eventCount===2){res.writeHead(503);res.end();return;}res.writeHead(200,{"content-type":"text/event-stream"});if(eventCount===1)res.write(': heartbeat\n\nevent: snapshot\ndata: {"cursor":"c1","snapshot":{"sessionId":"s1","workspaceId":"ws","name":"S","state":"working","latestAssistantPreview":"initial"}}\n\n');else if(eventCount===2){}else if(eventCount===3)res.write('event: session_updated\ndata: {"cursor":"c2","snapshot":{"sessionId":"s1","workspaceId":"ws","name":"S","state":"working","latestAssistantPreview":"replayed"}}\n\n');else res.write('event: snapshot\ndata: {"cursor":"c3","snapshot":{"sessionId":"s1","workspaceId":"ws","name":"S","state":"working","latestAssistantPreview":"reset"}}\n\n');return;}res.writeHead(404);res.end();});await f.backend.refresh();await waitFor(()=>readCache(f.cacheDir).s1?.cursor==="c1");assert.equal(readCache(f.cacheDir).s1.cursor,"c1");serverRequest.destroy();await waitFor(()=>readCache(f.cacheDir).s1?.stale===true);await waitFor(()=>eventCount>=3);assert.ok(requests.some(path=>path.includes("after=c1")));await waitFor(()=>readCache(f.cacheDir).s1?.cursor==="c2");serverRequest.destroy();await waitFor(()=>eventCount>=4);assert.ok(requests.some(path=>path.includes("after=c2")));await waitFor(()=>readCache(f.cacheDir).s1?.cursor==="c3");assert.equal(readCache(f.cacheDir).s1.snapshot.latestAssistantPreview,"reset");});
+test("mutation receipt scrubs prompt durably, queue-only stop identity, archive and attach target",async t=>{let bodies=[];const f=await fakeRemote(t,(req,res)=>{if(req.url==="/v1/workspaces")return json(res,{workerId:"w",generation:"g1",workspaces:[{workspaceId:"ws"}]});if(req.url==="/v1/workspaces/ws/sessions")return json(res,{sessions:[{sessionId:"s1",workspaceId:"ws",name:"S",state:"working"}]});if(req.url==="/v1/sessions/s1")return json(res,{session:{sessionId:"s1",workspaceId:"ws"}});if(req.url.includes("/events")){res.writeHead(200,{"content-type":"text/event-stream"});res.write('event: snapshot\ndata: {"cursor":"q1","snapshot":{"sessionId":"s1","workspaceId":"ws","state":"working","queue":{"hostInstanceId":"host","entries":[{"kind":"create","state":"claimed","runId":"run-9","hostInstanceId":"host"}]}}}\n\n');return;}if(req.method==="POST"){let body="";req.on("data",c=>body+=c);req.on("end",()=>{bodies.push({path:req.url,body:JSON.parse(body)});json(res,{state:"observed"});});return;}res.writeHead(404);res.end();});await f.backend.refresh();await waitFor(()=>readCache(f.cacheDir).s1?.cursor==="q1");const reply=await f.backend.reply("s1","secret prompt");assert.equal(reply.sent,true);assert.doesNotMatch(readFileSync(join(f.cacheDir,"mutations.json"),"utf8"),/secret prompt/);const restored=createRemoteBackend({baseUrl:`https://127.0.0.1:${f.server.address().port}`,certificate:{cert:readFileSync(join(f.cacheDir,"../client.pem")),key:readFileSync(join(f.cacheDir,"../client.key"))},ca:readFileSync(join(f.cacheDir,"../ca.pem")),cacheDir:f.cacheDir});assert.equal(restored.unresolvedOperations().length,0);await restored.close();const stop=await f.backend.stop("s1");assert.equal(stop.sent,true);assert.deepEqual(bodies.find(item=>item.path.endsWith("/stop")).body,{runId:"run-9"});const archived=await f.backend.archive("s1");assert.equal(archived.ok,true);const target=await f.backend.attachTarget("s1");assert.equal(target.workerId,"w");assert.equal(target.workspaceId,"ws");});
+test("dashboard preserves colliding local and remote identity, excludes remote from local batch, and displays unresolved notice",async()=>{const out=execFileSync(process.execPath,["--experimental-transform-types",harness],{encoding:"utf8",timeout:30000});const result=JSON.parse(out);assert.ok(result.frame.some(line=>line.includes("Remote operations unresolved")&&line.includes("recovery_required")));assert.equal(result.selectionSurvived,true);assert.ok(result.rowKeys.includes("remote:worker:collision"));assert.ok(result.calls.includes("remote-reply"));assert.ok(result.calls.includes("done:collision"));assert.equal(result.calls.includes("remote-prewarm"),false);assert.equal(result.calls.includes("remote-archive"),false);assert.equal(result.calls.includes("archive"),false);});
+test("operation receipts preserve queued and non-success outcomes",async t=>{let ix=0;const states=["queued","needs_answer","recovery_required","outcome_unknown"];const f=await fakeRemote(t,(req,res)=>{if(req.url==="/v1/workspaces")return json(res,{workerId:"w",generation:"g1",workspaces:[]});if(req.method==="POST"){let body="";req.on("data",c=>body+=c);req.on("end",()=>json(res,{requestId:req.headers["idempotency-key"],state:states[ix++]}));return;}res.writeHead(404);res.end();});await f.backend.refresh();for(const [index,state] of states.entries()){const result=await f.backend.reply("s1","p");if(state==="queued") assert.equal(result.queued,true); else assert.equal(result.error,state);assert.equal(f.backend.unresolvedOperations().at(-1).notice,state);}await f.backend.close();});
+function json(res,value){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify(value));}function readCache(dir){return JSON.parse(readFileSync(join(dir,"sessions.json"),"utf8"));}async function waitFor(fn){for(let i=0;i<200;i++){if(fn())return;await sleep(10);}assert.fail("timed out waiting for remote client state");}

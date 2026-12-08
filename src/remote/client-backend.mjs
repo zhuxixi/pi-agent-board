@@ -60,7 +60,8 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 			workerId = result.workerId;
 			if (generation && generation !== result.generation) {
 				snapshots = {};
-				for (const mutation of mutations) mutation.notice = "recovery_required";
+				for (const mutation of mutations) { mutation.notice = "recovery_required"; mutation.payload = null; }
+				save();
 			}
 			generation = result.generation;
 			writeFileSync(join(cacheDir, "worker.json"), JSON.stringify({ generation, workerId }), { mode: 0o600 });
@@ -68,6 +69,8 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 			for (const mutation of [...mutations]) {
 				if (mutation.generation !== generation) {
 					mutation.notice = "recovery_required";
+					mutation.payload = null;
+					save();
 					continue;
 				}
 				try {
@@ -77,14 +80,10 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 						continue;
 					}
 					const receipt = await sendMutation(mutation);
-					if (receipt.state === "needs_answer") mutation.notice = "needs_answer";
-					else if (receipt.state === "recovery_required") mutation.notice = "recovery_required";
-					else if (receipt.state === "outcome_unknown") mutation.notice = "outcome_unknown";
-					else if (receipt.state === "queued" || receipt.state === "running") mutation.notice = "queued";
-					else if (["observed", "completed", "archived", "cancelled", "rejected"].includes(receipt.state)) mutations = mutations.filter((item) => item.requestId !== mutation.requestId);
-					mutation.payload = null;
+					applyReceipt(mutation, receipt);
 				} catch (error) {
 					mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" || !error.code ? "outcome_unknown" : "rejected";
+					save();
 				}
 			}
 			save();
@@ -119,7 +118,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 		const entry = snapshots[id];
 		let path = `/v1/sessions/${encodeURIComponent(id)}/events`;
 		if (entry?.cursor) path += `?after=${encodeURIComponent(entry.cursor)}`;
-		const req = https.get(new URL(path, url), { agent });
+		const req = https.get(new URL(path, url), { agent, headers: entry?.cursor ? { "Last-Event-ID": entry.cursor } : {} });
 		const stream = { req, response: null, buffer: "", closed: false, retryTimer: null, lost: false };
 		streams.set(id, stream);
 		const lost = () => {
@@ -135,7 +134,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 		req.on("response", (res) => {
 			stream.response = res;
 			res.socket?.once("close", lost);
-			if (res.statusCode !== 200) { closeStream(id); return; }
+			if (res.statusCode !== 200) { lost(); return; }
 			res.setEncoding("utf8");
 			res.on("aborted", lost);
 			res.on("end", lost);
@@ -188,11 +187,12 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 			save();
 			if (["outcome_unknown", "needs_answer", "recovery_required"].includes(receipt.state)) return { ok: false, error: receipt.state, receipt };
 		if (receipt.state === "queued" || receipt.state === "running") return { ok: true, queued: true, receipt };
-		if (receipt.state === "observed") return { ok: true, sent: true, receipt };
+		if (receipt.state === "observed") return kind === "archive" ? { ok: true, receipt } : { ok: true, sent: true, receipt };
 			if (kind === "create" && receipt.sessionId) return { ok: true, viewId: receipt.sessionId, receipt };
 			return { ok: true, receipt };
 		} catch (error) {
-			mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" ? "outcome_unknown" : "rejected";
+			mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" || !error.code ? "outcome_unknown" : "rejected";
+			if (error.code) mutation.payload = null;
 			save();
 			return { ok: false, error: mutation.notice };
 		}
@@ -206,7 +206,13 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 			return mutate("create", null, { workspaceId: opts.workspaceId, prompt: text });
 		},
 		reply: (id, text) => mutate("follow_up", id, { prompt: text }),
-		stop: (id) => mutate("stop", id, { runId: snapshots[id]?.snapshot?.currentRunId ?? snapshots[id]?.snapshot?.runId ?? snapshots[id]?.snapshot?.state?.currentRunId ?? snapshots[id]?.snapshot?.state?.runId }),
+		stop: (id) => {
+			const snapshot = snapshots[id]?.snapshot ?? {};
+			const queue = snapshot.queue ?? snapshot.state?.queue ?? {};
+			const active = (queue.entries ?? []).find((entry) => entry.kind !== "stop" && ["claimed", "submitted"].includes(entry.state) && entry.runId && entry.hostInstanceId);
+			const runId = snapshot.currentRunId ?? snapshot.runId ?? snapshot.state?.currentRunId ?? snapshot.state?.runId ?? active?.runId;
+			return mutate("stop", id, { runId });
+		},
 		archive: (id) => mutate("archive", id, {}),
 		attachTarget: async (id) => {
 			const target = await request("GET", `/v1/sessions/${encodeURIComponent(id)}`);
@@ -226,8 +232,8 @@ function toRow(snapshot = {}, workerId, stale, fallbackId) {
 	const stateName = ({ running: "working", active: "working", current: "idle", waiting: "needs_input", error: "failed", done: "completed" })[rawState] ?? rawState;
 	return {
 		meta: { id, name: snapshot.name ?? id, remote: { workerId, workspaceId: snapshot.workspaceId }, sessionFile: "", repoCwd: snapshot.workspaceId ?? "" },
-		state: { ...state, semanticState: stateName, summary: snapshot.latestAssistantPreview ?? state.summary ?? stateName ?? "", toolActivity: snapshot.toolActivity ?? state.toolActivity, currentRunId: snapshot.currentRunId ?? snapshot.runId ?? state.currentRunId ?? state.runId ?? null, lastAgentActivityAt: snapshot.updatedAt ?? null },
-		alive: snapshot.alive ?? ["running", "active", "queued"].includes(typeof snapshot.state === "string" ? snapshot.state : state.state),
+		state: projectState(snapshot, state, stateName),
+		alive: snapshot.alive ?? ["running", "active", "queued", "working"].includes(typeof snapshot.state === "string" ? snapshot.state : state.state),
 		hostAlive: snapshot.hostAlive ?? false,
 		hostActive: snapshot.hostAlive ?? false,
 		hostReady: snapshot.hostAlive ?? false,
@@ -236,6 +242,18 @@ function toRow(snapshot = {}, workerId, stale, fallbackId) {
 		latestAssistantPreview: snapshot.latestAssistantPreview ?? "",
 		toolActivity: snapshot.toolActivity ?? null,
 	};
+}
+function projectState(snapshot, state, stateName) {
+	const queue = snapshot.queue ?? state.queue ?? {};
+	const entries = Array.isArray(queue.entries) ? queue.entries : [];
+	const active = entries.find((entry) => entry.kind !== "stop" && ["claimed", "submitted"].includes(entry.state));
+	const queued = entries.filter((entry) => entry.state === "queued");
+	const needsAnswer = queue.needsAnswer === true || queue.needsAnswerPrompt === true || (queue.dialogIds?.length ?? 0) > 0;
+	const semanticState = queue.recoveryRequired ? "failed" : needsAnswer ? "needs_input" : active ? "working" : queued.length ? "queued" : stateName;
+	const currentRunId = snapshot.currentRunId ?? snapshot.runId ?? state.currentRunId ?? state.runId ?? active?.runId ?? null;
+	const toolEvent = (queue.observations ?? []).findLast?.((event) => event.kind === "tool_execution_start");
+	const toolActivity = snapshot.toolActivity ?? state.toolActivity ?? active?.toolActivity ?? toolEvent?.payload?.toolName ?? null;
+	return { ...state, semanticState, summary: snapshot.latestAssistantPreview ?? state.summary ?? semanticState ?? "", toolActivity, queue, queuedFollowUpCount: queued.length, currentRunId, hostInstanceId: active?.hostInstanceId ?? queue.hostInstanceId ?? null, lastAgentActivityAt: snapshot.updatedAt ?? state.lastAgentActivityAt ?? null };
 }
 function rowToSnapshot(row) {
 	return { sessionId: row.meta.id, workspaceId: row.meta.remote?.workspaceId, name: row.meta.name, state: row.state, currentRunId: row.state?.currentRunId, alive: row.alive, hostAlive: row.hostAlive, latestAssistantPreview: row.latestAssistantPreview, toolActivity: row.toolActivity };
