@@ -61,7 +61,7 @@ interface ThemeLike {
 	strikethrough(text: string): string;
 }
 
-export type DashboardResult = { action: "exit" } | { action: "attach"; viewId: string; stopFirst: boolean; remote?: boolean };
+export type DashboardResult = { action: "exit" } | { action: "attach"; viewId: string; stopFirst: boolean; remote?: boolean; rowKey?: string };
 
 type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 type LaunchModel = {
@@ -1373,7 +1373,7 @@ export class DashboardComponent implements Component {
 	}
 
 	private requestAttach(row: Row): void {
-		const remote = Boolean(row.meta.remote);
+		const remote = row.meta.remote ? { remote: true, rowKey: rowKey(row) } : {};
 		// hostActive rows (starting/alive/stopping) attach directly — the async
 		// resolver owns the starting/stopping wait, so no interrupt confirm even
 		// when the row is busy (issue #70 A14).
@@ -1381,12 +1381,12 @@ export class DashboardComponent implements Component {
 		if (plan.plan === "confirm-stop-first") {
 			this.pending = {
 				prompt: `"${row.meta.name}" is running. Interrupt and attach? (y/N)`,
-				onYes: () => this.done({ action: "attach", viewId: row.meta.id, stopFirst: true, ...(remote && { remote: true }) }),
+				onYes: () => this.done({ action: "attach", viewId: row.meta.id, stopFirst: true, ...remote }),
 			};
 			this.mode = "confirm";
 			return;
 		}
-		this.done({ action: "attach", viewId: row.meta.id, stopFirst: false, ...(remote && { remote: true }) });
+		this.done({ action: "attach", viewId: row.meta.id, stopFirst: false, ...remote });
 	}
 
 	// ---- rendering ----------------------------------------------------------

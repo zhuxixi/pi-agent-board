@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import https from "node:https";
-import { createAttachRelay } from "./attach-relay.mjs";
+import { ATTACH_UPGRADE_PATH, createAttachRelay } from "./attach-relay.mjs";
 
 import { ApiProblem, errorBody, parseRequest, sanitizeTerminalText } from "./protocol.mjs";
 import { planWorktree } from "./workspace-registry.mjs";
@@ -14,7 +14,7 @@ const MAX_TRANSCRIPT_TEXT_BYTES = 16 * 1024;
 const POLL_MS = 50;
 const HEARTBEAT_MS = 15_000;
 
-/** HTTPS/mTLS transport for protocol v1. Attach is intentionally not routed here. */
+/** HTTPS/mTLS transport for protocol v1. WebSocket upgrades go to the attach relay. */
 export function createRemoteApi({ store, executor, registry, authorizer, tls, clock = Date.now, workerId = null, root = process.cwd(), attachRelay = null }) {
 	if (!store || !executor || !registry || !authorizer || !tls) throw new TypeError("Remote API dependencies are required");
 	if (store.getSessionSnapshot === undefined || store.readEventsAfter === undefined) {
@@ -40,7 +40,14 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 	server.headersTimeout = 10_000;
 	server.requestTimeout = 15_000;
 	server.timeout = 0;
-	const relay = attachRelay ?? (executor.resolveAttachTarget ? createAttachRelay({ server, authorizer, executor }) : null);
+	const relay = attachRelay ?? (executor.resolveAttachTarget ? createAttachRelay({ authorizer, executor }) : null);
+	const relayUpgrade = (req, socket, head) => {
+		if (ATTACH_UPGRADE_PATH.test(req.url ?? "")) {
+			Promise.resolve().then(() => relay.handleUpgrade(req, socket, head)).catch(() => socket.destroy());
+		} else socket.destroy();
+	};
+	if (relay) server.on("upgrade", relayUpgrade);
+	const removeAttachCloser = relay && executor.setAttachCloser?.((sessionId) => relay.closeSession(sessionId));
 	server.on("connection", (socket) => {
 		if (sockets.size >= MAX_CONNECTIONS) {
 			socket.destroy();
@@ -120,7 +127,10 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 			case "get_operation":
 				return operation(context, res);
 			case "attach":
-				throw new ApiProblem(501, "attach_unavailable", "attach_unavailable");
+				if (!relay) throw new ApiProblem(501, "attach_unavailable", "attach_unavailable");
+				findAuthorizedSession(context, false);
+				res.setHeader("upgrade", "websocket");
+				throw new ApiProblem(426, "upgrade_required", "upgrade_required");
 			default:
 				throw new ApiProblem(404, "unknown_route", "unknown_route");
 		}
@@ -164,7 +174,7 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 		else if (request.kind === "stop") receipt = await executor.requestStop(input);
 		else {
 			receipt = await executor.archiveSession(input);
-			if (receipt?.state === "archived") relay?.closeSession(session.sessionId);
+			if (!removeAttachCloser && ["archiving", "archived"].includes(receipt?.state)) relay?.closeSession(session.sessionId);
 		}
 		if (!receipt) throw new ApiProblem(500, "internal_error", "internal_error");
 		return sendJson(res, 202, publicReceipt(receipt));
@@ -386,6 +396,8 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 
 	async function close() {
 		unsubscribe();
+		removeAttachCloser?.();
+		if (relay) server.off("upgrade", relayUpgrade);
 		relay?.close();
 		for (const stream of [...streams]) closeStream(stream);
 		for (const socket of sockets) socket.destroy();

@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import { appendDiagnostic, appendDiagnosticOnce } from "../core/diagnostics.mjs";
 import { assistantText, truncate } from "../core/heuristics.mjs";
+import { probeHost } from "../core/host-probe.mjs";
 import { tryAcquireOwnedViewLock } from "../core/locks.mjs";
 import { hostPath, hostedControlEndpoint, metaPath, sessionFilePath, statePath } from "../core/paths.mjs";
 import { currentProcessIdentity, isAlive } from "../core/pid.mjs";
@@ -29,6 +30,11 @@ export function createExecutorAdapter({
 }) {
 	root = resolve(root);
 	const receiptFor = (requestId) => receipts.receiptFor(requestId);
+	let closeAttachChannel = null;
+	function setAttachCloser(closer) {
+		closeAttachChannel = closer;
+		return () => { if (closeAttachChannel === closer) closeAttachChannel = null; };
+	}
 
 	function matchingView({ sessionId, workspaceId, worktreePath }, includeArchived = false) {
 		const meta = readMeta(root, sessionId);
@@ -258,10 +264,10 @@ export function createExecutorAdapter({
 		return existing;
 	}
 
-	function archiveBlock(sessionId, queue = executorStore && readQueue(sessionId)) {
+	function archiveBlock(sessionId, queue) {
 		const archive = store.getSessionArchive(sessionId);
 		if (archive) return `session_${archive.receipt.state}`;
-		if (queue?.archiveFence) return "session_archiving";
+		if ((queue ?? (executorStore && readQueue(sessionId)))?.archiveFence) return "session_archiving";
 	}
 
 	async function admit(input, kind, payload) {
@@ -312,6 +318,7 @@ export function createExecutorAdapter({
 			const receipt = matchingOperation(candidate);
 			let archive = store.getSessionArchive(sessionId);
 			if (archive && !receipt) throw problem(`session_${archive.receipt.state}`);
+			let attachClosed = false;
 			if (!archive) {
 				let hostedBusy = false;
 				const queue = await reconcileQueue(collectOperations(readQueue(sessionId)), false, (hello) => {
@@ -322,17 +329,25 @@ export function createExecutorAdapter({
 				if (code) throw problem(code);
 				if (!queue.hostInstanceId) throw problem("recovery_required");
 				const admitted = store.admitArchive(candidate, { cancelled, hostInstanceId: queue.hostInstanceId });
+				attachClosed = await closeArchiveAttach(admitted);
 				await hooks.afterApiCommit?.(admitted);
 				archive = store.getSessionArchive(sessionId);
 			}
-			return reconcileArchive(archive);
+			return reconcileArchive(archive, { attachClosed });
 		});
 		const latest = result ?? matchingOperation(candidate);
 		if (!latest) throw problem("session_busy");
 		return latest;
 	}
 
-	async function reconcileArchive({ receipt, reservation, hostInstanceId, cancelled }) {
+	async function closeArchiveAttach({ sessionId, requestId }) {
+		if (!closeAttachChannel && !hooks.closeAttach) return false;
+		closeAttachChannel?.(sessionId);
+		await hooks.closeAttach?.({ sessionId, requestId, destination: "workspace_list" });
+		return true;
+	}
+
+	async function reconcileArchive({ receipt, reservation, hostInstanceId, cancelled }, { attachClosed = false } = {}) {
 		const { sessionId, generation, principalId, requestId } = receipt;
 		requireStores(generation);
 		const fence = { sessionId, generation, principalId, requestId, hostInstanceId };
@@ -347,8 +362,7 @@ export function createExecutorAdapter({
 			publishArchiveTransition(receipt, queue, "archived");
 			return receipt;
 		}
-		if (hooks.closeAttach && !queue.archiveAttachClosed) {
-			await hooks.closeAttach({ sessionId, requestId, destination: "workspace_list" });
+		if (!queue.archiveAttachClosed && (attachClosed || await closeArchiveAttach(receipt))) {
 			queue = changeQueue(queue, { type: "archive_attach_closed" });
 		}
 		if (!queue.archiveExit) {
@@ -656,27 +670,33 @@ export function createExecutorAdapter({
 			: { type: "expected_host_unverified", code: "host_unverified" });
 	}
 
+	function isArchivePending(sessionId) {
+		return Boolean(archiveBlock(sessionId));
+	}
+
 	function resolveAttachTargetSync(sessionId) {
 		const meta = readMeta(root, sessionId);
 		const host = readHost(root, sessionId);
-		if (!meta || meta.archived || meta.remote?.workerId !== workerId || !host || host.viewId !== sessionId || !host.instanceId || !hostIsLive(host)) return null;
+		if (!meta || meta.archived || meta.remote?.workerId !== workerId || !host || host.viewId !== sessionId || !host.instanceId || !host.socketPath || !hostIsLive(host) || isArchivePending(sessionId)) return null;
 		return { kind: "pty", socketPath: host.socketPath, instanceId: host.instanceId };
 	}
 
 	async function resolveAttachTarget(sessionId) {
-		const meta = readMeta(root, sessionId);
-		if (!meta || meta.archived || meta.remote?.workerId !== workerId) return { kind: "missing" };
+		const target = resolveAttachTargetSync(sessionId);
+		if (!target) return { kind: "missing" };
 		const host = readHost(root, sessionId);
-		if (!host || host.viewId !== sessionId || !host.instanceId || !hostIsLive(host)) return { kind: "pending", reason: "host unavailable" };
-		const verified = await verifyHost({ sessionId, hostInstanceId: host.instanceId });
-		const current = readHost(root, sessionId);
-		if (verified !== "ready" || current?.instanceId !== host.instanceId || current.socketPath !== host.socketPath) return { kind: "pending", reason: "host changed or unavailable" };
-		return { kind: "pty", socketPath: host.socketPath, instanceId: host.instanceId };
+		if (!host || !await verifyLiveIdentity(host)) return { kind: "missing" };
+		// A busy Pi can still take terminal input, including answers to questions.
+		const probe = await probeHost(target.socketPath, { expectedViewId: sessionId, expectedInstanceId: target.instanceId });
+		const current = resolveAttachTargetSync(sessionId);
+		if (!probe.ready || current?.instanceId !== target.instanceId || current.socketPath !== target.socketPath
+			|| !sameHostProcesses(readHost(root, sessionId), host)) return { kind: "missing" };
+		return target;
 	}
 
 	return {
 		ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop, archiveSession,
-		listSessions, readTranscript, recoverOperations, observations, hooks, resolveAttachTarget, resolveAttachTargetSync,
+		listSessions, readTranscript, recoverOperations, observations, hooks, resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};
 }
 

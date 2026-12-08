@@ -8,7 +8,8 @@ import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { requestDashboardRender } from "../core/dashboard-render.mjs";
-import { nextVisibleIdAfterRemoval } from "../core/rows.mjs";
+import { groupRowsByFolder, neighborAfterRemoval, nextVisibleIdAfterRemoval } from "../core/rows.mjs";
+import type { Row } from "../core/store.mjs";
 import { createService } from "../runtime/service.mjs";
 import { planAttachPrelude, planAttachResolved } from "./attach-decision.mjs";
 import { screenLogPath } from "../core/paths.mjs";
@@ -28,9 +29,11 @@ export interface AgentBoardCommandOptions {
 	piCommand: string;
 	piArgsPrefix: string[];
 	getThinkingLevel: () => "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	remoteBackend?: { attachTarget(id: string): Promise<{ url: string }>; attachTls(): Record<string, unknown>; rows(): Array<{ meta: { id: string; name: string } }>; close(): Promise<void> | void } | null;
+	remoteBackend?: RemoteAttachBackend | null;
 	remoteConfigError?: string | null;
 }
+
+type RemoteAttachBackend = ReturnType<typeof import("../remote/client-backend.mjs").createRemoteBackend>;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -169,9 +172,10 @@ export async function dashboardAttachLoop(
 		});
 		pendingNotice = undefined;
 		if (result.action !== "attach") return;
-		selectedId = result.viewId;
+		selectedId = result.rowKey ?? result.viewId;
+		if (result.remote && !remoteBackend) return;
 		const outcome = result.remote && remoteBackend
-			? await attachRemote(ctx, remoteBackend, root, result.viewId)
+			? await attachRemote(ctx, remoteBackend, service, result.viewId, selectedId, result.stopFirst)
 			: await attach(ctx, service, root, result.viewId, result.stopFirst);
 		if (outcome.afterDelete) {
 			// Issue #147: land on the neighbor (null -> deleted id -> existing
@@ -183,11 +187,26 @@ export async function dashboardAttachLoop(
 	}
 }
 
-async function attachRemote(ctx: ExtensionCommandContext, remoteBackend: NonNullable<AgentBoardCommandOptions["remoteBackend"]>, root: string, viewId: string): Promise<AttachOutcome> {
+async function attachRemote(ctx: ExtensionCommandContext, remoteBackend: RemoteAttachBackend, service: ReturnType<typeof createService>, viewId: string, selectedId: string, stopFirst: boolean): Promise<AttachOutcome> {
 	try {
+		if (stopFirst) {
+			const stopped = await remoteBackend.stop(viewId);
+			if (!stopped.ok) {
+				ctx.ui.notify(stopped.error ?? "Stop failed", "warning");
+				return { action: "none" };
+			}
+		}
 		const target = await remoteBackend.attachTarget(viewId);
 		const row = remoteBackend.rows().find((candidate) => candidate.meta.id === viewId);
-		const result = await openPtyAttach(ctx, root, viewId, row?.meta.name ?? viewId, "", "", () => openAttachTransport({ url: target.url, tls: remoteBackend.attachTls() as never }) as never);
+		const result = await openPtyAttach(ctx, service.root, viewId, row?.meta.name ?? viewId, "", "", () => openAttachTransport({ url: target.url, tls: remoteBackend.attachTls() }) as never);
+		if (result.action === "delete") {
+			const rows = [...service.rows(), ...remoteBackend.rows()] as Row[];
+			const ordered = groupRowsByFolder(rows, Date.now()).flatMap((group) => group.folders.flatMap((folder) => folder.rows.map(({ rowKey }) => rowKey)));
+			const nextSelectedId = neighborAfterRemoval(ordered, [selectedId], selectedId)?.neighborId ?? null;
+			const archived = await remoteBackend.archive(viewId);
+			if (!archived.ok) ctx.ui.notify(archived.error ?? "Delete failed", "error");
+			else return { action: "detached", afterDelete: { nextSelectedId, notice: `Deleted "${row?.meta.name ?? viewId}"` } };
+		}
 		return { action: result.action === "closed" ? "closed" : "detached" };
 	} catch (error) {
 		ctx.ui.notify(`Remote attach unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");

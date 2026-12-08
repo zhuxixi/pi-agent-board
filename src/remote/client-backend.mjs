@@ -4,7 +4,7 @@ import { join } from "node:path";
 import https from "node:https";
 
 /** Dashboard-facing HTTPS client for one authorized worker. */
-export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
+export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, workerIdFallback = null }) {
 	if (!baseUrl || !certificate || !cacheDir) throw new TypeError("baseUrl, certificate, and cacheDir are required");
 	const url = new URL(baseUrl);
 	if (url.protocol !== "https:") throw new TypeError("remote backend requires HTTPS");
@@ -14,7 +14,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 	const agent = new https.Agent({ cert: certificate.cert ?? certificate, key: certificate.key, ca, rejectUnauthorized: true, minVersion: "TLSv1.3", maxVersion: "TLSv1.3" });
 	const workerCache = readJson(join(cacheDir, "worker.json"), {});
 	let generation = workerCache.generation ?? null;
-	let workerId = workerCache.workerId ?? null;
+	let workerId = workerCache.workerId || workerIdFallback;
 	let connected = false;
 	let snapshots = readJson(snapshotPath, {});
 	let mutations = readJson(mutationPath, []);
@@ -58,7 +58,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 	async function refreshNow() {
 		try {
 			const result = await request("GET", "/v1/workspaces");
-			workerId = result.workerId;
+			if (typeof result.workerId === "string" && result.workerId) workerId = result.workerId;
 			if (generation && generation !== result.generation) {
 				snapshots = {};
 				for (const mutation of mutations) { mutation.notice = "recovery_required"; mutation.payload = null; }

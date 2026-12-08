@@ -1295,14 +1295,14 @@ export class PtyAttachComponent implements Component {
 			this.onSocketData(chunk.toString("utf8"));
 		});
 		socket.on("close", (code?: number) => {
-			if (code === 4001 && !this.closed) {
-				this.close(true);
-				this.done({ action: "closed" });
-				return;
-			}
 			// A failed socket can close after a replacement connection has already
 			// succeeded. Never let that stale event clear the replacement state.
 			if (this.socket !== socket) return;
+			if (code === 4001 && !this.closed) {
+				this.close();
+				this.done({ action: "closed" });
+				return;
+			}
 			this.captureRecoveryView();
 			this.socket = null;
 			this.connected = false;

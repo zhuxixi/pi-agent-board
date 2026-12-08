@@ -1,12 +1,54 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createConfiguredRemoteBackend } from "../src/remote/client-config.mjs";
+import { remoteTlsCertificates } from "../test-support/remote-tls.mjs";
 
 test("remote client config leaves local mode untouched when URL is absent", () => {
 	assert.deepEqual(createConfiguredRemoteBackend({ env: {} }), { backend: null, error: null });
+});
+
+test("worker identity uses the configured fallback until the server reports an ID and preserves reports across restart", async (t) => {
+	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
+	const root = mkdtempSync(join(tmpdir(), "remote-id-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	for (const [name, value] of Object.entries({ ca: tls.ca, cert: operator.cert, key: operator.key })) {
+		writeFileSync(join(root, name), value, { mode: 0o600 });
+	}
+	let workerId;
+	const server = createServer({ ...tls, requestCert: true, rejectUnauthorized: true }, (req, res) => {
+		res.end(JSON.stringify(req.url === "/v1/workspaces" ? { generation: "g1", workerId, workspaces: [] } : { session: { workspaceId: "demo" } }));
+	});
+	server.listen(0, "127.0.0.1");
+	t.after(() => new Promise((resolve) => server.close(resolve)));
+	await once(server, "listening");
+	const env = {
+		AGENT_BOARD_REMOTE_URL: `https://127.0.0.1:${server.address().port}`,
+		AGENT_BOARD_REMOTE_CA_FILE: join(root, "ca"),
+		AGENT_BOARD_REMOTE_CERT_FILE: join(root, "cert"),
+		AGENT_BOARD_REMOTE_KEY_FILE: join(root, "key"),
+		AGENT_BOARD_REMOTE_WORKER_ID: "fallback-id",
+	};
+	async function checkIdentity(expected) {
+		const { backend, error } = createConfiguredRemoteBackend({ env, root });
+		assert.equal(error, null);
+		try {
+			await backend.refresh();
+			assert.equal((await backend.attachTarget("session")).workerId, expected);
+			assert.equal(JSON.parse(readFileSync(join(root, "remote-client", "worker.json"), "utf8")).workerId, expected);
+		} finally {
+			await backend.close();
+		}
+	}
+	await checkIdentity("fallback-id");
+	workerId = "server-id";
+	await checkIdentity("server-id");
+	workerId = undefined;
+	await checkIdentity("server-id");
 });
 
 test("remote client config accepts protected credential paths and rejects missing credentials without leaking secrets", (t) => {
@@ -26,6 +68,7 @@ test("remote client config accepts protected credential paths and rejects missin
 		AGENT_BOARD_REMOTE_CA_FILE: paths[0],
 		AGENT_BOARD_REMOTE_CERT_FILE: paths[1],
 		AGENT_BOARD_REMOTE_KEY_FILE: paths[2],
+		AGENT_BOARD_REMOTE_WORKER_ID: "fallback-worker",
 	}, root: dir });
 	assert.ok(configured.backend);
 	assert.equal(configured.error, null);

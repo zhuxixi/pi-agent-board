@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
+import { createServer } from "node:net";
+import WebSocket from "ws";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1033,11 +1035,36 @@ test("A09: restart keeps the checkout until both retained processes exit and pre
 
 test("A05/A09: the HTTPS composition replays real archive and release from the executor log", { timeout: 8000 }, async (t) => {
 	const f = archiveFixture(t);
-	const worker = await f.bootstrap();
+	let archiveAdmitted;
+	let resumeArchive;
+	const admissionPaused = new Promise((resolve) => { archiveAdmitted = resolve; });
+	const resumeAdmission = new Promise((resolve) => { resumeArchive = resolve; });
+	t.after(resumeArchive);
+	const worker = await f.bootstrap(f.adapter({ hooks: { afterApiCommit(admitted) {
+		if (admitted.kind === "archive") {
+			archiveAdmitted();
+			return resumeAdmission;
+		}
+	} } }));
 	const { sessionId, prompt } = f.req.input;
+	const pty = readHost(f.root, sessionId);
+	const sockets = new Set();
+	let hostConnections = 0;
+	const hostServer = createServer((socket) => {
+		hostConnections++;
+		sockets.add(socket);
+		socket.on("error", () => {});
+		socket.on("close", () => sockets.delete(socket));
+		socket.once("data", () => socket.write(JSON.stringify({ type: "hello", status: pty }) + "\n"));
+	});
+	hostServer.listen(pty.socketPath);
+	t.after(async () => {
+		for (const socket of sockets) socket.destroy();
+		await new Promise((resolve) => hostServer.close(resolve));
+	});
+	await once(hostServer, "listening");
 	f.start(prompt);
 	f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Done \x1b[32mnow\x1b[0m" }] } });
-	f.settle();
 	await worker.recoverOperations();
 
 	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
@@ -1093,14 +1120,49 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	assert.equal(baseline.event, "snapshot");
 	assert.equal(baseline.cursor, f.executorStore.getSessionSnapshot(sessionId).cursor);
 
+	const attachUrl = `wss://127.0.0.1:${api.server.address().port}/v1/sessions/${sessionId}/attach`;
+	const attachTls = { cert: operator.cert, key: operator.key, ca: tls.ca, servername: "localhost" };
+	async function expectAttachRefused() {
+		const [error] = await once(new WebSocket(attachUrl, attachTls), "error");
+		assert.match(error.message, /403/);
+	}
+	const attached = new WebSocket(attachUrl, attachTls);
+	t.after(() => attached.terminate());
+	await once(attached, "open");
+	const hello = once(attached, "message");
+	attached.send('{"type":"hello","clientId":"ui-archive","wantOutput":true}\n');
+	assert.equal(JSON.parse((await hello)[0]).type, "hello");
+	// Attaching while the initial run is active must work. Settle only once
+	// the terminal channel is open, so archive can pass its idle gate.
+	f.settle();
+	await worker.recoverOperations();
+	const closed = once(attached, "close");
+	const beforeArchive = hostConnections;
 	const requestId = randomUUID();
-	const archived = await request(`/v1/sessions/${sessionId}/archive`, {
+	const archiveResponse = request(`/v1/sessions/${sessionId}/archive`, {
 		method: "POST", headers: { "idempotency-key": requestId, "board-worker-generation": "g1" },
 	});
+	try {
+		await admissionPaused;
+		assert.equal((await closed)[0], 4001);
+		assert.equal(f.store.getSessionArchive(sessionId).receipt.state, "archiving");
+		assert.equal(readHost(f.root, sessionId).state, "alive");
+		await expectAttachRefused();
+		assert.equal(hostConnections, beforeArchive);
+	} finally {
+		resumeArchive();
+	}
+	const archived = await archiveResponse;
 	assert.equal(archived.statusCode, 202);
 	assert.equal((await readJson(archived)).state, "archiving");
-	const { value: admission } = await stream.next();
-	assert.equal(admission.event, "session_updated");
+	let admission;
+	for (let next = await stream.next(); !next.done; next = await stream.next()) {
+		if (next.value.snapshot.archive?.state === "archiving") {
+			admission = next.value;
+			break;
+		}
+	}
+	assert.equal(admission?.event, "session_updated");
 	assert.deepEqual(admission.snapshot.archive, { state: "archiving", requestId });
 	assert.ok(f.store.getCheckoutReservation(sessionId));
 
@@ -1108,6 +1170,8 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	await Promise.all([terminateArchiveProcess(runner), terminateArchiveProcess(child)]);
 	await api.executor.recoverOperations();
 	assert.equal(f.store.getCheckoutReservation(sessionId), null);
+	await expectAttachRefused();
+	assert.equal(hostConnections, beforeArchive);
 	let terminal;
 	for await (const event of stream) {
 		if (event.snapshot.archive?.state === "archived") {
@@ -1125,7 +1189,8 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	assert.equal(replay.statusCode, 200);
 	const transitions = [];
 	for await (const event of readSse(replay)) {
-		if (event.snapshot.archive?.state !== transitions.at(-1)) transitions.push(event.snapshot.archive?.state);
+		const state = event.snapshot.archive?.state;
+		if (state && state !== transitions.at(-1)) transitions.push(state);
 		if (event.cursor === terminal.cursor) break;
 	}
 	assert.deepEqual(transitions, ["archiving", "archived"]);

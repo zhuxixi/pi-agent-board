@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
+import WebSocket from "ws";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,7 +17,7 @@ import { openRequestStore } from "../src/remote/request-store.mjs";
 
 const SESSION_ID = "session-progress";
 
-async function fixture(t) {
+async function fixture(t, { attachRelay } = {}) {
 	const directory = mkdtempSync(join(tmpdir(), "remote-progress-api-"));
 	const openssl = (...args) => execFileSync("openssl", args, { stdio: ["ignore", "ignore", "pipe"] });
 	openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Progress Test CA", "-keyout", join(directory, "ca.key"), "-out", join(directory, "ca.pem"));
@@ -53,7 +55,7 @@ async function fixture(t) {
 		readEventsAfter: progressStore.readEventsAfter,
 	};
 	const registry = { demo: { baseCheckout: directory, defaultBranch: "main" } };
-	const api = createRemoteApi({ store, executor, registry, authorizer, tls: { ca, cert: readFileSync(join(directory, "server.pem")), key: readFileSync(join(directory, "server.key")) }, clock: Date.now, root: directory });
+	const api = createRemoteApi({ store, executor, registry, authorizer, tls: { ca, cert: readFileSync(join(directory, "server.pem")), key: readFileSync(join(directory, "server.key")) }, clock: Date.now, root: directory, attachRelay });
 	await new Promise((resolve, reject) => { api.server.once("error", reject); api.server.listen(0, "127.0.0.1", resolve); });
 	const { port } = api.server.address();
 	t.after(async () => {
@@ -83,7 +85,7 @@ async function fixture(t) {
 	function append(payload, now = Date.now()) {
 		return progressStore.appendSessionEvent({ sessionId: SESSION_ID, kind: "session_updated", payload, now });
 	}
-	return { api, apiStore, progressStore, authorizer, fingerprint, sessionFile, request, subscribe, append };
+	return { api, apiStore, progressStore, authorizer, fingerprint, sessionFile, request, subscribe, append, ca, cert, key };
 }
 
 function sseReader(res) {
@@ -141,6 +143,20 @@ function sseReader(res) {
 		},
 	};
 }
+
+test("injected attach relay receives only its attach WebSocket upgrade, exactly once", { timeout: 5000 }, async (t) => {
+	const upgrades = [];
+	const f = await fixture(t, { attachRelay: {
+		handleUpgrade(req, socket) { upgrades.push(req.url); socket.destroy(); },
+		close() {},
+	} });
+	const attachPath = `/v1/sessions/${SESSION_ID}/attach`;
+	for (const path of [attachPath, `${attachPath}/extra`, `/v1/sessions/${SESSION_ID}/events`]) {
+		const ws = new WebSocket(`wss://127.0.0.1:${f.api.server.address().port}${path}`, { cert: f.cert, key: f.key, ca: f.ca, servername: "localhost" });
+		await once(ws, "error");
+	}
+	assert.deepEqual(upgrades, [attachPath]);
+});
 
 test("A05: snapshot→live ordering, retained replay, invalid cursors, and retention all converge", async (t) => {
 	const f = await fixture(t);
