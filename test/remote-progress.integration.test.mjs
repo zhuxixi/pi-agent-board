@@ -176,6 +176,24 @@ test("A05: snapshot→live ordering, retained replay, invalid cursors, and reten
 	}
 });
 
+test("A05: a subscription before the first committed event sends one baseline and then replays the first updates in order", { timeout: 5000 }, async (t) => {
+	const f = await fixture(t);
+	const subscription = await f.subscribe();
+	const baseline = await subscription.reader.next(0);
+	assert.equal(baseline.event, "snapshot");
+	assert.equal(baseline.id, "");
+	await sleep(150);
+	assert.equal(subscription.reader.events.length, 1);
+	const update = f.append({ generation: "g-progress", preview: "first commit" });
+	const second = f.append({ generation: "g-progress", preview: "second commit" });
+	const committed = await subscription.reader.next(1);
+	assert.equal(committed.event, "session_updated");
+	assert.equal(committed.id, update.cursor);
+	assert.equal((await subscription.reader.next(2)).id, second.cursor);
+	await sleep(150);
+	assert.equal(subscription.reader.events.length, 3);
+});
+
 test("A05: heartbeat comments never move the applied cursor", { timeout: 25_000 }, async (t) => {
 	const f = await fixture(t);
 	const current = f.append({ generation: "g-progress", preview: "quiet" });

@@ -6,13 +6,14 @@ import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { appendDiagnostic, appendDiagnosticOnce } from "../core/diagnostics.mjs";
+import { assistantText, truncate } from "../core/heuristics.mjs";
 import { tryAcquireOwnedViewLock } from "../core/locks.mjs";
 import { hostPath, hostedControlEndpoint, metaPath, sessionFilePath, statePath } from "../core/paths.mjs";
 import { currentProcessIdentity, isAlive } from "../core/pid.mjs";
 import { readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { parseSessionText } from "../core/session-view.mjs";
 import { addToRoster, createView, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
-import { ApiProblem, requestFingerprint } from "./protocol.mjs";
+import { ApiProblem, requestFingerprint, sanitizeTerminalText } from "./protocol.mjs";
 import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
 import { planWorktree, provisionWorktree } from "./workspace-registry.mjs";
 
@@ -190,7 +191,14 @@ export function createExecutorAdapter({
 		requireStores();
 		const next = reduceQueue(queue, event);
 		if (next !== queue) {
-			executorStore.appendSessionEvent({ sessionId: queue.sessionId, kind: event.type, payload: { generation, queue: next }, now: now() });
+			const sessionId = queue.sessionId;
+			const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
+			const message = event.type === "observation" && event.observation.kind === "message_end" && event.observation.payload?.message;
+			const preview = message?.role === "assistant" && truncate(sanitizeTerminalText(assistantText(message)), 240);
+			executorStore.appendSessionEvent({ sessionId, kind: event.type, payload: {
+				...snapshot, generation, queue: next,
+				...(preview && { latestAssistantPreview: preview }),
+			}, now: now() });
 			mirrorReceipts(next);
 		}
 		return next;
@@ -299,11 +307,9 @@ export function createExecutorAdapter({
 		const ownership = reservation ?? store.getSessionArchive(sessionId)?.reservation;
 		const pendingView = reservation && fileAbsent(metaPath(root, sessionId));
 		if (!ownership || (!pendingView && !matchingView(ownership, true))) throw new ApiProblem(404, "unknown_session", "unknown_session");
-		const existing = matchingOperation(candidate);
-		if (existing?.state === "archived") return existing;
+		matchingOperation(candidate);
 		const result = await withQueueLock(sessionId, async () => {
 			const receipt = matchingOperation(candidate);
-			if (receipt?.state === "archived") return receipt;
 			let archive = store.getSessionArchive(sessionId);
 			if (archive && !receipt) throw problem(`session_${archive.receipt.state}`);
 			if (!archive) {
@@ -329,11 +335,17 @@ export function createExecutorAdapter({
 	async function reconcileArchive({ receipt, reservation, hostInstanceId, cancelled }) {
 		const { sessionId, generation, principalId, requestId } = receipt;
 		requireStores(generation);
-		let queue = readQueue(sessionId);
 		const fence = { sessionId, generation, principalId, requestId, hostInstanceId };
-		queue = changeQueue(queue, { type: "archive_fence", fence, cancelled });
+		let queue = reduceQueue(readQueue(sessionId), { type: "archive_fence", fence, cancelled });
 		if (!sameOperation(queue.archiveFence, fence) || queue.archiveFence.hostInstanceId !== hostInstanceId) {
 			throw problem("recovery_required");
+		}
+		// The API archive record survives a crash after either ledger commit. Publish
+		// under the queue lock with durable deduplication, including the fence on admission.
+		publishArchiveTransition(receipt, queue, "archiving");
+		if (receipt.state === "archived") {
+			publishArchiveTransition(receipt, queue, "archived");
+			return receipt;
 		}
 		if (hooks.closeAttach && !queue.archiveAttachClosed) {
 			await hooks.closeAttach({ sessionId, requestId, destination: "workspace_list" });
@@ -360,7 +372,9 @@ export function createExecutorAdapter({
 			}
 		}
 		requireStores(generation);
-		return store.completeArchive(receipt, { fence: queue.archiveFence, exit: queue.archiveExit, now: now() });
+		const completed = store.completeArchive(receipt, { fence: queue.archiveFence, exit: queue.archiveExit, now: now() });
+		publishArchiveTransition(completed, queue, "archived");
+		return completed;
 	}
 
 	function listSessions({ includeArchived = false, workspaceIds } = {}) {
@@ -381,6 +395,17 @@ export function createExecutorAdapter({
 		const session = listSessions({ includeArchived: true, ...(workspaceId !== undefined && { workspaceIds: [workspaceId] }) })
 			.find((entry) => entry.sessionId === sessionId);
 		return session ? readBoundedSessionView(session.sessionFile) : null;
+	}
+
+	function publishArchiveTransition(receipt, queue, state) {
+		const { generation, principalId, requestId, sessionId } = receipt;
+		const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
+		executorStore.appendSessionEventOnce(JSON.stringify(["archive", generation, principalId, requestId, sessionId, state]), {
+			sessionId,
+			kind: state,
+			payload: { ...snapshot, generation, queue, archive: { state, requestId } },
+			now: state === "archiving" ? receipt.createdAt : receipt.updatedAt,
+		});
 	}
 
 	function tryAcquireQueueLock(sessionId) {
@@ -405,12 +430,15 @@ export function createExecutorAdapter({
 		for (const sessionId of readRoster(root).views) {
 			if (readMeta(root, sessionId)?.remote?.workerId === workerId && store.getCheckoutReservation(sessionId)) sessions.add(sessionId);
 		}
+		for (const sessionId of store.listTerminalArchiveSessionIds(generation)) sessions.add(sessionId);
 		if (resolveUnknown) sessions.add(resolveUnknown);
 		for (const sessionId of sessions) {
 			await withQueueLock(sessionId, async () => {
 				const archive = store.getSessionArchive(sessionId);
-				if (archive?.receipt.state === "archiving") await reconcileArchive(archive);
-				if (archive) return;
+				if (archive) {
+					if (matchingView(archive.reservation, true)) await reconcileArchive(archive);
+					return;
+				}
 				const current = readQueue(sessionId);
 				if (current.archiveFence) return;
 				const queue = await reconcileQueue(collectOperations(current), sessionId === resolveUnknown);

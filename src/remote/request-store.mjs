@@ -74,6 +74,9 @@ export function openRequestStore(dbPath) {
 			principal_id TEXT NOT NULL,
 			workspace_ids TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS published_events (
+			event_key TEXT PRIMARY KEY
+		);
 		CREATE INDEX IF NOT EXISTS checkout_reservations_workspace ON checkout_reservations(workspace_id);
 		CREATE INDEX IF NOT EXISTS operations_request_id ON operations(request_id);
 		CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
@@ -292,6 +295,21 @@ export function openRequestStore(dbPath) {
 		return row ? operationReceipt(row) : null;
 	}
 
+	function getScopedOperation({ generation, principalId, requestId, workspaceIds, sessionIds }) {
+		const row = db.prepare(`
+			SELECT *, rowid AS admission_seq FROM operations
+			WHERE generation = ? AND principal_id = ? AND request_id = ?
+			AND ((kind = 'create' AND target IN (SELECT value FROM json_each(?)))
+				OR (kind <> 'create' AND session_id IN (SELECT value FROM json_each(?))))
+		`).get(generation, principalId, requestId, encodeJson(workspaceIds), encodeJson(sessionIds));
+		return row ? operationReceipt(row) : null;
+	}
+
+	function listTerminalArchiveSessionIds(generation) {
+		return db.prepare(`SELECT session_id AS sessionId FROM operations
+			WHERE generation = ? AND kind = 'archive' AND state = 'archived'`).all(generation).map(({ sessionId }) => sessionId);
+	}
+
 	function setOperationState(identity, patch, now) {
 		if (!identity || typeof identity !== "object") return null;
 		const { generation, principalId, requestId } = identity;
@@ -338,6 +356,14 @@ export function openRequestStore(dbPath) {
 		return transaction(db, () => writeSessionEvent(event));
 	}
 
+	// Retain publication keys independently of replay history so recovery stays idempotent.
+	function appendSessionEventOnce(eventKey, event) {
+		return transaction(db, () => {
+			const { changes } = db.prepare("INSERT OR IGNORE INTO published_events(event_key) VALUES (?)").run(eventKey);
+			if (changes === 1) writeSessionEvent(event);
+		});
+	}
+
 	function writeSessionEvent({ sessionId, kind, payload, now }) {
 		const row = db.prepare("SELECT seq FROM session_snapshots WHERE session_id = ?").get(sessionId);
 		const seq = (row?.seq ?? 0) + 1;
@@ -363,14 +389,16 @@ export function openRequestStore(dbPath) {
 	}
 
 	function readEventsAfter({ sessionId, cursor }) {
-		const decoded = decodeCursor(cursor);
 		return readTransaction(db, () => {
 			const generation = getGeneration();
+			// Only the transport can pass a null anchor after sending a baseline with no commits.
+			const decoded = cursor === null ? { g: generation, sessionId, seq: 0 } : decodeCursor(cursor);
 			if (!decoded || decoded.g !== generation || decoded.sessionId !== sessionId) {
 				return { events: [], resetRequired: true };
 			}
-			const anchor = db.prepare("SELECT 1 FROM events WHERE session_id = ? AND seq = ?").get(sessionId, decoded.seq);
-			if (!anchor) return { events: [], resetRequired: true };
+			if (decoded.seq !== 0 && !db.prepare("SELECT 1 FROM events WHERE session_id = ? AND seq = ?").get(sessionId, decoded.seq)) {
+				return { events: [], resetRequired: true };
+			}
 			const rows = db.prepare(`
 				SELECT seq, kind, payload, created_at AS createdAt FROM events
 				WHERE session_id = ? AND seq > ? ORDER BY seq
@@ -381,7 +409,7 @@ export function openRequestStore(dbPath) {
 				if (row.seq !== expectedSeq) return { events: [], resetRequired: true };
 				expectedSeq += 1;
 			}
-			if (!highWater || expectedSeq !== highWater.seq + 1) {
+			if (expectedSeq !== (highWater?.seq ?? 0) + 1) {
 				return { events: [], resetRequired: true };
 			}
 			return {
@@ -437,9 +465,12 @@ export function openRequestStore(dbPath) {
 		listGrants,
 		deleteGrant,
 		getOperation,
+		getScopedOperation,
+		listTerminalArchiveSessionIds,
 		setOperationState,
 		listUnsettledOperations,
 		appendSessionEvent,
+		appendSessionEventOnce,
 		getSessionSnapshot,
 		readEventsAfter,
 		getGeneration,

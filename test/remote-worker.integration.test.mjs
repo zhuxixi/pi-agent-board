@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,6 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 
+import { runRemoteApi } from "../runner/remote-api.mjs";
 import * as paths from "../src/core/paths.mjs";
 import { readDiagnosticSummary } from "../src/core/diagnostics.mjs";
 import { enqueueFollowUp, readFollowUpQueue } from "../src/core/follow-up-queue.mjs";
@@ -24,6 +26,7 @@ import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
 import { planWorktree } from "../src/remote/workspace-registry.mjs";
 import { fakePiContext } from "../test-support/remote-fakes.mjs";
+import { remoteTlsCertificates } from "../test-support/remote-tls.mjs";
 
 const ptyRunner = fileURLToPath(new URL("../runner/pty-runner.mjs", import.meta.url));
 const controlModule = new URL("../src/remote/hosted-control-server.ts", import.meta.url).href;
@@ -113,7 +116,7 @@ function fixture(t, { ptyAvailable = true, launchHost, maxWriters = 3 } = {}) {
 		})).updated, true);
 	}
 
-	return { root, store, receipts, ledgerPath, receiptPath, request, git, adapter, service, launches, capture, promptCapture, publishHost };
+	return { root, registry, store, receipts, ledgerPath, receiptPath, request, git, adapter, service, launches, capture, promptCapture, publishHost };
 }
 
 async function waitFor(predicate, timeoutMs = 5000) {
@@ -899,7 +902,7 @@ test("A09: archive serializes with a claimed handoff and rejects delayed work af
 	assert.equal(f.launches.length, 1);
 });
 
-test("A09: archive cancellation and checkout release roll back with their ledger events", async (t) => {
+test("A09: archive ledger transitions are atomic and missed executor publications recover once", async (t) => {
 	const f = archiveFixture(t);
 	const { sessionId } = f.req.input;
 	const worker = await f.bootstrap();
@@ -929,6 +932,8 @@ test("A09: archive cancellation and checkout release roll back with their ledger
 	assert.equal(readHost(f.root, sessionId).state, "alive");
 	await assert.rejects(worker.enqueueFollowUp(f.follow("arrives before the executor fence")), { status: 409, code: "session_archiving" });
 	const anchor = f.store.getSessionSnapshot(sessionId);
+	const executorAnchor = f.executorStore.getSessionSnapshot(sessionId);
+	assert.equal(executorAnchor.snapshot.archive, undefined);
 	assert.equal(anchor.snapshot.archive.receipt.state, "archiving");
 	assert.deepEqual(anchor.snapshot.archive.cancelled.map(({ requestId, state }) => ({ requestId, state })), [
 		{ requestId: follow.requestId, state: "cancelled" },
@@ -944,9 +949,29 @@ test("A09: archive cancellation and checkout release roll back with their ledger
 	assert.ok(f.store.getCheckoutReservation(sessionId));
 	assert.ok(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveExit);
 	fault.exec("DROP TRIGGER fail_archive_event");
-	await f.adapter().recoverOperations();
+	const executorFault = new DatabaseSync(f.receiptPath);
+	t.after(() => executorFault.close());
+	executorFault.exec(`CREATE TRIGGER fail_release_publication BEFORE INSERT ON events WHEN NEW.kind = 'archived'
+		BEGIN SELECT RAISE(ABORT, 'executor release publication unavailable'); END`);
+	await assert.rejects(f.adapter().recoverOperations(), /executor release publication unavailable/);
 	assert.equal(f.receipt(archive).state, "archived");
 	assert.equal(f.store.getCheckoutReservation(sessionId), null);
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.archive.state, "archiving");
+	executorFault.exec("DROP TRIGGER fail_release_publication");
+
+	const reopened = openRequestStore(f.receiptPath);
+	t.after(() => reopened.close());
+	const recovered = f.adapter({ executorStore: reopened });
+	await recovered.recoverOperations();
+	const transitions = reopened.readEventsAfter({ sessionId, cursor: executorAnchor.cursor }).events
+		.filter(({ kind }) => kind === "archiving" || kind === "archived");
+	assert.deepEqual(transitions.map(({ kind }) => kind), ["archiving", "archived"]);
+	const terminal = reopened.getSessionSnapshot(sessionId);
+	assert.equal(terminal.snapshot.archive.state, "archived");
+	reopened.expireProgress({ now: 10_000, maxAgeMs: 1, maxPerSession: 1 });
+	await recovered.recoverOperations();
+	assert.equal((await recovered.archiveSession(archive)).state, "archived");
+	assert.deepEqual(reopened.getSessionSnapshot(sessionId), terminal);
 	assert.deepEqual(f.store.readEventsAfter({ sessionId, cursor: anchor.cursor }).events.map(({ kind }) => kind), ["archived"]);
 });
 
@@ -1004,4 +1029,104 @@ test("A09: restart keeps the checkout until both retained processes exit and pre
 	assert.deepEqual(f.store.getCheckoutReservation(second.input.sessionId), reservation);
 	assert.deepEqual(restarted.listSessions().map((session) => session.sessionId), [second.input.sessionId]);
 	assert.equal(closed.length, 1);
+});
+
+test("A05/A09: the HTTPS composition replays real archive and release from the executor log", { timeout: 8000 }, async (t) => {
+	const f = archiveFixture(t);
+	const worker = await f.bootstrap();
+	const { sessionId, prompt } = f.req.input;
+	f.start(prompt);
+	f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Done \x1b[32mnow\x1b[0m" }] } });
+	f.settle();
+	await worker.recoverOperations();
+
+	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
+	const options = { root: f.root, registry: f.registry, workerId: "worker-a", store: f.store, receipts: f.receipts, service: f.service, tls };
+	assert.throws(() => runRemoteApi(options), /existing executorStore/);
+	const api = runRemoteApi({ ...options, executor: worker, executorStore: f.executorStore });
+	t.after(() => api.close());
+	api.authorizer.grant({ certificateFingerprint: operator.fingerprint, principalId: "operator", workspaceIds: ["demo"] });
+	api.server.listen(0, "127.0.0.1");
+	await once(api.server, "listening");
+
+	async function request(path, options = {}) {
+		const req = https.request({
+			host: "127.0.0.1", port: api.server.address().port, servername: "localhost", path,
+			ca: tls.ca, cert: operator.cert, key: operator.key, agent: false, ...options,
+		});
+		req.end();
+		const [res] = await once(req, "response");
+		return res;
+	}
+	async function readJson(res) {
+		const chunks = [];
+		for await (const chunk of res) chunks.push(chunk);
+		return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	}
+	async function* readSse(res) {
+		res.setEncoding("utf8");
+		let buffer = "";
+		for await (const chunk of res) {
+			buffer += chunk;
+			for (let end; (end = buffer.indexOf("\n\n")) >= 0;) {
+				const lines = buffer.slice(0, end).split("\n");
+				buffer = buffer.slice(end + 2);
+				const data = lines.find((line) => line.startsWith("data: "));
+				if (data) yield { event: lines.find((line) => line.startsWith("event: "))?.slice(7), ...JSON.parse(data.slice(6)) };
+			}
+		}
+	}
+
+	for (const path of ["/v1/sessions", "/v1/workspaces/demo/sessions"]) {
+		const response = await request(path);
+		assert.equal(response.statusCode, 200);
+		const { sessions: [session] } = await readJson(response);
+		assert.equal(session.sessionId, sessionId);
+		assert.equal(session.latestAssistantPreview, "Done now");
+	}
+	const path = `/v1/sessions/${sessionId}/events`;
+	const response = await request(path);
+	t.after(() => response.destroy());
+	assert.equal(response.statusCode, 200);
+	const stream = readSse(response);
+	const { value: baseline } = await stream.next();
+	assert.equal(baseline.event, "snapshot");
+	assert.equal(baseline.cursor, f.executorStore.getSessionSnapshot(sessionId).cursor);
+
+	const requestId = randomUUID();
+	const archived = await request(`/v1/sessions/${sessionId}/archive`, {
+		method: "POST", headers: { "idempotency-key": requestId, "board-worker-generation": "g1" },
+	});
+	assert.equal(archived.statusCode, 202);
+	assert.equal((await readJson(archived)).state, "archiving");
+	const { value: admission } = await stream.next();
+	assert.equal(admission.event, "session_updated");
+	assert.deepEqual(admission.snapshot.archive, { state: "archiving", requestId });
+	assert.ok(f.store.getCheckoutReservation(sessionId));
+
+	const [{ runner, child }] = f.processes;
+	await Promise.all([terminateArchiveProcess(runner), terminateArchiveProcess(child)]);
+	await api.executor.recoverOperations();
+	assert.equal(f.store.getCheckoutReservation(sessionId), null);
+	let terminal;
+	for await (const event of stream) {
+		if (event.snapshot.archive?.state === "archived") {
+			terminal = event;
+			break;
+		}
+	}
+	assert.equal(terminal?.event, "session_updated");
+	assert.deepEqual(terminal.snapshot.archive, { state: "archived", requestId });
+	assert.equal(terminal.cursor, f.executorStore.getSessionSnapshot(sessionId).cursor);
+	assert.notEqual(terminal.cursor, admission.cursor);
+
+	const replay = await request(`${path}?after=${encodeURIComponent(baseline.cursor)}`);
+	t.after(() => replay.destroy());
+	assert.equal(replay.statusCode, 200);
+	const transitions = [];
+	for await (const event of readSse(replay)) {
+		if (event.snapshot.archive?.state !== transitions.at(-1)) transitions.push(event.snapshot.archive?.state);
+		if (event.cursor === terminal.cursor) break;
+	}
+	assert.deepEqual(transitions, ["archiving", "archived"]);
 });

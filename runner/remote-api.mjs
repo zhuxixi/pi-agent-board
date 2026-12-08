@@ -16,17 +16,16 @@ import { openRequestStore } from "../src/remote/request-store.mjs";
  */
 export function runRemoteApi({
 	root, workerId, registry, tls, generation, clock = Date.now,
-	store: injectedStore, executorStore: injectedExecutorStore,
+	store: injectedStore, executorStore,
 	receipts: injectedReceipts, service: injectedService,
 	executor: injectedExecutor, authorizer: injectedAuthorizer,
 } = {}) {
-	if (typeof root !== "string" || !root || typeof workerId !== "string" || !workerId || !registry || !tls) {
-		throw new TypeError("root, workerId, registry, and tls are required");
+	if (typeof root !== "string" || !root || typeof workerId !== "string" || !workerId || !registry || !tls || !executorStore) {
+		throw new TypeError("root, workerId, registry, tls, and the existing executorStore are required");
 	}
 	root = resolve(root);
 	mkdirSync(root, { recursive: true });
 	const store = injectedStore ?? openRequestStore(join(root, "remote-api.sqlite"));
-	const executorStore = injectedExecutorStore ?? openRequestStore(join(root, "remote-progress.sqlite"));
 	const receipts = injectedReceipts ?? openReceiptStore(join(root, "remote-executor.sqlite"));
 	try {
 		const activeGeneration = store.getGeneration() || executorStore.getGeneration() || generation || randomUUID();
@@ -57,13 +56,11 @@ export function runRemoteApi({
 			async close() {
 				await api.close();
 				if (!injectedStore) store.close();
-				if (!injectedExecutorStore) executorStore.close();
 				if (!injectedReceipts) receipts.close();
 			},
 		};
 	} catch (error) {
 		if (!injectedStore) store.close();
-		if (!injectedExecutorStore) executorStore.close();
 		if (!injectedReceipts) receipts.close();
 		throw error;
 	}

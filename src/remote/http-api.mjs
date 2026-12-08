@@ -45,14 +45,14 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 			return;
 		}
 		sockets.add(socket);
-		socket.on("close", () => {
-			sockets.delete(socket);
-			authenticatedSockets.delete(socket);
-		});
+		socket.once("close", () => sockets.delete(socket));
 	});
 	server.on("secureConnection", (socket) => {
 		const fingerprint = peerFingerprint(socket);
-		if (fingerprint) authenticatedSockets.set(socket, fingerprint);
+		if (fingerprint) {
+			authenticatedSockets.set(socket, fingerprint);
+			socket.once("close", () => authenticatedSockets.delete(socket));
+		}
 	});
 
 	const unsubscribe = authorizer.onRevocation?.((notice) => {
@@ -61,7 +61,7 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 		}
 		if (notice.workspaceId === undefined) {
 			for (const [socket, fingerprint] of authenticatedSockets) {
-				if (fingerprint === notice.certificateFingerprint) socket.destroy();
+				if (!socket.destroyed && fingerprint === notice.certificateFingerprint) socket.destroy();
 			}
 		}
 	}) ?? (() => {});
@@ -90,11 +90,11 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 			case "list_workspace_sessions": {
 				authorize(context, { workspaceId: request.params.workspaceId });
 				const sessions = executor.listSessions({ workspaceIds: [request.params.workspaceId] });
-				return sendJson(res, 200, { sessions: sessions.map(publicSession) });
+				return sendJson(res, 200, { sessions: sessions.map(sessionWithPreview) });
 			}
 			case "list_sessions": {
 				const sessions = authorizedSessions(context, request.query.includeArchived === "true");
-				return sendJson(res, 200, { sessions: sessions.map(publicSession) });
+				return sendJson(res, 200, { sessions: sessions.map(sessionWithPreview) });
 			}
 			case "create":
 				return await createSession(context, res);
@@ -167,18 +167,27 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 
 	function operation(context, res) {
 		const { request } = context;
-		const receipt = store.getOperation({
+		const workspaceIds = authorizer.workspaceIds(context.certificateFingerprint);
+		const sessions = authorizedSessions(context, true, workspaceIds);
+		const receipt = store.getScopedOperation({
 			generation: request.generation,
 			principalId: context.principal.principalId,
 			requestId: request.requestId,
+			workspaceIds,
+			sessionIds: sessions.map(({ sessionId }) => sessionId),
 		});
-		if (!receipt) throw new ApiProblem(404, "operation_not_found", "operation_not_found");
-		if (receipt.kind === "create") {
-			authorize(context, { workspaceId: receipt.target });
-		} else if (receipt.sessionId) {
-			const session = authorizedSessions(context, true).find(({ sessionId }) => sessionId === receipt.sessionId);
-			if (!session) throw new ApiProblem(403, "forbidden", "forbidden");
-			authorize(context, { workspaceId: session.workspaceId, sessionId: session.sessionId });
+		const notFound = () => new ApiProblem(404, "operation_not_found", "operation_not_found");
+		if (!receipt) throw notFound();
+		const scope = receipt.kind === "create"
+			? { workspaceId: receipt.target }
+			: sessions.find(({ sessionId }) => sessionId === receipt.sessionId);
+		if (!scope) throw notFound();
+		try {
+			const principal = authorize(context, { workspaceId: scope.workspaceId, sessionId: scope.sessionId });
+			if (principal.principalId !== receipt.principalId) throw notFound();
+		} catch (error) {
+			if (error instanceof ApiProblem && error.status === 403) throw notFound();
+			throw error;
 		}
 		return sendJson(res, 200, publicReceipt(receipt));
 	}
@@ -218,8 +227,12 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 		return { workerId, generation: store.getGeneration(), workspaces };
 	}
 
-	function authorizedSessions(context, includeArchived) {
-		const workspaceIds = authorizer.workspaceIds(context.certificateFingerprint);
+	function sessionWithPreview(session) {
+		const snapshot = store.getSessionSnapshot(session.sessionId)?.snapshot;
+		return publicSession({ ...session, latestAssistantPreview: snapshot?.latestAssistantPreview });
+	}
+
+	function authorizedSessions(context, includeArchived, workspaceIds = authorizer.workspaceIds(context.certificateFingerprint)) {
 		return executor.listSessions({ includeArchived, workspaceIds }).filter((session) => {
 			authorize(context, { workspaceId: session.workspaceId, sessionId: session.sessionId });
 			return true;
@@ -239,7 +252,7 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 	}
 
 	function events(context, req, res) {
-		const session = findAuthorizedSession(context, false);
+		const session = findAuthorizedSession(context, true);
 		if (streams.size >= MAX_STREAMS) throw new ApiProblem(429, "connection_limit", "connection_limit");
 		res.writeHead(200, {
 			"content-type": "text/event-stream; charset=utf-8",
@@ -256,6 +269,7 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 			req,
 			res,
 			cursor: null,
+			baselineSent: false,
 			closed: false,
 			blocked: false,
 			slowTimer: null,
@@ -269,6 +283,7 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 			if (replay.resetRequired) freshSnapshot(stream, session);
 			else {
 				stream.cursor = initialCursor;
+				stream.baselineSent = true;
 				for (const event of replay.events) if (!writeUpdate(stream, event)) break;
 			}
 		} else {
@@ -289,7 +304,7 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 		if (stream.closed || stream.blocked) return;
 		try {
 			authorizer.authorize({ certificateFingerprint: stream.certificateFingerprint, workspaceId: stream.workspaceId, sessionId: stream.sessionId });
-			if (!stream.cursor) {
+			if (!stream.baselineSent) {
 				freshSnapshot(stream, session);
 				return;
 			}
@@ -313,7 +328,10 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 		const snapshot = current?.snapshot ?? publicSession(session);
 		const cursor = current?.cursor ?? null;
 		writeStream(stream, sseFrame("snapshot", cursor, { sessionId: stream.sessionId, cursor, snapshot: sanitizeForWire(snapshot) }));
-		if (!stream.closed) stream.cursor = cursor;
+		if (!stream.closed) {
+			stream.cursor = cursor;
+			stream.baselineSent = true;
+		}
 	}
 
 	function writeUpdate(stream, event) {
@@ -436,7 +454,7 @@ function peerFingerprint(socket) {
 
 function matchesRevocation(stream, notice) {
 	if (notice.workspaceId !== undefined && notice.workspaceId !== stream.workspaceId) return false;
-	if (notice.certificateFingerprint !== undefined) return notice.certificateFingerprint === stream.certificateFingerprint || notice.principalId === stream.principalId && notice.workspaceId !== undefined;
+	if (notice.certificateFingerprint !== undefined) return notice.certificateFingerprint === stream.certificateFingerprint;
 	return notice.principalId === stream.principalId;
 }
 

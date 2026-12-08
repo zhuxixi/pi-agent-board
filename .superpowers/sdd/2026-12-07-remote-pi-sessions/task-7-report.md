@@ -45,3 +45,26 @@ No full-suite verification, push, or PR was run/opened, per task instruction.
 - RED evidence is unavailable from the interrupted prior work; only the current passing run is claimed.
 - This is transport-level integration coverage, not an operational deployment/certificate lifecycle test. Those concerns remain outside this Task 7 scope.
 - No staged files remained after committing the task changes.
+
+## Fix round 1
+
+### Changes and regression coverage
+
+| Finding | Change | Evidence |
+| --- | --- | --- |
+| Critical · R13 archive progress | `runRemoteApi` requires the worker's existing `executorStore`. The executor publishes `archiving` with the persisted queue fence and `archived` after verified checkout release. The API ledger retains its atomic receipt, cancellation, and reservation transactions. Archive reconciliation uses the durable API archive record to recover missed publications under the session lock. Executor event keys and events commit together, with keys retained independently of replay history. | The composition-root HTTPS test uses the real adapter with the owned-process fixture. It observes both transitions live through `/events` and replays them after archive from the original cursor. The worker fault test covers API rollback at both boundaries, interruption after admission, failure to publish terminal release, and exactly-once publication after reopen, expiry, and archive retry. |
+| Important 1 · Operation lookup | SQLite constrains the query by generation, principal, and authorized workspace or session IDs before decoding a receipt. The handler rechecks scope and principal after resolution and returns `404 operation_not_found` for both hidden and unknown receipts. | A rotated certificate can read receipts within its scope. A certificate for the same principal with different grants gets identical 404 responses for unknown IDs and out-of-scope create and follow-up receipts whose stored payloads are deliberately invalid JSON. |
+| Important 2 · Rotation revocation | Workspace filtering precedes an exact fingerprint match when a notice names a certificate. Principal matching applies to notices without a fingerprint. | Both rotated certificates subscribe. Revoking the old certificate's workspace closes its stream while the new certificate's stream stays open. |
+| Important 3 · Empty progress | Streams track the baseline independently of the replay cursor. The trusted internal null anchor replays from sequence zero when the first commits arrive. | A subscriber receives one cursorless baseline while the log is empty, followed by two committed updates in order without repeated frames. |
+| Important 4 · TLS socket cleanup | Each TLS socket removes its own entry on close. Full-certificate revocation also skips destroyed sockets. | The TLS regression checks revocation closes a live socket and does not visit an already-disconnected one. |
+| Important 5 · Session preview | The adapter commits a sanitized, bounded assistant preview from the keyed `message_end` observation and preserves it in later snapshots. Both list routes project the preview through the composed executor snapshot method. | The real-adapter composition test delivers an assistant observation containing ANSI controls, settles the run, and checks both list routes return `Done now`. |
+
+### Validation
+
+- `node --test --test-name-pattern='missed executor|composition|scopes create|visits live|workspace revocation|first committed' test/remote-transport.integration.test.mjs test/remote-progress.integration.test.mjs test/remote-worker.integration.test.mjs` reported `tests 6`, `pass 6`, `fail 0`. After tightening the TLS socket assertion, `node --test --test-name-pattern='visits live' test/remote-transport.integration.test.mjs` reported `tests 1`, `pass 1`, `fail 0`.
+- `node --test test/remote-transport.integration.test.mjs test/remote-progress.integration.test.mjs test/remote-worker.integration.test.mjs && npm run typecheck` exited 0. TAP reported `1..40`, `tests 42`, `pass 42`, `fail 0`, `cancelled 0`, `skipped 0`. Typecheck ran `tsc --noEmit` and exited 0. An intermediate run exposed a test instrumentation issue in the TLS socket assertion. The final probe restores the socket property descriptor synchronously before teardown.
+- `node --test test/remote-request-store.test.mjs && git diff --check` exited 0. TAP reported `tests 11`, `pass 11`, `fail 0`. The diff check produced no output.
+
+### Review notes
+
+Executor reconciliation is the recovery entry point for missed archive publication. The composition regression calls it after the fixture's owned processes exit. The controller's two Minor findings remain deferred: oversized transcript-record handling and direct assertions on diagnostic-record contents.

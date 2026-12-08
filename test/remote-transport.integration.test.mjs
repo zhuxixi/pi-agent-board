@@ -1,54 +1,24 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { once } from "node:events";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 
+import { remoteTlsCertificates } from "../test-support/remote-tls.mjs";
 import { createAuthorizer } from "../src/remote/authz.mjs";
 import { createRemoteApi } from "../src/remote/http-api.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
 
-function certificates(t) {
-	const directory = mkdtempSync(join(tmpdir(), "remote-transport-certs-"));
-	t.after(() => rmSync(directory, { recursive: true, force: true }));
-	const openssl = (...args) => execFileSync("openssl", args, { stdio: ["ignore", "ignore", "pipe"] });
-	openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Remote API Test CA", "-keyout", join(directory, "ca.key"), "-out", join(directory, "ca.pem"));
-	openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", join(directory, "server.key"), "-out", join(directory, "server.csr"));
-	writeFileSync(join(directory, "server.ext"), "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n");
-	openssl("x509", "-req", "-in", join(directory, "server.csr"), "-CA", join(directory, "ca.pem"), "-CAkey", join(directory, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(directory, "server.ext"), "-out", join(directory, "server.pem"));
-	const clients = {};
-	for (const name of ["old", "new", "other"]) {
-		openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", `/CN=${name}`, "-keyout", join(directory, `${name}.key`), "-out", join(directory, `${name}.csr`));
-		writeFileSync(join(directory, `${name}.ext`), "extendedKeyUsage=clientAuth\n");
-		openssl("x509", "-req", "-in", join(directory, `${name}.csr`), "-CA", join(directory, "ca.pem"), "-CAkey", join(directory, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(directory, `${name}.ext`), "-out", join(directory, `${name}.pem`));
-		const pem = readFileSync(join(directory, `${name}.pem`));
-		clients[name] = {
-			cert: pem,
-			key: readFileSync(join(directory, `${name}.key`)),
-			fingerprint: createHash("sha256").update(pemToDer(pem)).digest("hex"),
-		};
-	}
-	return {
-		clients,
-		tls: {
-			ca: readFileSync(join(directory, "ca.pem")),
-			cert: readFileSync(join(directory, "server.pem")),
-			key: readFileSync(join(directory, "server.key")),
-		},
-	};
-}
-
-function pemToDer(pem) {
-	return Buffer.from(pem.toString().replace(/-----[^-]+-----|\s/g, ""), "base64");
-}
-
 async function fixture(t) {
 	const directory = mkdtempSync(join(tmpdir(), "remote-transport-api-"));
-	const certs = certificates(t);
-	const apiStore = openRequestStore(join(directory, "api.sqlite"));
+	const certs = remoteTlsCertificates(t);
+	const ledgerPath = join(directory, "api.sqlite");
+	const apiStore = openRequestStore(ledgerPath);
 	const progressStore = openRequestStore(join(directory, "progress.sqlite"));
 	apiStore.setGeneration("generation-1");
 	progressStore.setGeneration("generation-1");
@@ -133,7 +103,7 @@ async function fixture(t) {
 		req.end();
 		return req;
 	}
-	return { api, apiStore, progressStore, authorizer, certs, catalog, calls, old: client("old", { keepAlive: true }), rotated: client("new", { keepAlive: true }), other: client("other"), subscribe };
+	return { api, apiStore, ledgerPath, progressStore, authorizer, certs, catalog, calls, old: client("old", { keepAlive: true }), rotated: client("new", { keepAlive: true }), other: client("other"), subscribe };
 }
 
 function parseBody(text) {
@@ -220,6 +190,36 @@ test("A06: wrong principals and workspace grants are denied before session acces
 	assert.equal(f.calls.filter(({ method }) => method !== "recoverOperations").length, 0);
 });
 
+test("A06: operation lookup scopes create and session receipts before payload decoding", async (t) => {
+	const f = await fixture(t);
+	const created = await f.old(mutation({ workspaceId: "demo", prompt: "scoped receipt fixture" }));
+	assert.equal(created.status, 202);
+	const { sessionId, requestId } = created.body;
+	const followUpId = randomUUID();
+	f.apiStore.admitOperation({
+		generation: "generation-1", principalId: "operator", requestId: followUpId, kind: "follow_up",
+		target: sessionId, sessionId, runId: randomUUID(), payload: { prompt: "follow-up fixture" }, now: 100,
+	});
+	const lookup = (id) => ({ path: `/v1/operations/${id}`, headers: { "board-worker-generation": "generation-1" } });
+	assert.equal((await f.rotated(lookup(followUpId))).status, 200);
+	f.authorizer.grant({ certificateFingerprint: f.certs.clients.old.fingerprint, principalId: "operator", workspaceIds: ["other"] });
+	const unknown = await f.old(lookup(randomUUID()));
+	assert.equal(unknown.status, 404);
+
+	// A row outside the grant must never reach the JSON decoder.
+	const db = new DatabaseSync(f.ledgerPath);
+	try {
+		db.prepare("UPDATE operations SET payload = 'invalid JSON' WHERE request_id IN (?, ?)").run(requestId, followUpId);
+	} finally {
+		db.close();
+	}
+	for (const id of [requestId, followUpId]) {
+		const hidden = await f.old(lookup(id));
+		assert.equal(hidden.status, unknown.status);
+		assert.deepEqual(hidden.body, unknown.body);
+	}
+});
+
 test("A06: certificate and workspace revocation close streams and existing-connection retries recheck grants", async (t) => {
 	const f = await fixture(t);
 	const created = await f.old(mutation({ workspaceId: "demo", prompt: "revocation fixture" }));
@@ -228,14 +228,53 @@ test("A06: certificate and workspace revocation close streams and existing-conne
 	assert.equal(res.statusCode, 200);
 	res.resume();
 	const closed = new Promise((resolve) => res.once("close", resolve));
+	const rotatedStream = f.subscribe("new", `/v1/sessions/${created.body.sessionId}/events`);
+	const rotatedRes = await new Promise((resolve, reject) => { rotatedStream.once("response", resolve); rotatedStream.once("error", reject); });
+	assert.equal(rotatedRes.statusCode, 200);
+	rotatedRes.resume();
+	let rotatedClosed = false;
+	rotatedRes.once("close", () => { rotatedClosed = true; });
 	f.authorizer.revoke({ certificateFingerprint: f.certs.clients.old.fingerprint, workspaceId: "demo" });
 	await closed;
+	await sleep(100);
+	assert.equal(rotatedClosed, false, "revoking one overlap certificate must not close the other certificate stream");
 	assert.equal((await f.old({ path: `/v1/sessions/${created.body.sessionId}` })).status, 403);
 	assert.equal((await f.rotated({ path: `/v1/sessions/${created.body.sessionId}` })).status, 200);
+	rotatedRes.destroy();
+	rotatedStream.destroy();
 
 	f.authorizer.revoke(f.certs.clients.new.fingerprint);
 	const afterRevocation = await f.rotated().then((response) => response.status).catch(() => "connection-closed");
 	assert.ok(afterRevocation === 403 || afterRevocation === "connection-closed");
+});
+
+test("A06: certificate revocation only visits live TLS sockets", { timeout: 5000 }, async (t) => {
+	const f = await fixture(t);
+	const disconnected = new Promise((resolve) => {
+		f.api.server.once("secureConnection", (socket) => socket.once("close", () => resolve(socket)));
+	});
+	assert.equal((await f.old({ headers: { connection: "close" } })).status, 200);
+	const closedSocket = await disconnected;
+	const connected = once(f.api.server, "secureConnection");
+	assert.equal((await f.old()).status, 200);
+	const [liveSocket] = await connected;
+	const closed = once(liveSocket, "close");
+	const closedDestroy = t.mock.method(closedSocket, "destroy");
+	const descriptor = Object.getOwnPropertyDescriptor(closedSocket, "destroyed");
+	let closedStateReads = 0;
+	Object.defineProperty(closedSocket, "destroyed", {
+		configurable: true,
+		get() { closedStateReads++; return true; },
+	});
+	try {
+		f.authorizer.revoke(f.certs.clients.old.fingerprint);
+	} finally {
+		if (descriptor) Object.defineProperty(closedSocket, "destroyed", descriptor);
+		else delete closedSocket.destroyed;
+	}
+	assert.equal(closedDestroy.mock.callCount(), 0);
+	assert.equal(closedStateReads, 0);
+	await closed;
 });
 
 test("A06: transport rejects missing client certificates and bounds mutation input", async (t) => {
