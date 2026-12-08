@@ -79,6 +79,7 @@ export async function openDashboard(
 		initialSelectedId?: string | null;
 		initialNotice?: string;
 		currentThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+		remoteBackend?: import("../ui/dashboard.ts").DashboardDeps["remoteBackend"];
 	} = {},
 ): Promise<DashboardResult> {
 	ctx.ui.setWorkingVisible(false);
@@ -102,6 +103,7 @@ export async function openDashboard(
 				};
 				const comp = new DashboardComponent(tui, theme as never, keybindings, wrappedDone, {
 					service,
+					remoteBackend: options.remoteBackend,
 					root: service.getRoot(),
 					defaultCwd: ctx.cwd,
 					initialSelectedId: options.initialSelectedId,

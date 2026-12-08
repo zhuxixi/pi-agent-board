@@ -72,7 +72,7 @@ type LaunchModel = {
 	thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
 };
 type LaunchChoice = { model: LaunchModel; thinkingLevel?: ThinkingLevel };
-type LaunchPicker = "cwd" | "model" | "thinking" | null;
+type LaunchPicker = "cwd" | "model" | "thinking" | "workspace" | null;
 
 type Mode = "list" | "select" | "dispatch" | "filter" | "peek" | "reply" | "rename" | "confirm" | "help" | "ptyHelp" | "session" | "evidence" | "launch";
 
@@ -117,10 +117,13 @@ interface LaunchState {
 	thinking: ThinkingLevel;
 	thinkingOptions: ThinkingLevel[];
 	thinkingIndex: number;
+	workspaces: Array<{ workspaceId: string; displayName?: string }>;
+	workspaceIndex: number;
 }
 
 export interface DashboardDeps {
 	service: Service;
+	remoteBackend?: Pick<Service, "rows" | "dispatch" | "reply" | "stop" | "archive"> & { workspaces?: () => Promise<unknown[]>; attachTarget?: (id: string) => Promise<unknown> };
 	root: string;
 	defaultCwd: string;
 	availableModels: LaunchModel[];
@@ -214,7 +217,7 @@ export class DashboardComponent implements Component {
 
 	refresh(): void {
 		const previousSelected = this.selectedId;
-		const all = this.deps.service.rows();
+		const all = [...this.deps.service.rows(), ...(this.deps.remoteBackend?.rows() ?? [])];
 		this.rows = this.filterQuery ? filterRows(all, this.filterQuery) : all;
 		const groups = groupRowsByFolder(this.rows, Date.now());
 		this.listTargets = groups.flatMap((group): ListTarget[] => [
@@ -278,6 +281,10 @@ export class DashboardComponent implements Component {
 	private selectedRow(): Row | null {
 		const id = this.mode === "peek" || this.mode === "reply" ? this.peekId : this.selectedId;
 		return id ? (this.rows.find((r) => r.meta.id === id) ?? this.deps.service.row(id)) : null;
+	}
+
+	private serviceFor(row: Row): Service {
+		return (row.meta.remote && this.deps.remoteBackend ? this.deps.remoteBackend : this.deps.service) as Service;
 	}
 
 	private selectionCount(): number {
@@ -664,7 +671,7 @@ export class DashboardComponent implements Component {
 			return;
 		}
 		if (matchesKey(data, Key.down)) {
-			launch.fieldIndex = launch.fieldIndex === 4 ? 0 : launch.fieldIndex + 1;
+			launch.fieldIndex = launch.fieldIndex === 5 ? 0 : launch.fieldIndex + 1;
 			return;
 		}
 		if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
@@ -691,16 +698,22 @@ export class DashboardComponent implements Component {
 		if (matchesKey(data, Key.up)) {
 			if (launch.picker === "cwd") launch.cwdSuggestionIndex = Math.max(0, launch.cwdSuggestionIndex - 1);
 			else if (launch.picker === "model") launch.modelIndex = Math.max(0, launch.modelIndex - 1);
+			else if (launch.picker === "workspace") launch.workspaceIndex = Math.max(0, launch.workspaceIndex - 1);
 			else launch.thinkingIndex = Math.max(0, launch.thinkingIndex - 1);
 			return;
 		}
 		if (matchesKey(data, Key.down)) {
 			if (launch.picker === "cwd") launch.cwdSuggestionIndex = Math.min(Math.max(0, launch.cwdSuggestions.length - 1), launch.cwdSuggestionIndex + 1);
 			else if (launch.picker === "model") launch.modelIndex = Math.min(Math.max(0, launch.modelFiltered.length - 1), launch.modelIndex + 1);
+			else if (launch.picker === "workspace") launch.workspaceIndex = Math.min(Math.max(0, launch.workspaces.length - 1), launch.workspaceIndex + 1);
 			else launch.thinkingIndex = Math.min(Math.max(0, launch.thinkingOptions.length - 1), launch.thinkingIndex + 1);
 			return;
 		}
 		if (matchesKey(data, Key.enter)) {
+			if (launch.picker === "workspace") {
+				launch.picker = null;
+				return;
+			}
 			if (launch.picker === "cwd") {
 				const selected = launch.cwdSuggestions[launch.cwdSuggestionIndex] ?? resolveDirectoryValue(launch.cwdQuery, launch.cwd);
 				if (!selected) {
@@ -793,6 +806,10 @@ export class DashboardComponent implements Component {
 			this.launch.action = this.launch.action === "attach" ? "background" : "attach";
 			return;
 		}
+		if (this.launch.fieldIndex === 5 && this.deps.remoteBackend?.workspaces) {
+			this.openLaunchPicker("workspace");
+			return;
+		}
 	}
 
 	private openLaunchDialog(): void {
@@ -806,6 +823,11 @@ export class DashboardComponent implements Component {
 		}
 		this.launch = this.buildLaunchState(defaults.cwd, defaults.model, defaults.thinking);
 		this.mode = "launch";
+		if (this.deps.remoteBackend?.workspaces) void this.deps.remoteBackend.workspaces().then((items) => {
+			if (!this.launch) return;
+			this.launch.workspaces = items as LaunchState["workspaces"];
+			this.tui.requestRender();
+		}).catch(() => {});
 		this.inputNotice = null;
 	}
 
@@ -864,6 +886,8 @@ export class DashboardComponent implements Component {
 			thinking,
 			thinkingOptions,
 			thinkingIndex,
+			workspaces: [],
+			workspaceIndex: 0,
 		};
 	}
 
@@ -989,6 +1013,7 @@ export class DashboardComponent implements Component {
 		const launchCwd = launchOpts?.cwd ?? this.deps.defaultCwd;
 		const launchModel = launchOpts?.model ?? (this.launch?.model ? canonicalModelRef(this.launch.model) : null);
 		const launchThinking = launchOpts?.thinkingLevel ?? this.launch?.thinking ?? this.deps.currentThinkingLevel;
+		const workspaceId = this.launch?.workspaces[this.launch.workspaceIndex]?.workspaceId;
 		// Clear synchronously, BEFORE the async dispatch: closes the double-submit
 		// window — a second Enter during the coordinator round-trip (mark_queued
 		// lands before the runner spawns, issue #91) must not re-dispatch.
@@ -1000,10 +1025,11 @@ export class DashboardComponent implements Component {
 		// dispatch is async (mark_queued routes through the view-state coordinator
 		// before the runner spawns, issue #91); notices/attach land when it settles.
 		void Promise.resolve(
-			this.deps.service.dispatch(text, {
+			(workspaceId && this.deps.remoteBackend ? this.deps.remoteBackend : this.deps.service).dispatch(text, {
 				cwd: launchCwd,
 				model: launchModel,
 				thinkingLevel: launchThinking,
+				...(workspaceId ? { workspaceId } : {}),
 			}),
 		).then((res) => {
 			if (!res.ok) {
@@ -1052,7 +1078,7 @@ export class DashboardComponent implements Component {
 		}
 		// reply() is async since issue #70 A13 (ack-gated host delivery); the
 		// result (sent vs queued) only shapes the notice.
-		const res = await this.deps.service.reply(row.meta.id, text);
+		const res = await this.serviceFor(row).reply(row.meta.id, text);
 		const notice = replyNotice(res);
 		this.notice(notice.text, notice.level);
 		this.setInput("");
@@ -1090,7 +1116,7 @@ export class DashboardComponent implements Component {
 		const row = this.selectedRow();
 		if (!row) return;
 		if (!row.alive && !row.hostAlive) return this.notice("No active run or host to stop", "warn");
-		const res = this.deps.service.stop(row.meta.id);
+		const res = this.serviceFor(row).stop(row.meta.id);
 		this.notice(res.ok ? "Stopping…" : (res.error ?? "Stop failed"), res.ok ? "info" : "warn");
 	}
 
@@ -1202,7 +1228,7 @@ export class DashboardComponent implements Component {
 			this.deleteArm = null;
 			// archive is async (routes through the view-state coordinator, issue #91);
 			// the notice + refresh land when the command settles.
-			void Promise.resolve(this.deps.service.archive(row.meta.id)).then((res) => {
+			void Promise.resolve(this.serviceFor(row).archive(row.meta.id)).then((res) => {
 				if (!res.ok) this.notice(res.error ?? "Delete failed", "error");
 				else this.notice(`Deleted "${row.meta.name}"`, "info");
 				this.refresh();
@@ -1224,7 +1250,7 @@ export class DashboardComponent implements Component {
 			onYes: () => {
 				// archive is async (routes through the view-state coordinator, issue #91);
 				// the notice + refresh land when the command settles.
-				void Promise.resolve(this.deps.service.archive(row.meta.id)).then((res) => {
+				void Promise.resolve(this.serviceFor(row).archive(row.meta.id)).then((res) => {
 					if (!res.ok) this.notice(res.error ?? "Delete failed", "error");
 					else this.notice(`Deleted "${row.meta.name}"`, "info");
 					this.refresh();
@@ -1801,8 +1827,12 @@ export class DashboardComponent implements Component {
 		lines.push(this.renderLaunchField(inner, 2, `model    ${launch.model ? formatLaunchModel(launch.model) : "default"}`, launch.picker === null && launch.fieldIndex === 2));
 		lines.push(this.renderLaunchField(inner, 3, `thinking ${launch.thinking}`, launch.picker === null && launch.fieldIndex === 3));
 		lines.push(this.renderLaunchField(inner, 4, `action   ${launch.action === "attach" ? "start & attach" : "start in background"}`, launch.picker === null && launch.fieldIndex === 4));
+		if (this.deps.remoteBackend) lines.push(this.renderLaunchField(inner, 5, `workspace ${launch.workspaces[launch.workspaceIndex]?.displayName ?? launch.workspaces[launch.workspaceIndex]?.workspaceId ?? "select workspace"}`, launch.picker === null && launch.fieldIndex === 5));
 		lines.push("");
-		if (launch.picker === "cwd") {
+		if (launch.picker === "workspace") {
+			lines.push(t.fg("warning", "workspace›"));
+			lines.push(...this.renderLaunchSuggestions(inner, launch.workspaces, launch.workspaceIndex, (item) => item.displayName ?? item.workspaceId));
+		} else if (launch.picker === "cwd") {
 			lines.push(t.fg("warning", `cwd› ${singleLineInput(launch.cwdQuery)}${cursor()}`));
 			if (launch.cwdPickerMode === "favorites") {
 				const counts = new Map(launch.cwdRanked.map((entry) => [entry.path, entry.count]));
