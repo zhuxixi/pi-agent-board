@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, renameSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, renameSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -10,6 +10,7 @@ import { tryAcquireOwnedViewLock } from "../core/locks.mjs";
 import { hostPath, hostedControlEndpoint, metaPath, sessionFilePath, statePath } from "../core/paths.mjs";
 import { currentProcessIdentity, isAlive } from "../core/pid.mjs";
 import { readProcessStartToken } from "../core/process-identity-probe.mjs";
+import { parseSessionText } from "../core/session-view.mjs";
 import { addToRoster, createView, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
 import { ApiProblem, requestFingerprint } from "./protocol.mjs";
 import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
@@ -17,6 +18,7 @@ import { planWorktree, provisionWorktree } from "./workspace-registry.mjs";
 
 const START_TIMEOUT_MS = 15_000;
 const HELLO_TIMEOUT_MS = 500;
+const MAX_TRANSCRIPT_READ_BYTES = 4 * 1024 * 1024;
 
 /** Own remote host launch, queue dispatch, and reconciliation for one worker. */
 export function createExecutorAdapter({
@@ -361,17 +363,24 @@ export function createExecutorAdapter({
 		return store.completeArchive(receipt, { fence: queue.archiveFence, exit: queue.archiveExit, now: now() });
 	}
 
-	function listSessions({ includeArchived = false } = {}) {
+	function listSessions({ includeArchived = false, workspaceIds } = {}) {
 		requireStores();
+		const allowedWorkspaces = workspaceIds === undefined ? null : new Set(workspaceIds);
 		return readRoster(root).views.flatMap((sessionId) => {
 			const meta = readMeta(root, sessionId);
-			if (meta?.remote?.workerId !== workerId) return [];
+			if (meta?.remote?.workerId !== workerId || (allowedWorkspaces && !allowedWorkspaces.has(meta.remote.workspaceId))) return [];
 			const archive = store.getSessionArchive(sessionId);
 			if (!archive && !store.getCheckoutReservation(sessionId)) return [];
 			const state = archive?.receipt.state ?? (meta.archived ? "archived" : "current");
 			if (state === "archived" && includeArchived !== true) return [];
 			return [{ sessionId, workspaceId: meta.remote.workspaceId, name: meta.name, state, sessionFile: meta.sessionFile }];
 		});
+	}
+
+	function readTranscript(sessionId, { workspaceId } = {}) {
+		const session = listSessions({ includeArchived: true, ...(workspaceId !== undefined && { workspaceIds: [workspaceId] }) })
+			.find((entry) => entry.sessionId === sessionId);
+		return session ? readBoundedSessionView(session.sessionFile) : null;
 	}
 
 	function tryAcquireQueueLock(sessionId) {
@@ -621,8 +630,34 @@ export function createExecutorAdapter({
 
 	return {
 		ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop, archiveSession,
-		listSessions, recoverOperations, observations, hooks,
+		listSessions, readTranscript, recoverOperations, observations, hooks,
 	};
+}
+
+function readBoundedSessionView(sessionFile) {
+	if (!sessionFile || !existsSync(sessionFile)) return { header: null, items: [], error: "Session file not created yet." };
+	try {
+		const size = statSync(sessionFile).size;
+		const length = Math.min(size, MAX_TRANSCRIPT_READ_BYTES);
+		let text;
+		if (length === size) {
+			text = readFileSync(sessionFile, "utf8");
+		} else {
+			const descriptor = openSync(sessionFile, "r");
+			try {
+				const buffer = Buffer.allocUnsafe(length);
+				const bytesRead = readSync(descriptor, buffer, 0, length, size - length);
+				text = buffer.subarray(0, bytesRead).toString("utf8");
+			} finally {
+				closeSync(descriptor);
+			}
+			const firstNewline = text.indexOf("\n");
+			text = firstNewline === -1 ? "" : text.slice(firstNewline + 1);
+		}
+		return { ...parseSessionText(text), truncated: length !== size };
+	} catch (error) {
+		return { header: null, items: [], error: `Couldn't read session: ${error instanceof Error ? error.message : String(error)}` };
+	}
 }
 
 function hostIsLive(host) {

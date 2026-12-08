@@ -69,6 +69,11 @@ export function openRequestStore(dbPath) {
 			session_id TEXT PRIMARY KEY,
 			archive TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS certificate_grants (
+			fingerprint TEXT PRIMARY KEY,
+			principal_id TEXT NOT NULL,
+			workspace_ids TEXT NOT NULL
+		);
 		CREATE INDEX IF NOT EXISTS checkout_reservations_workspace ON checkout_reservations(workspace_id);
 		CREATE INDEX IF NOT EXISTS operations_request_id ON operations(request_id);
 		CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
@@ -145,6 +150,32 @@ export function openRequestStore(dbPath) {
 			input.now,
 		);
 		return getOperation(input);
+	}
+
+	function putGrant({ certificateFingerprint, principalId, workspaceIds }) {
+		db.prepare(`
+			INSERT INTO certificate_grants(fingerprint, principal_id, workspace_ids) VALUES (?, ?, ?)
+			ON CONFLICT(fingerprint) DO UPDATE SET
+				principal_id = excluded.principal_id,
+				workspace_ids = excluded.workspace_ids
+		`).run(certificateFingerprint, principalId, encodeJson(workspaceIds));
+		return getGrant(certificateFingerprint);
+	}
+
+	function getGrant(certificateFingerprint) {
+		const row = db.prepare("SELECT * FROM certificate_grants WHERE fingerprint = ?").get(certificateFingerprint);
+		return row ? grantMetadata(row) : null;
+	}
+
+	function listGrants({ principalId } = {}) {
+		const rows = principalId === undefined
+			? db.prepare("SELECT * FROM certificate_grants ORDER BY fingerprint").all()
+			: db.prepare("SELECT * FROM certificate_grants WHERE principal_id = ? ORDER BY fingerprint").all(principalId);
+		return rows.map(grantMetadata);
+	}
+
+	function deleteGrant(certificateFingerprint) {
+		return db.prepare("DELETE FROM certificate_grants WHERE fingerprint = ?").run(certificateFingerprint).changes === 1;
 	}
 
 	function getSessionArchive(sessionId) {
@@ -401,6 +432,10 @@ export function openRequestStore(dbPath) {
 		completeArchive,
 		getSessionArchive,
 		getCheckoutReservation,
+		putGrant,
+		getGrant,
+		listGrants,
+		deleteGrant,
 		getOperation,
 		setOperationState,
 		listUnsettledOperations,
@@ -448,6 +483,14 @@ function readTransaction(db, work) {
 		}
 		throw error;
 	}
+}
+
+function grantMetadata(row) {
+	return {
+		certificateFingerprint: row.fingerprint,
+		principalId: row.principal_id,
+		workspaceIds: decodeJson(row.workspace_ids),
+	};
 }
 
 function operationReceipt(row) {
