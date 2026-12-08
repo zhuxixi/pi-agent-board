@@ -265,17 +265,13 @@ export function createExecutorAdapter({
 	}
 
 	function archiveBlock(sessionId, queue) {
-		const archive = store.getSessionArchive(sessionId);
-		if (archive) return `session_${archive.receipt.state}`;
 		if ((queue ?? (executorStore && readQueue(sessionId)))?.archiveFence) return "session_archiving";
 	}
 
 	async function admit(input, kind, payload) {
 		const { sessionId } = input;
 		const candidate = operationCandidate(input, kind, payload);
-		if (!store.getCheckoutReservation(sessionId) && !store.getSessionArchive(sessionId)) {
-			throw new ApiProblem(404, "unknown_session", "unknown_session");
-		}
+		if (!store.getCheckoutReservation(sessionId)) throw new ApiProblem(404, "unknown_session", "unknown_session");
 		const result = await withQueueLock(sessionId, async () => {
 			const archival = archiveBlock(sessionId);
 			if (archival) {
@@ -305,64 +301,68 @@ export function createExecutorAdapter({
 		return result;
 	}
 
-	async function archiveSession(input) {
-		const discardQueued = input.discardQueued === true;
-		const candidate = operationCandidate(input, "archive", discardQueued ? { discardQueued } : {});
-		const { sessionId } = candidate;
+	async function prepareArchive({ sessionId, discardQueued = false }) {
 		const reservation = store.getCheckoutReservation(sessionId);
-		const ownership = reservation ?? store.getSessionArchive(sessionId)?.reservation;
 		const pendingView = reservation && fileAbsent(metaPath(root, sessionId));
-		if (!ownership || (!pendingView && !matchingView(ownership, true))) throw new ApiProblem(404, "unknown_session", "unknown_session");
-		matchingOperation(candidate);
-		const result = await withQueueLock(sessionId, async () => {
-			const receipt = matchingOperation(candidate);
-			let archive = store.getSessionArchive(sessionId);
-			if (archive && !receipt) throw problem(`session_${archive.receipt.state}`);
-			let attachClosed = false;
-			if (!archive) {
-				let hostedBusy = false;
-				const queue = await reconcileQueue(collectOperations(readQueue(sessionId)), false, (hello) => {
-					hostedBusy = ["run_pending", "session_busy", "pending_messages"].includes(hello?.code);
-				});
-				if (queue.archiveFence) throw problem("recovery_required");
-				const { code, cancelled } = archiveAdmission(queue, discardQueued, hostedBusy);
-				if (code) throw problem(code);
-				if (!queue.hostInstanceId) throw problem("recovery_required");
-				const admitted = store.admitArchive(candidate, { cancelled, hostInstanceId: queue.hostInstanceId });
-				attachClosed = await closeArchiveAttach(admitted);
-				await hooks.afterApiCommit?.(admitted);
-				archive = store.getSessionArchive(sessionId);
-			}
-			return reconcileArchive(archive, { attachClosed });
+		if (!reservation || (!pendingView && !matchingView(reservation, true))) throw new ApiProblem(404, "unknown_session", "unknown_session");
+		return withQueueLock(sessionId, async () => {
+			let hostedBusy = false;
+			const queue = await reconcileQueue(collectOperations(readQueue(sessionId)), false, (hello) => {
+				hostedBusy = ["run_pending", "session_busy", "pending_messages"].includes(hello?.code);
+			});
+			if (queue.archiveFence) throw problem("session_archiving");
+			const { code, cancelled = [] } = archiveAdmission(queue, discardQueued, hostedBusy);
+			if (code) throw problem(code);
+			if (!queue.hostInstanceId) throw problem("recovery_required");
+			return { hostInstanceId: queue.hostInstanceId, cancelled };
 		});
-		const latest = result ?? matchingOperation(candidate);
-		if (!latest) throw problem("session_busy");
-		return latest;
 	}
 
-	async function closeArchiveAttach({ sessionId, requestId }) {
-		if (!closeAttachChannel && !hooks.closeAttach) return false;
-		closeAttachChannel?.(sessionId);
-		await hooks.closeAttach?.({ sessionId, requestId, destination: "workspace_list" });
-		return true;
+	async function beginArchive({ requestId, sessionId, receipt, reservation, cancelled, hostInstanceId }) {
+		return withQueueLock(sessionId, async () => {
+			requireStores(receipt.generation);
+			let hostedBusy = false;
+			let queue = await reconcileQueue(collectOperations(readQueue(sessionId)), false, (hello) => {
+				hostedBusy = ["run_pending", "session_busy", "pending_messages"].includes(hello?.code);
+			});
+			if (!queue.archiveFence) {
+				const eligible = archiveAdmission(queue, receipt.payload.discardQueued === true, hostedBusy);
+				const sameCancelled = (eligible.cancelled ?? []).length === cancelled.length
+					&& cancelled.every((item) => eligible.cancelled?.some((candidate) => sameOperation(item, candidate)));
+				if (eligible.code || !sameCancelled || queue.hostInstanceId !== hostInstanceId) {
+					appendDiagnosticOnce(root, sessionId, { level: "warn", code: "archive_admission_retry", message: "Archive admission changed before executor fencing", details: { requestId } }, { match: ["requestId"] });
+					return { retry: true };
+				}
+				const fence = { sessionId, generation: receipt.generation, principalId: receipt.principalId, requestId, hostInstanceId };
+				queue = changeQueue(queue, { type: "archive_fence", fence, cancelled });
+			}
+			if (!sameOperation(queue.archiveFence, receipt) || queue.archiveFence.hostInstanceId !== hostInstanceId) throw problem("recovery_required");
+			publishArchiveTransition(receipt, queue, "archiving");
+			return reconcileArchiveExecutor({ receipt, reservation });
+		});
 	}
 
-	async function reconcileArchive({ receipt, reservation, hostInstanceId, cancelled }, { attachClosed = false } = {}) {
-		const { sessionId, generation, principalId, requestId } = receipt;
-		requireStores(generation);
-		const fence = { sessionId, generation, principalId, requestId, hostInstanceId };
-		let queue = reduceQueue(readQueue(sessionId), { type: "archive_fence", fence, cancelled });
-		if (!sameOperation(queue.archiveFence, fence) || queue.archiveFence.hostInstanceId !== hostInstanceId) {
-			throw problem("recovery_required");
-		}
-		// The API archive record survives a crash after either ledger commit. Publish
-		// under the queue lock with durable deduplication, including the fence on admission.
-		publishArchiveTransition(receipt, queue, "archiving");
-		if (receipt.state === "archived") {
-			publishArchiveTransition(receipt, queue, "archived");
-			return receipt;
-		}
-		if (!queue.archiveAttachClosed && (attachClosed || await closeArchiveAttach(receipt))) {
+	async function reconcileArchive({ requestId, sessionId, receipt, reservation }) {
+		return withQueueLock(sessionId, async () => {
+			requireStores(receipt.generation);
+			let queue = readQueue(sessionId);
+			if (!queue.archiveFence) return { retry: true };
+			return reconcileArchiveExecutor({ receipt, reservation, requestId });
+		});
+	}
+
+	async function archiveEvidence({ requestId, sessionId }) {
+		const queue = readQueue(sessionId);
+		if (queue.archiveFence?.requestId !== requestId) return {};
+		return { fence: queue.archiveFence, exit: queue.archiveExit };
+	}
+
+	async function reconcileArchiveExecutor({ receipt, reservation, requestId = receipt.requestId }) {
+		const { sessionId } = receipt;
+		let queue = readQueue(sessionId);
+		if (!queue.archiveFence || queue.archiveFence.requestId !== requestId) return { retry: true };
+		const hostInstanceId = queue.archiveFence.hostInstanceId;
+		if (!queue.archiveAttachClosed && await closeArchiveAttach({ sessionId, requestId })) {
 			queue = changeQueue(queue, { type: "archive_attach_closed" });
 		}
 		if (!queue.archiveExit) {
@@ -377,18 +377,20 @@ export function createExecutorAdapter({
 					queue = changeQueue(queue, { type: "archive_exit", exit: { ...processes, verifiedAt: now() } });
 				}
 			}
-			if (!queue.archiveExit) {
-				appendDiagnosticOnce(root, sessionId, {
-					level: "warn", code: "archive_shutdown_unverified", message: "Waiting for verified remote runner and Pi exit",
-					details: { hostInstanceId, requestId },
-				}, { match: ["hostInstanceId", "requestId"] });
-				return receipt;
-			}
 		}
-		requireStores(generation);
-		const completed = store.completeArchive(receipt, { fence: queue.archiveFence, exit: queue.archiveExit, now: now() });
-		publishArchiveTransition(completed, queue, "archived");
-		return completed;
+		publishArchiveTransition(receipt, queue, "archiving");
+		if (!queue.archiveExit) appendDiagnosticOnce(root, sessionId, {
+			level: "warn", code: "archive_shutdown_unverified", message: "Waiting for verified remote runner and Pi exit",
+			details: { hostInstanceId, requestId },
+		}, { match: ["hostInstanceId", "requestId"] });
+		return { fence: queue.archiveFence, exit: queue.archiveExit };
+	}
+
+	async function closeArchiveAttach({ sessionId, requestId }) {
+		if (!closeAttachChannel && !hooks.closeAttach) return false;
+		closeAttachChannel?.(sessionId);
+		await hooks.closeAttach?.({ sessionId, requestId, destination: "workspace_list" });
+		return true;
 	}
 
 	function listSessions({ includeArchived = false, workspaceIds } = {}) {
@@ -397,9 +399,10 @@ export function createExecutorAdapter({
 		return readRoster(root).views.flatMap((sessionId) => {
 			const meta = readMeta(root, sessionId);
 			if (meta?.remote?.workerId !== workerId || (allowedWorkspaces && !allowedWorkspaces.has(meta.remote.workspaceId))) return [];
-			const archive = store.getSessionArchive(sessionId);
-			if (!archive && !store.getCheckoutReservation(sessionId)) return [];
-			const state = archive?.receipt.state ?? (meta.archived ? "archived" : "current");
+			const queue = executorStore.getSessionSnapshot(sessionId)?.snapshot?.queue;
+			if (!queue?.archiveFence && !store.getCheckoutReservation(sessionId)) return [];
+			const archiveState = executorStore.getSessionSnapshot(sessionId)?.snapshot?.archive?.state;
+			const state = archiveState ?? (queue?.archiveFence ? "archiving" : (meta.archived ? "archived" : "current"));
 			if (state === "archived" && includeArchived !== true) return [];
 			return [{ sessionId, workspaceId: meta.remote.workspaceId, name: meta.name, state, sessionFile: meta.sessionFile }];
 		});
@@ -444,15 +447,9 @@ export function createExecutorAdapter({
 		for (const sessionId of readRoster(root).views) {
 			if (readMeta(root, sessionId)?.remote?.workerId === workerId && store.getCheckoutReservation(sessionId)) sessions.add(sessionId);
 		}
-		for (const sessionId of store.listTerminalArchiveSessionIds(generation)) sessions.add(sessionId);
 		if (resolveUnknown) sessions.add(resolveUnknown);
 		for (const sessionId of sessions) {
 			await withQueueLock(sessionId, async () => {
-				const archive = store.getSessionArchive(sessionId);
-				if (archive) {
-					if (matchingView(archive.reservation, true)) await reconcileArchive(archive);
-					return;
-				}
 				const current = readQueue(sessionId);
 				if (current.archiveFence) return;
 				const queue = await reconcileQueue(collectOperations(current), sessionId === resolveUnknown);
@@ -695,7 +692,12 @@ export function createExecutorAdapter({
 	}
 
 	return {
-		ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop, archiveSession,
+		ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop,
+		prepareArchive, beginArchive, reconcileArchive, archiveEvidence,
+		publishArchiveTerminal(receipt) {
+			const queue = readQueue(receipt.sessionId);
+			publishArchiveTransition(receipt, queue, "archived");
+		},
 		listSessions, readTranscript, recoverOperations, observations, hooks, resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};
 }

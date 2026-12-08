@@ -216,13 +216,12 @@ export function openRequestStore(dbPath) {
 				WHERE generation = ? AND session_id = ? AND kind IN ('create', 'follow_up', 'stop') AND state IN ('queued', 'running')
 			`).get(generation, sessionId);
 			if (remaining) throw new ApiProblem(409, "recovery_required", "recovery_required");
-			const receipt = insertOperation(input, fingerprint, "archiving");
+			const receipt = insertOperation({ ...input, hostInstanceId }, fingerprint, "archiving");
 			const archive = {
 				receipt, reservation, hostInstanceId,
 				cancelled: cancelled.map(({ generation, principalId, requestId, runId }) => ({ generation, principalId, requestId, runId, state: "cancelled" })),
 			};
 			db.prepare("INSERT INTO session_archives(session_id, archive) VALUES(?, ?)").run(sessionId, encodeJson(archive));
-			writeSessionEvent({ sessionId, kind: "archiving", payload: { archive }, now });
 			return receipt;
 		});
 	}
@@ -253,7 +252,6 @@ export function openRequestStore(dbPath) {
 			archive.receipt = getOperation(identity);
 			archive.exit = exit;
 			db.prepare("UPDATE session_archives SET archive = ? WHERE session_id = ?").run(encodeJson(archive), sessionId);
-			writeSessionEvent({ sessionId, kind: "archived", payload: { archive }, now });
 			return archive.receipt;
 		});
 	}

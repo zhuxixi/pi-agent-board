@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import https from "node:https";
 import { ATTACH_UPGRADE_PATH, createAttachRelay } from "./attach-relay.mjs";
+import { createAdmissionService } from "./admission-service.mjs";
 
 import { ApiProblem, errorBody, parseRequest, sanitizeTerminalText } from "./protocol.mjs";
 import { planWorktree } from "./workspace-registry.mjs";
@@ -15,8 +16,9 @@ const POLL_MS = 50;
 const HEARTBEAT_MS = 15_000;
 
 /** HTTPS/mTLS transport for protocol v1. WebSocket upgrades go to the attach relay. */
-export function createRemoteApi({ store, executor, registry, authorizer, tls, clock = Date.now, workerId = null, root = process.cwd(), attachRelay = null }) {
+export function createRemoteApi({ store, executor, admission = null, registry, authorizer, tls, clock = Date.now, workerId = null, root = process.cwd(), attachRelay = null }) {
 	if (!store || !executor || !registry || !authorizer || !tls) throw new TypeError("Remote API dependencies are required");
+	admission ??= executor.prepareArchive ? createAdmissionService({ store, executor, now: clock }) : null;
 	if (store.getSessionSnapshot === undefined || store.readEventsAfter === undefined) {
 		throw new TypeError("The composed store must expose the executor progress log");
 	}
@@ -173,7 +175,7 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 		if (request.kind === "follow_up") receipt = await executor.enqueueFollowUp(input);
 		else if (request.kind === "stop") receipt = await executor.requestStop(input);
 		else {
-			receipt = await executor.archiveSession(input);
+			receipt = admission ? await admission.archive(input) : await executor.archiveSession(input);
 			if (!removeAttachCloser && ["archiving", "archived"].includes(receipt?.state)) relay?.closeSession(session.sessionId);
 		}
 		if (!receipt) throw new ApiProblem(500, "internal_error", "internal_error");

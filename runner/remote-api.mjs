@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 
 import { createService } from "../src/runtime/service.mjs";
 import { createAuthorizer } from "../src/remote/authz.mjs";
+import { createAdmissionService } from "../src/remote/admission-service.mjs";
 import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
 import { createRemoteApi } from "../src/remote/http-api.mjs";
 import { openReceiptStore } from "../src/remote/receipt-store.mjs";
@@ -38,6 +39,7 @@ export function runRemoteApi({
 		const executor = injectedExecutor ?? createExecutorAdapter({
 			root, service, store, receipts, registry, workerId, now: clock, executorStore, generation: activeGeneration,
 		});
+		const admission = createAdmissionService({ store, executor, now: clock });
 		// R13: progress methods come only from the executor's queue log. All
 		// receipt, reservation, and grant methods remain those of the API ledger.
 		const composedStore = {
@@ -45,10 +47,11 @@ export function runRemoteApi({
 			getSessionSnapshot: executorStore.getSessionSnapshot,
 			readEventsAfter: executorStore.readEventsAfter,
 		};
-		const api = createRemoteApi({ store: composedStore, executor, registry, authorizer, tls, clock, workerId, root });
+		const api = createRemoteApi({ store: composedStore, executor, admission, registry, authorizer, tls, clock, workerId, root });
 		return {
 			...api,
 			executor,
+			admission,
 			authorizer,
 			store,
 			executorStore,

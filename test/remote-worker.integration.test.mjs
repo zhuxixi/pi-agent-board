@@ -24,6 +24,7 @@ import { selectIdleHostsToEvict } from "../src/core/warm-host-sweeper.mjs";
 import { createService } from "../src/runtime/service.mjs";
 import { createHostedControlCore } from "../src/remote/hosted-control-server.ts";
 import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
+import { createAdmissionService } from "../src/remote/admission-service.mjs";
 import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
 import { planWorktree } from "../src/remote/workspace-registry.mjs";
@@ -406,11 +407,22 @@ function queueFixture(t, { socket = false, launchHost, maxWriters } = {}) {
 		return { hello, result };
 	};
 	t.after(() => control?.close());
-	const adapter = (options = {}) => f.adapter({
-		executorStore, generation: "g1", principalId: "operator",
-		...(socket ? { hostedExchange: undefined, hostedControlFactory: undefined } : { hostedExchange: exchange }),
-		...options,
-	});
+	const adapter = (options = {}) => {
+		const executor = f.adapter({
+			executorStore, generation: "g1", principalId: "operator",
+			...(socket ? { hostedExchange: undefined, hostedControlFactory: undefined } : { hostedExchange: exchange }),
+			...options,
+		});
+		const admission = createAdmissionService({ store: options.store ?? f.store, executor, now: () => 42 });
+		return {
+			...executor,
+			archiveSession: (input) => admission.archive({ generation: "g1", principalId: "operator", ...input }),
+			async recoverOperations(input) {
+				await executor.recoverOperations(input);
+				await admission.recoverArchives();
+			},
+		};
+	};
 	const follow = (prompt, extra = {}) => ({ sessionId: req.input.sessionId, requestId: randomUUID(), prompt, ...extra });
 	const receipt = (input, principalId = "operator") => f.store.getOperation({ generation: "g1", principalId, requestId: input.requestId });
 	const emit = (type, payload = {}) => control.emit({ type, ...payload });
@@ -913,19 +925,16 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	f.start("first prompt");
 	f.settle();
 	const archive = archiveRequest(f, { discardQueued: true });
-	const fault = new DatabaseSync(f.ledgerPath);
-	t.after(() => fault.close());
-	function failEvent(kind) {
-		fault.exec(`CREATE TRIGGER fail_archive_event BEFORE INSERT ON events WHEN NEW.kind = '${kind}'
-			BEGIN SELECT RAISE(ABORT, 'archive event unavailable'); END`);
-	}
-	failEvent("archiving");
-	await assert.rejects(worker.archiveSession(archive), /archive event unavailable/);
+	const apiFault = new DatabaseSync(f.ledgerPath);
+	t.after(() => apiFault.close());
+	apiFault.exec(`CREATE TRIGGER fail_archive_admission BEFORE INSERT ON operations WHEN NEW.kind = 'archive'
+		BEGIN SELECT RAISE(ABORT, 'archive admission unavailable'); END`);
+	await assert.rejects(worker.archiveSession(archive), /archive admission unavailable/);
 	assert.equal(f.receipt(archive), null);
 	assert.equal(f.receipt(follow).state, "queued");
 	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
 	assert.equal(readHost(f.root, sessionId).state, "alive");
-	fault.exec("DROP TRIGGER fail_archive_event");
+	apiFault.exec("DROP TRIGGER fail_archive_admission");
 	const crashed = f.adapter({ hooks: { afterApiCommit() { throw new Error("crash before executor fence"); } } });
 	await assert.rejects(crashed.archiveSession(archive), /crash before executor fence/);
 	assert.equal(f.receipt(archive).state, "archiving");
@@ -933,11 +942,22 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
 	assert.equal(readHost(f.root, sessionId).state, "alive");
 	await assert.rejects(worker.enqueueFollowUp(f.follow("arrives before the executor fence")), { status: 409, code: "session_archiving" });
-	const anchor = f.store.getSessionSnapshot(sessionId);
+	const executorFault = new DatabaseSync(f.receiptPath);
+	t.after(() => executorFault.close());
+	executorFault.exec(`CREATE TRIGGER fail_executor_archive BEFORE INSERT ON events WHEN NEW.kind = 'archiving'
+		BEGIN SELECT RAISE(ABORT, 'executor archive publication unavailable'); END`);
+	await assert.rejects(worker.archiveSession(archive), /executor archive publication unavailable/);
+	assert.equal(f.receipt(archive).state, "archiving");
+	assert.equal(f.receipt(follow).state, "cancelled");
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
+	assert.equal(readHost(f.root, sessionId).state, "alive");
+	executorFault.exec("DROP TRIGGER fail_executor_archive");
 	const executorAnchor = f.executorStore.getSessionSnapshot(sessionId);
 	assert.equal(executorAnchor.snapshot.archive, undefined);
-	assert.equal(anchor.snapshot.archive.receipt.state, "archiving");
-	assert.deepEqual(anchor.snapshot.archive.cancelled.map(({ requestId, state }) => ({ requestId, state })), [
+	assert.equal(f.store.getSessionSnapshot(sessionId), null);
+	assert.deepEqual(f.store.getOperation({ generation: "g1", principalId: "operator", requestId: archive.requestId }).state, "archiving");
+	assert.deepEqual(f.receipt(follow).state, "cancelled");
+	assert.deepEqual(f.store.getSessionArchive(sessionId).cancelled.map(({ requestId, state }) => ({ requestId, state })), [
 		{ requestId: follow.requestId, state: "cancelled" },
 	]);
 	await worker.recoverOperations();
@@ -945,21 +965,21 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	assert.equal(f.context.prompts.length, 1);
 	const [{ runner, child }] = f.processes;
 	await Promise.all([terminateArchiveProcess(runner), terminateArchiveProcess(child)]);
-	failEvent("archived");
-	await assert.rejects(worker.recoverOperations(), /archive event unavailable/);
-	assert.equal(f.receipt(archive).state, "archiving");
-	assert.ok(f.store.getCheckoutReservation(sessionId));
+	executorFault.exec(`CREATE TRIGGER fail_executor_archived BEFORE INSERT ON events WHEN NEW.kind = 'archived'
+		BEGIN SELECT RAISE(ABORT, 'executor archive publication unavailable'); END`);
+	await assert.rejects(worker.recoverOperations(), /executor archive publication unavailable/);
+	assert.equal(f.receipt(archive).state, "archived");
+	assert.equal(f.store.getCheckoutReservation(sessionId), null);
 	assert.ok(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveExit);
-	fault.exec("DROP TRIGGER fail_archive_event");
-	const executorFault = new DatabaseSync(f.receiptPath);
-	t.after(() => executorFault.close());
-	executorFault.exec(`CREATE TRIGGER fail_release_publication BEFORE INSERT ON events WHEN NEW.kind = 'archived'
+	executorFault.exec("DROP TRIGGER fail_executor_archived");
+	const executorReleaseFault = new DatabaseSync(f.receiptPath);
+	t.after(() => executorReleaseFault.close());
+	executorReleaseFault.exec(`CREATE TRIGGER fail_release_publication BEFORE INSERT ON events WHEN NEW.kind = 'archived'
 		BEGIN SELECT RAISE(ABORT, 'executor release publication unavailable'); END`);
 	await assert.rejects(f.adapter().recoverOperations(), /executor release publication unavailable/);
 	assert.equal(f.receipt(archive).state, "archived");
 	assert.equal(f.store.getCheckoutReservation(sessionId), null);
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.archive.state, "archiving");
-	executorFault.exec("DROP TRIGGER fail_release_publication");
+	executorReleaseFault.exec("DROP TRIGGER fail_release_publication");
 
 	const reopened = openRequestStore(f.receiptPath);
 	t.after(() => reopened.close());
@@ -974,7 +994,7 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	await recovered.recoverOperations();
 	assert.equal((await recovered.archiveSession(archive)).state, "archived");
 	assert.deepEqual(reopened.getSessionSnapshot(sessionId), terminal);
-	assert.deepEqual(f.store.readEventsAfter({ sessionId, cursor: anchor.cursor }).events.map(({ kind }) => kind), ["archived"]);
+	assert.deepEqual(f.store.getCheckoutReservation(sessionId), null);
 });
 
 test("A09: restart keeps the checkout until both retained processes exit and preserves readable archive history", async (t) => {
@@ -1144,14 +1164,15 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	});
 	try {
 		await admissionPaused;
-		assert.equal((await closed)[0], 4001);
 		assert.equal(f.store.getSessionArchive(sessionId).receipt.state, "archiving");
 		assert.equal(readHost(f.root, sessionId).state, "alive");
-		await expectAttachRefused();
-		assert.equal(hostConnections, beforeArchive);
+		assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
 	} finally {
 		resumeArchive();
 	}
+	assert.equal((await closed)[0], 4001);
+	await expectAttachRefused();
+	assert.equal(hostConnections, beforeArchive);
 	const archived = await archiveResponse;
 	assert.equal(archived.statusCode, 202);
 	assert.equal((await readJson(archived)).state, "archiving");
