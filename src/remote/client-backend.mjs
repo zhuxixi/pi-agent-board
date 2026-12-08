@@ -219,6 +219,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 			const target = await request("GET", `/v1/sessions/${encodeURIComponent(id)}`);
 			return { url: new URL(`/v1/sessions/${encodeURIComponent(id)}/attach`, url).toString(), workerId, sessionId: id, workspaceId: target.session.workspaceId, generation };
 		},
+		attachTls: () => ({ cert: certificate.cert ?? certificate, key: certificate.key, ca, rejectUnauthorized: true, servername: url.hostname }),
 		refresh,
 		isConnected: () => connected,
 		unresolvedOperations: () => mutations.map(({ requestId, kind, sessionId, notice, generation }) => ({ requestId, kind, sessionId, notice, generation })),

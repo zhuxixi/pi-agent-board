@@ -98,8 +98,8 @@ test("dashboard uses real backend transitions for SSE, unresolved notices, ident
 	assert.ok(posts.some(post=>post.path==="/v1/sessions/collision/archive"));
 	assert.equal(result.remoteArchiveRouted,true);
 	assert.equal(result.calls.includes("archive"),false);
-	assert.equal(result.remoteAttachNoop,true);
-	assert.equal(result.doneCalls,0);
+	assert.equal(result.remoteAttachRequested,true);
+	assert.equal(result.doneCalls,1);
 	assert.deepEqual(result.remoteDoneAfter,result.remoteDoneBefore,"remote-only completion preserves the local row and every local bulk call count");
 	assert.equal(result.remoteDoneRejected,true);
 	assert.deepEqual(result.remoteDeleteAfter,result.remoteDeleteBefore,"remote-only deletion preserves the local row and every local bulk call count");

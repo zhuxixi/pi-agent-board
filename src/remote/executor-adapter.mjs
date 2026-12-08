@@ -656,9 +656,27 @@ export function createExecutorAdapter({
 			: { type: "expected_host_unverified", code: "host_unverified" });
 	}
 
+	function resolveAttachTargetSync(sessionId) {
+		const meta = readMeta(root, sessionId);
+		const host = readHost(root, sessionId);
+		if (!meta || meta.archived || meta.remote?.workerId !== workerId || !host || host.viewId !== sessionId || !host.instanceId || !hostIsLive(host)) return null;
+		return { kind: "pty", socketPath: host.socketPath, instanceId: host.instanceId };
+	}
+
+	async function resolveAttachTarget(sessionId) {
+		const meta = readMeta(root, sessionId);
+		if (!meta || meta.archived || meta.remote?.workerId !== workerId) return { kind: "missing" };
+		const host = readHost(root, sessionId);
+		if (!host || host.viewId !== sessionId || !host.instanceId || !hostIsLive(host)) return { kind: "pending", reason: "host unavailable" };
+		const verified = await verifyHost({ sessionId, hostInstanceId: host.instanceId });
+		const current = readHost(root, sessionId);
+		if (verified !== "ready" || current?.instanceId !== host.instanceId || current.socketPath !== host.socketPath) return { kind: "pending", reason: "host changed or unavailable" };
+		return { kind: "pty", socketPath: host.socketPath, instanceId: host.instanceId };
+	}
+
 	return {
 		ensureReservedSession, receiptFor, reconcileReservedViews, enqueueFollowUp, requestStop, archiveSession,
-		listSessions, readTranscript, recoverOperations, observations, hooks,
+		listSessions, readTranscript, recoverOperations, observations, hooks, resolveAttachTarget, resolveAttachTargetSync,
 	};
 }
 

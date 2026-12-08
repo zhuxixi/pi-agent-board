@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import https from "node:https";
+import { createAttachRelay } from "./attach-relay.mjs";
 
 import { ApiProblem, errorBody, parseRequest, sanitizeTerminalText } from "./protocol.mjs";
 import { planWorktree } from "./workspace-registry.mjs";
@@ -14,7 +15,7 @@ const POLL_MS = 50;
 const HEARTBEAT_MS = 15_000;
 
 /** HTTPS/mTLS transport for protocol v1. Attach is intentionally not routed here. */
-export function createRemoteApi({ store, executor, registry, authorizer, tls, clock = Date.now, workerId = null, root = process.cwd() }) {
+export function createRemoteApi({ store, executor, registry, authorizer, tls, clock = Date.now, workerId = null, root = process.cwd(), attachRelay = null }) {
 	if (!store || !executor || !registry || !authorizer || !tls) throw new TypeError("Remote API dependencies are required");
 	if (store.getSessionSnapshot === undefined || store.readEventsAfter === undefined) {
 		throw new TypeError("The composed store must expose the executor progress log");
@@ -39,6 +40,7 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 	server.headersTimeout = 10_000;
 	server.requestTimeout = 15_000;
 	server.timeout = 0;
+	const relay = attachRelay ?? (executor.resolveAttachTarget ? createAttachRelay({ server, authorizer, executor }) : null);
 	server.on("connection", (socket) => {
 		if (sockets.size >= MAX_CONNECTIONS) {
 			socket.destroy();
@@ -160,7 +162,10 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 		let receipt;
 		if (request.kind === "follow_up") receipt = await executor.enqueueFollowUp(input);
 		else if (request.kind === "stop") receipt = await executor.requestStop(input);
-		else receipt = await executor.archiveSession(input);
+		else {
+			receipt = await executor.archiveSession(input);
+			if (receipt?.state === "archived") relay?.closeSession(session.sessionId);
+		}
 		if (!receipt) throw new ApiProblem(500, "internal_error", "internal_error");
 		return sendJson(res, 202, publicReceipt(receipt));
 	}
@@ -381,13 +386,14 @@ export function createRemoteApi({ store, executor, registry, authorizer, tls, cl
 
 	async function close() {
 		unsubscribe();
+		relay?.close();
 		for (const stream of [...streams]) closeStream(stream);
 		for (const socket of sockets) socket.destroy();
 		if (!server.listening) return;
 		await new Promise((resolve) => server.close(resolve));
 	}
 
-	return { server, close };
+	return { server, close, attachRelay: relay };
 }
 
 function publicSession(session) {

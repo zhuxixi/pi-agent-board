@@ -10,6 +10,7 @@ const root = mkdtempSync(join(tmpdir(), "dashboard-remote-"));
 const local = { meta: { id: "collision", name: "local", cwd: root, repoCwd: root, sessionFile: "", createdAt: 1 }, state: { semanticState: "idle", summary: "local" }, alive: false, hostAlive: false, hostActive: false, hostReady: false, host: null };
 const calls: string[] = [];
 let doneCalls = 0;
+let lastDone: unknown = null;
 let remoteArchiveCalls = 0;
 let remoteArchiveCompletion: Promise<unknown> = Promise.resolve();
 const service: any = {
@@ -68,14 +69,14 @@ function bulkSnapshot() {
 try {
 	await remoteBackend.refresh();
 	await waitFor(() => cache().collision?.cursor === "c1");
-	dashboard = new DashboardComponent(tui, theme, {} as never, () => { doneCalls++; }, { service, remoteBackend, root, defaultCwd: root, availableModels: [], currentModel: null, currentThinkingLevel: "off" });
+	dashboard = new DashboardComponent(tui, theme, {} as never, (result: any) => { doneCalls++; lastDone = result; }, { service, remoteBackend, root, defaultCwd: root, availableModels: [], currentModel: null, currentThinkingLevel: "off" });
 	await remoteBackend.refresh();
 	dashboard.refresh();
 	dashboard.selectedId = "remote:worker:collision";
 	dashboard.refresh();
 	dashboard.prewarmSelected();
 	dashboard.requestAttach(currentRemote());
-	const remoteAttachNoop = doneCalls === 0;
+	const remoteAttachRequested = (lastDone as any)?.remote === true;
 
 	await remoteBackend.reply("collision", "__heartbeat");
 	await remoteBackend.refresh();
@@ -193,7 +194,7 @@ try {
 		selected: dashboard.selectedId,
 		rowKeys: dashboard.orderedIds,
 		selectionSurvived,
-		remoteAttachNoop,
+		remoteAttachRequested,
 		doneCalls,
 		localSummary: local.state.summary,
 		localStateAfterDone,

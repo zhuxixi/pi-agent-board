@@ -16,6 +16,7 @@ import { appendDiagnostic } from "../core/diagnostics.mjs";
 import { DashboardComponent, type DashboardResult } from "../ui/dashboard.ts";
 import { PtyAttachComponent, type PtyAttachResult } from "../ui/pty-attach.ts";
 import { attachPrLabel } from "../core/attach-pr-label.mjs";
+import { openAttachTransport } from "../remote/client-attach-transport.mjs";
 
 const POLL_MS = 700;
 
@@ -27,6 +28,8 @@ export interface AgentBoardCommandOptions {
 	piCommand: string;
 	piArgsPrefix: string[];
 	getThinkingLevel: () => "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	remoteBackend?: { attachTarget(id: string): Promise<{ url: string }>; attachTls(): Record<string, unknown>; rows(): Array<{ meta: { id: string; name: string } }>; close(): Promise<void> | void } | null;
+	remoteConfigError?: string | null;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -35,6 +38,7 @@ export function registerAgentBoardCommand(pi: ExtensionAPI, opts: AgentBoardComm
 	pi.registerCommand("agent-board", {
 		description: "Open the background agent-board dashboard",
 		handler: async (args, ctx) => {
+			if (opts.remoteConfigError) ctx.ui.notify(opts.remoteConfigError, "warning");
 			const attachMatch = /(?:^|\s)--attach\s+(\S+)/.exec(args);
 			const stopFirst = /(^|\s)--stop(\s|$)/.test(args);
 			const service = createService({
@@ -63,11 +67,11 @@ export function registerAgentBoardCommand(pi: ExtensionAPI, opts: AgentBoardComm
 
 			if (attachMatch) {
 				const outcome = await attach(ctx, service, opts.root, attachMatch[1], stopFirst);
-				if (outcome.action !== "switched") await dashboardAttachLoop(ctx, service, opts.root, attachMatch[1], opts.getThinkingLevel);
+				if (outcome.action !== "switched") await dashboardAttachLoop(ctx, service, opts.root, attachMatch[1], opts.getThinkingLevel, opts.remoteBackend);
 				return;
 			}
 
-			await dashboardAttachLoop(ctx, service, opts.root, null, opts.getThinkingLevel);
+			await dashboardAttachLoop(ctx, service, opts.root, null, opts.getThinkingLevel, opts.remoteBackend);
 		},
 	});
 }
@@ -148,6 +152,7 @@ export async function dashboardAttachLoop(
 	root: string,
 	initialSelectedId: string | null,
 	getThinkingLevel?: () => "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max",
+	remoteBackend?: AgentBoardCommandOptions["remoteBackend"],
 ): Promise<void> {
 	let selectedId = initialSelectedId;
 	let again = true;
@@ -160,11 +165,14 @@ export async function dashboardAttachLoop(
 			initialSelectedId: selectedId,
 			currentThinkingLevel: getThinkingLevel?.(),
 			initialNotice: pendingNotice,
+			remoteBackend: remoteBackend as never,
 		});
 		pendingNotice = undefined;
 		if (result.action !== "attach") return;
 		selectedId = result.viewId;
-		const outcome = await attach(ctx, service, root, result.viewId, result.stopFirst);
+		const outcome = result.remote && remoteBackend
+			? await attachRemote(ctx, remoteBackend, root, result.viewId)
+			: await attach(ctx, service, root, result.viewId, result.stopFirst);
 		if (outcome.afterDelete) {
 			// Issue #147: land on the neighbor (null -> deleted id -> existing
 			// orderedIds[0] clamp) and show the Deleted notice once.
@@ -172,6 +180,18 @@ export async function dashboardAttachLoop(
 			pendingNotice = outcome.afterDelete.notice;
 		}
 		again = outcome.action === "detached" || outcome.action === "closed" || outcome.action === "none";
+	}
+}
+
+async function attachRemote(ctx: ExtensionCommandContext, remoteBackend: NonNullable<AgentBoardCommandOptions["remoteBackend"]>, root: string, viewId: string): Promise<AttachOutcome> {
+	try {
+		const target = await remoteBackend.attachTarget(viewId);
+		const row = remoteBackend.rows().find((candidate) => candidate.meta.id === viewId);
+		const result = await openPtyAttach(ctx, root, viewId, row?.meta.name ?? viewId, "", "", () => openAttachTransport({ url: target.url, tls: remoteBackend.attachTls() as never }) as never);
+		return { action: result.action === "closed" ? "closed" : "detached" };
+	} catch (error) {
+		ctx.ui.notify(`Remote attach unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		return { action: "none" };
 	}
 }
 
@@ -259,6 +279,7 @@ async function openPtyAttach(
 	name: string,
 	socketPath: string,
 	prLabel: string,
+	transportFactory?: () => ReturnType<typeof openAttachTransport> & { write(data: string): boolean; destroy(): ReturnType<typeof openAttachTransport>; end(): ReturnType<typeof openAttachTransport> },
 ): Promise<PtyAttachResult> {
 	ctx.ui.setWorkingVisible(false);
 	ctx.ui.setHeader(() => ({ render: () => [], invalidate() {} }));
@@ -269,6 +290,7 @@ async function openPtyAttach(
 			(tui, theme, keybindings, done) =>
 				new PtyAttachComponent(tui, theme as never, keybindings, done, {
 					socketPath,
+					transportFactory,
 					screenLogPath: root ? screenLogPath(root, viewId) : undefined,
 					title: name,
 					prLabel,
