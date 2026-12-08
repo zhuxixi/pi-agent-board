@@ -1182,6 +1182,7 @@ export class DashboardComponent implements Component {
 		if (rows.length === 0) return this.notice("Select one or more sessions first", "warn");
 		const localRows = rows.filter((row) => !row.meta.remote);
 		if (localRows.length !== rows.length) this.notice("Remote sessions are excluded from local bulk actions", "warn");
+		if (localRows.length === 0) return;
 		const doneIds = localRows.filter((row) => !isAgentBusy(row) && row.state?.semanticState !== "completed").map((row) => row.meta.id);
 		const skipped = rows.length - doneIds.length;
 		if (doneIds.length === 0) return this.notice("No inactive sessions in the selection can be moved to Done", "warn");
@@ -1206,7 +1207,7 @@ export class DashboardComponent implements Component {
 					// a demoted row in the active-filter case.
 					const moved = this.selectedId !== cursorBefore;
 					if (!res.ok) this.notice("Mark done failed", "error");
-					else this.notice(`Moved ${res.completed} to Done${res.skipped ? ` · skipped ${res.skipped}` : ""}`, "info");
+					else this.notice(`Moved ${res.completed} to Done${res.skipped ? ` · skipped ${res.skipped}` : ""}${localRows.length !== rows.length ? ` · excluded ${rows.length - localRows.length} remote` : ""}`, "info");
 					this.refresh();
 					// A batch that completed nothing moved nothing — keep the cursor.
 					if (res.ok && res.completed > 0 && !moved) this.applyPositionAnchor(anchor);

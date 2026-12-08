@@ -36,4 +36,17 @@
 - `git diff --check` — PASS.
 
 ### Remaining limitations
-- No attach relay or deployment behavior was added. Browser-free dashboard harness does not exercise every key path (notably end-user timing around generation invalidation); backend stale-generation handling and unresolved rendering are covered separately.
+- No attach relay or deployment behavior was added.
+
+## Fix round 3 (review findings)
+
+### Exact changes
+- SSE tests now assert a heartbeat after cursor c1 leaves the cursor unchanged, exercise a 503 after the initial fresh snapshot, assert stale→fresh after recovery, verify reconnect uses `after=c1` / `after=c2`, apply a replay update and a reset snapshot, and assert snapshot replacement.
+- Added multi-mutation immediate disk scrub assertions after each receipt, reconstructed the client and ran refresh to prove no repeated POST for confirmed payloads. Transport failure remains unresolved as `outcome_unknown` with payload scrubbed; deterministic `needs_answer` protocol response remains a rejection. Reconnect operation lookup and generation change to `recovery_required` are asserted, including persistence across reconstruction.
+- Queue-derived active run IDs now take precedence over all legacy run IDs in stop and projected state. A realistic worker queue snapshot contains a conflicting stale top-level ID and claimed queue entry; stop posts the queue entry run ID. Projection now includes queue-follow-up summary at `state.followUps.queuedCount`, assistant preview and both row/state tool-activity fields.
+- Extended the component harness for remote-only and mixed colliding bulk completion/deletion, asserting actual local row state and archive remain untouched where remote work is excluded. It also exercises component remote archive routing, remote attach callback no-op, remote prewarm exclusion, selection survival and unresolved status.
+
+### Commands and outputs
+- `node --test test/dashboard-remote.test.mjs test/remote-transport.integration.test.mjs test/remote-progress.integration.test.mjs && npm run typecheck` — PASS, 19 tests passed (7 focused + 12 existing transport/progress), typecheck passed.
+- `node --test test/dashboard-render.test.mjs test/dashboard-navigation.test.mjs test/dashboard-tui-modes.test.mjs test/dashboard-selection.test.mjs` — PASS, 11 tests passed.
+- `git diff --check` — PASS.

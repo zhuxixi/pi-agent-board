@@ -39,6 +39,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 					try { result = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { result = {}; }
 					if (res.statusCode < 200 || res.statusCode >= 300) {
 						const error = new Error(result.code ?? `remote_http_${res.statusCode}`);
+						error.status = res.statusCode;
 						error.code = result.code;
 						reject(error);
 					} else resolve(result);
@@ -82,7 +83,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 					const receipt = await sendMutation(mutation);
 					applyReceipt(mutation, receipt);
 				} catch (error) {
-					mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" || !error.code ? "outcome_unknown" : "rejected";
+					mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" || error.status === undefined ? "outcome_unknown" : "rejected";
 					save();
 				}
 			}
@@ -191,8 +192,8 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 			if (kind === "create" && receipt.sessionId) return { ok: true, viewId: receipt.sessionId, receipt };
 			return { ok: true, receipt };
 		} catch (error) {
-			mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" || !error.code ? "outcome_unknown" : "rejected";
-			if (error.code) mutation.payload = null;
+			mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" || error.status === undefined ? "outcome_unknown" : "rejected";
+			mutation.payload = null;
 			save();
 			return { ok: false, error: mutation.notice };
 		}
@@ -210,7 +211,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir }) {
 			const snapshot = snapshots[id]?.snapshot ?? {};
 			const queue = snapshot.queue ?? snapshot.state?.queue ?? {};
 			const active = (queue.entries ?? []).find((entry) => entry.kind !== "stop" && ["claimed", "submitted"].includes(entry.state) && entry.runId && entry.hostInstanceId);
-			const runId = snapshot.currentRunId ?? snapshot.runId ?? snapshot.state?.currentRunId ?? snapshot.state?.runId ?? active?.runId;
+			const runId = active?.runId ?? snapshot.currentRunId ?? snapshot.runId ?? snapshot.state?.currentRunId ?? snapshot.state?.runId;
 			return mutate("stop", id, { runId });
 		},
 		archive: (id) => mutate("archive", id, {}),
@@ -240,20 +241,21 @@ function toRow(snapshot = {}, workerId, stale, fallbackId) {
 		host: null,
 		stale,
 		latestAssistantPreview: snapshot.latestAssistantPreview ?? "",
-		toolActivity: snapshot.toolActivity ?? null,
+		toolActivity: snapshot.toolActivity ?? state.toolActivity ?? projectState(snapshot, state, stateName).toolActivity ?? null,
 	};
 }
 function projectState(snapshot, state, stateName) {
 	const queue = snapshot.queue ?? state.queue ?? {};
 	const entries = Array.isArray(queue.entries) ? queue.entries : [];
 	const active = entries.find((entry) => entry.kind !== "stop" && ["claimed", "submitted"].includes(entry.state));
-	const queued = entries.filter((entry) => entry.state === "queued");
+	const queued = entries.filter((entry) => entry.state === "queued" && entry.kind === "follow_up");
 	const needsAnswer = queue.needsAnswer === true || queue.needsAnswerPrompt === true || (queue.dialogIds?.length ?? 0) > 0;
 	const semanticState = queue.recoveryRequired ? "failed" : needsAnswer ? "needs_input" : active ? "working" : queued.length ? "queued" : stateName;
-	const currentRunId = snapshot.currentRunId ?? snapshot.runId ?? state.currentRunId ?? state.runId ?? active?.runId ?? null;
+	const currentRunId = active?.runId ?? snapshot.currentRunId ?? snapshot.runId ?? state.currentRunId ?? state.runId ?? null;
 	const toolEvent = (queue.observations ?? []).findLast?.((event) => event.kind === "tool_execution_start");
 	const toolActivity = snapshot.toolActivity ?? state.toolActivity ?? active?.toolActivity ?? toolEvent?.payload?.toolName ?? null;
-	return { ...state, semanticState, summary: snapshot.latestAssistantPreview ?? state.summary ?? semanticState ?? "", toolActivity, queue, queuedFollowUpCount: queued.length, currentRunId, hostInstanceId: active?.hostInstanceId ?? queue.hostInstanceId ?? null, lastAgentActivityAt: snapshot.updatedAt ?? state.lastAgentActivityAt ?? null };
+	const lastQueuedPreview = queued.at(-1)?.payload?.prompt?.slice(0, 120) ?? null;
+	return { ...state, semanticState, summary: snapshot.latestAssistantPreview ?? state.summary ?? semanticState ?? "", toolActivity, queue, followUps: { ...(state.followUps ?? {}), queuedCount: queued.length, lastQueuedPreview }, queuedFollowUpCount: queued.length, currentRunId, hostInstanceId: active?.hostInstanceId ?? queue.hostInstanceId ?? null, lastAgentActivityAt: snapshot.updatedAt ?? state.lastAgentActivityAt ?? null };
 }
 function rowToSnapshot(row) {
 	return { sessionId: row.meta.id, workspaceId: row.meta.remote?.workspaceId, name: row.meta.name, state: row.state, currentRunId: row.state?.currentRunId, alive: row.alive, hostAlive: row.hostAlive, latestAssistantPreview: row.latestAssistantPreview, toolActivity: row.toolActivity };
