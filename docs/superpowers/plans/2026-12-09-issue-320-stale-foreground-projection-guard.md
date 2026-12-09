@@ -676,3 +676,18 @@ Append this section to the plan, filling each row with the command actually run 
 git add docs/superpowers/plans/2026-12-09-issue-320-stale-foreground-projection-guard.md
 git commit -m "docs(plan): mark issue 320 acceptance reconciliation"
 ```
+
+## Acceptance reconciliation (issue #320)
+
+| ID | Task | Command / step | Result |
+|---|---|---|---|
+| A1 | 1 | `node --test test/state-commands.test.mjs` | pass 65 / fail 0 (skipped 0); covers `sync_foreground rejects a strictly older projection as stale_projection (issue #320)` |
+| A2 | 3 | `node --test --test-name-pattern "issue #320 A2" test/service.test.mjs` | pass 1 / fail 0 — `issue #320 A2: a late mid-turn projection cannot clobber the agent_end row or its classification` |
+| A3 | 3 | `node --test --test-name-pattern "issue #320 A3" test/state-coordinator.integration.test.mjs` | pass 1 / fail 0 — `issue #320 A3: the coordinator rejects a late older sync_foreground as stale_projection` |
+| A4 | 3 | `node --test --test-name-pattern "issue #320 A4" test/service.test.mjs` | pass 1 / fail 0 — `issue #320 A4: a normal foreground turn through the real coordinator lands its newest beat` |
+| A5 | 1 | `node --test test/state-commands.test.mjs` | pass 65 / fail 0 (skipped 0, same run as A1); covers `non-foreground writers never carry foregroundStamp in their patches (issue #320, spec I3/A5)` |
+| A6 | 2 | `node --test test/foreground-projection-cache.test.mjs` + `--test-name-pattern "issue #320, spec A6" test/service.test.mjs` | pass 6 / fail 0; then pass 1 / fail 0 — `nextStamp stays above the persisted floor even when the clock is behind it (issue #320)` and `a foreground beat is stamped above the persisted foregroundStamp (issue #320, spec A6)` |
+| A7 | 5 | `npm run typecheck` | exit 0, no diagnostics |
+| A8 | 5 | `npm run verify` | exit 0 — typecheck clean; test:perf pass 3 / fail 0; test pass total 2220 / fail 0 (unit 1527/0, process 693/0, skips 7+2), no leaked coordinators; test:coverage pass total 2218 / fail 0 (unit 1527/0, process 691/0, skips 7+4 — the two extra skips are the issue #305 `NODE_V8_COVERAGE` exclusion); coverage All files 93.57% lines / 91.7% funcs / 84.73% branch vs thresholds 85 / 80 / 70; pack:dry 352 files, 1.8 MB tarball |
+| A9 | 4 | `node --test test/coordinator-client.test.mjs` | pass 36 / fail 0 — includes `A9 (issue #320): the sync_foreground stale-projection guard ships as protocol 4` |
+| U1 | — | production-clone upgrade + 5-turn smoke | pending (requires the merged commit deployed to `~/.pi/agent/git/github.com/zhuxixi/pi-agent-board` and Pi restarted) |
