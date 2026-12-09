@@ -397,6 +397,8 @@ type AttachSocket = {
 	write(data: string): unknown;
 	destroy(): unknown;
 	end?(): unknown;
+	/** Present on the local net.Socket; remote transports emit already-decoded text frames. */
+	setEncoding?(encoding: "utf8"): AttachSocket;
 };
 
 export class PtyAttachComponent implements Component {
@@ -1234,6 +1236,15 @@ export class PtyAttachComponent implements Component {
 			return;
 		}
 		const socket = (this.opts.transportFactory ? this.opts.transportFactory() : createConnection(this.opts.socketPath!)) as AttachSocket;
+		// Issue #321: decode with a stateful UTF-8 decoder so a read that ends inside
+		// a multibyte character (CJK text, the `…` in `Working…`) does not turn into
+		// U+FFFD cells. `chunk.toString("utf8")` per `data` event is stateless; it grew
+		// a 36×175 frame by one cell, wrapped its bottom row and tripped the #316
+		// overflow detector. Node's decoder carries the partial character across reads;
+		// this is the socket's only `data` consumer, and `write()` is unaffected.
+		// A remote transport has no `setEncoding`; it emits whole WebSocket text
+		// frames, each a complete UTF-8 sequence, so its decode stays per frame.
+		socket.setEncoding?.("utf8");
 		this.socket = socket;
 		// A partial protocol line left over from a failed socket would prefix the
 		// replacement connection's first line; start each socket with a clean buffer.
@@ -1290,9 +1301,9 @@ export class PtyAttachComponent implements Component {
 			if (!this.emptyResetPending) this.scheduleRender();
 			this.startAttachSettle();
 		});
-		socket.on("data", (chunk) => {
+		socket.on("data", (chunk: string | Buffer) => {
 			if (this.socket !== socket) return;
-			this.onSocketData(chunk.toString("utf8"));
+			this.onSocketData(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
 		});
 		socket.on("close", (code?: number) => {
 			// A failed socket can close after a replacement connection has already
