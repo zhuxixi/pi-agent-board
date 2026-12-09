@@ -41,12 +41,12 @@ export function runRemoteApi({
 		});
 		const admission = createAdmissionService({ store, executor, now: clock, afterApiCommit });
 		const recover = admission.recover;
-		// R13: progress methods come only from the executor's queue log. All
-		// receipt, reservation, and grant methods remain those of the API ledger.
+		// Progress reads cross the executor interface. Receipt, reservation, and
+		// grant methods remain those of the API ledger.
 		const composedStore = {
 			...store,
-			getSessionSnapshot: executorStore.getSessionSnapshot,
-			readEventsAfter: executorStore.readEventsAfter,
+			getSessionSnapshot: executor.getSessionSnapshot.bind(executor),
+			readEventsAfter: executor.readEventsAfter.bind(executor),
 		};
 		const api = createRemoteApi({ store: composedStore, executor, admission, recover, registry, authorizer, tls, clock, workerId, root });
 		return {

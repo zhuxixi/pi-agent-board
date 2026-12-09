@@ -46,11 +46,13 @@ async function fixture(t) {
 		async requestStop(input) { calls.push({ method: "stop", input }); return fakeReceipt(input, "stop"); },
 		async archiveSession(input) { calls.push({ method: "archive", input }); return fakeReceipt(input, "archive", "archiving"); },
 		readTranscript() { return { items: [] }; },
+		getSessionSnapshot: progressStore.getSessionSnapshot,
+		readEventsAfter: progressStore.readEventsAfter,
 	};
 	const store = {
 		...apiStore,
-		getSessionSnapshot: progressStore.getSessionSnapshot,
-		readEventsAfter: progressStore.readEventsAfter,
+		getSessionSnapshot: executor.getSessionSnapshot,
+		readEventsAfter: executor.readEventsAfter,
 	};
 	const registry = {
 		demo: { baseCheckout: directory, defaultBranch: "main", displayName: "Demo", capabilities: ["sessions", "events"] },

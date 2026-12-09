@@ -820,17 +820,25 @@ test("A03 R1: same-timestamp restart imports operations in API commit order", as
 	f.start("first prompt");
 	const first = { ...f.follow("committed first"), requestId: "z-lexically-last" };
 	const second = { ...f.follow("committed second"), requestId: "a-lexically-first" };
+	const crashed = f.adapter({ afterApiCommit() { throw new Error("crash before follow-up handoff"); } });
 	for (const input of [first, second]) {
-		f.store.admitOperation({
-			generation: "g1", principalId: "operator", requestId: input.requestId, kind: "follow_up",
-			target: input.sessionId, sessionId: input.sessionId, runId: randomUUID(), payload: { prompt: input.prompt }, now: 42,
+		await assert.rejects(crashed.followUp(input), /crash before follow-up handoff/);
+		assert.equal(f.receipt(input).state, "queued");
+		assert.deepEqual(f.receipt(input).preparedTarget, {
+			runId: f.req.input.runId, hostInstanceId: readHost(f.root, input.sessionId).instanceId,
 		});
 	}
-	const worker = f.adapter();
+	assert.equal(f.receipt(first).createdAt, f.receipt(second).createdAt);
+	assert.equal(f.executorStore.getSessionSnapshot(first.sessionId).snapshot.queue.entries.length, 1);
+	const reopenedApi = openRequestStore(f.ledgerPath);
+	const reopenedExecutor = openRequestStore(f.executorPath);
+	t.after(() => { reopenedApi.close(); reopenedExecutor.close(); });
+	const worker = f.adapter({ store: reopenedApi, executorStore: reopenedExecutor });
 	await worker.recover();
-	const queued = f.executorStore.getSessionSnapshot(first.sessionId).snapshot.queue.entries
+	const queued = reopenedExecutor.getSessionSnapshot(first.sessionId).snapshot.queue.entries
 		.filter(({ kind, state }) => kind === "follow_up" && state === "queued");
-	assert.deepEqual(queued.map(({ requestId }) => requestId), [first.requestId, second.requestId]);
+	assert.deepEqual(queued.map(({ requestId, runId }) => ({ requestId, runId })),
+		[first, second].map((input) => ({ requestId: input.requestId, runId: f.receipt(input).runId })));
 	f.settle();
 	await worker.recover();
 	assert.equal(f.receipt(first).state, "submitted");
@@ -953,20 +961,24 @@ test("A09: production recovery fences cancelled queued prompts before executor d
 	const { sessionId } = f.req.input;
 	f.start("first prompt");
 	f.settle();
-	const queued = {
-		generation: "g1", principalId: "operator", requestId: randomUUID(), kind: "follow_up",
-		target: sessionId, payload: { prompt: "must remain cancelled" }, sessionId, runId: randomUUID(), now: 43,
-	};
-	f.store.admitOperation(queued);
+	const queued = f.follow("must remain cancelled");
+	const crashed = f.adapter({ afterApiCommit(receipt) { throw new Error(`crash after ${receipt.kind} admission`); } });
+	await assert.rejects(crashed.followUp(queued), /crash after follow_up admission/);
+	assert.equal(f.receipt(queued).state, "queued");
+	assert.deepEqual(f.receipt(queued).preparedTarget, {
+		runId: null, hostInstanceId: readHost(f.root, sessionId).instanceId,
+	});
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.entries.length, 1);
+	const archive = { generation: "g1", principalId: "operator", requestId: randomUUID(), sessionId, discardQueued: true };
+	await assert.rejects(crashed.archive(archive), /crash after archive admission/);
+	assert.equal(f.receipt(queued).state, "cancelled");
+	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
+	const promptsBeforeRecovery = f.context.prompts.map(({ text }) => text);
 	const { tls } = remoteTlsCertificates(t, []);
 	const api = runRemoteApi({ root: f.root, workerId: "worker-a", registry: f.registry, tls,
 		store: f.store, receipts: f.receipts, service: f.service, executor: worker.executorAdapter, executorStore: f.executorStore });
 	t.after(() => api.close());
-	const archive = { generation: "g1", principalId: "operator", requestId: randomUUID(), sessionId, discardQueued: true };
-	const crashed = f.adapter({ afterApiCommit() { throw new Error("crash after archive admission"); } });
-	await assert.rejects(crashed.archive(archive), /crash after archive admission/);
-	assert.equal(f.receipt(queued).state, "cancelled");
-	const promptsBeforeRecovery = f.context.prompts.map(({ text }) => text);
+	await api.recoveryReady;
 	await api.recover();
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), promptsBeforeRecovery);
 	assert.equal(f.receipt(queued).state, "cancelled");
@@ -1178,7 +1190,10 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
 	const options = { root: f.root, registry: f.registry, workerId: "worker-a", store: f.store, receipts: f.receipts, service: f.service, tls };
 	assert.throws(() => runRemoteApi(options), /existing executorStore/);
-	const api = runRemoteApi({ ...options, executor: worker.executorAdapter, executorStore: f.executorStore,
+	const executor = worker.executorAdapter;
+	const snapshotRead = t.mock.method(executor, "getSessionSnapshot");
+	const replayRead = t.mock.method(executor, "readEventsAfter");
+	const api = runRemoteApi({ ...options, executor, executorStore: f.executorStore,
 		afterApiCommit(admitted) {
 			if (admitted.kind === "archive") {
 				archiveAdmitted();
@@ -1226,6 +1241,7 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 		assert.equal(session.sessionId, sessionId);
 		assert.equal(session.latestAssistantPreview, "Done now");
 	}
+	snapshotRead.mock.resetCalls();
 	const path = `/v1/sessions/${sessionId}/events`;
 	const response = await request(path);
 	t.after(() => response.destroy());
@@ -1234,6 +1250,8 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	const { value: baseline } = await stream.next();
 	assert.equal(baseline.event, "snapshot");
 	assert.equal(baseline.cursor, f.executorStore.getSessionSnapshot(sessionId).cursor);
+	assert.ok(snapshotRead.mock.calls.some(({ arguments: args }) => args[0] === sessionId),
+		"HTTPS snapshot must be read through the executor interface");
 
 	const attachUrl = `wss://127.0.0.1:${api.server.address().port}/v1/sessions/${sessionId}/attach`;
 	const attachTls = { cert: operator.cert, key: operator.key, ca: tls.ca, servername: "localhost" };
@@ -1300,6 +1318,7 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	assert.equal(terminal.cursor, f.executorStore.getSessionSnapshot(sessionId).cursor);
 	assert.notEqual(terminal.cursor, admission.cursor);
 
+	replayRead.mock.resetCalls();
 	const replay = await request(`${path}?after=${encodeURIComponent(baseline.cursor)}`);
 	t.after(() => replay.destroy());
 	assert.equal(replay.statusCode, 200);
@@ -1310,4 +1329,6 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 		if (event.cursor === terminal.cursor) break;
 	}
 	assert.deepEqual(transitions, ["archiving", "archived"]);
+	assert.ok(replayRead.mock.calls.some(({ arguments: [input] }) => input.sessionId === sessionId && input.cursor === baseline.cursor),
+		"HTTPS replay must use the executor interface with the supplied cursor");
 });

@@ -687,6 +687,8 @@ export function createExecutorAdapter({
 			const queue = readQueue(receipt.sessionId);
 			publishArchiveTransition(receipt, queue, "archived");
 		},
+		getSessionSnapshot: (sessionId) => executorStore.getSessionSnapshot(sessionId),
+		readEventsAfter: (input) => executorStore.readEventsAfter(input),
 		listSessions, readTranscript, recoverOperations, observations, hostedObservations: (sessionId) => readQueue(sessionId).observations, resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};
 }

@@ -48,11 +48,13 @@ async function fixture(t, { attachRelay } = {}) {
 			const session = catalog.find((entry) => entry.sessionId === sessionId && entry.workspaceId === workspaceId);
 			return session ? loadSessionView(session.sessionFile) : null;
 		},
+		getSessionSnapshot: progressStore.getSessionSnapshot,
+		readEventsAfter: progressStore.readEventsAfter,
 	};
 	const store = {
 		...apiStore,
-		getSessionSnapshot: progressStore.getSessionSnapshot,
-		readEventsAfter: progressStore.readEventsAfter,
+		getSessionSnapshot: executor.getSessionSnapshot,
+		readEventsAfter: executor.readEventsAfter,
 	};
 	const registry = { demo: { baseCheckout: directory, defaultBranch: "main" } };
 	const api = createRemoteApi({ store, executor, registry, authorizer, tls: { ca, cert: readFileSync(join(directory, "server.pem")), key: readFileSync(join(directory, "server.key")) }, clock: Date.now, root: directory, attachRelay });
