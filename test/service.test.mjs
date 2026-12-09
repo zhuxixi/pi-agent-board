@@ -10,6 +10,7 @@ import { isManualVerdict } from "../src/core/auto-state.mjs";
 import { foregroundPreviewCache } from "../src/core/foreground-preview-cache.mjs";
 import { foregroundProjectionCache } from "../src/core/foreground-projection-cache.mjs";
 import { readCodeRefs } from "../src/core/code-refs-store.mjs";
+import { sendStateCommand } from "../src/core/coordinator-client.mjs";
 import { diagnoseNodePtyFailure } from "../src/core/pty-support.mjs";
 import { readJournal } from "../src/core/coordinator-journal.mjs";
 import * as P from "../src/core/paths.mjs";
@@ -2833,6 +2834,34 @@ test("a fast-failing compaction cannot strand an idle row in working (issue #297
 		assert.equal(settled.processState, "exited");
 	} finally {
 		setEnv("AGENT_BOARD_COORDINATOR", prevCoordinator);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a foreground beat is stamped above the persisted foregroundStamp (issue #320, spec A6)", async () => {
+	const root = freshRoot();
+	const realNow = Date.now;
+	// A stamp persisted by an earlier process (or before a clock rollback) that
+	// sits ABOVE the current wall clock: the next beat must still exceed it.
+	const persisted = 1_700_000_000_000;
+	Date.now = () => persisted - 60_000;
+	try {
+		createView(root, { id: "v1", name: "a", cwd: "/r" });
+		const seeded = readState(root, "v1");
+		seeded.foregroundStamp = persisted;
+		writeState(root, seeded);
+		const sent = [];
+		const svc = service(root, { sendStateCommand: async (_root, cmd) => { sent.push(cmd); return { status: "applied", reason: cmd.kind }; } });
+		await svc.syncHostedEvent("v1", { type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "ls" } });
+		const beats = await waitFor(() => {
+			const found = sent.filter((c) => c.kind === "sync_foreground");
+			return found.length >= 1 ? found : null;
+		});
+		assert.ok(beats, "the tool event produced a sync_foreground beat");
+		const stamp = beats[0].payload.projection.updatedAt;
+		assert.ok(stamp > persisted, `stamp ${stamp} must exceed the persisted floor ${persisted}`);
+	} finally {
+		Date.now = realNow;
 		rmSync(root, { recursive: true, force: true });
 	}
 });
