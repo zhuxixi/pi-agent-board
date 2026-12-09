@@ -10,7 +10,7 @@ import { assistantText, truncate } from "../core/heuristics.mjs";
 import { probeHost } from "../core/host-probe.mjs";
 import { tryAcquireOwnedViewLock } from "../core/locks.mjs";
 import { hostPath, hostedControlEndpoint, metaPath, sessionFilePath, statePath } from "../core/paths.mjs";
-import { currentProcessIdentity, isAlive } from "../core/pid.mjs";
+import { captureStartToken, currentProcessIdentity, isAlive } from "../core/pid.mjs";
 import { readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { parseSessionText } from "../core/session-view.mjs";
 import { addToRoster, createView, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
@@ -178,9 +178,9 @@ export function createExecutorAdapter({
 	}
 
 	function readQueue(sessionId) {
-		const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
-		if (snapshot && snapshot.generation !== generation) throw problem("recovery_required");
-		return snapshot?.queue ?? emptyQueue(sessionId);
+		const saved = executorStore.getExecutorQueue(sessionId);
+		if (saved && saved.generation !== generation) throw problem("recovery_required");
+		return saved?.queue ?? emptyQueue(sessionId);
 	}
 
 	function rememberHostProcesses(queue, host) {
@@ -195,17 +195,28 @@ export function createExecutorAdapter({
 
 	function changeQueue(queue, event) {
 		requireStores();
-		const next = reduceQueue(queue, event);
-		if (next !== queue) {
-			const sessionId = queue.sessionId;
-			const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
-			const message = event.type === "observation" && event.observation.kind === "message_end" && event.observation.payload?.message;
-			const preview = message?.role === "assistant" && truncate(sanitizeTerminalText(assistantText(message)), 240);
-			executorStore.appendSessionEvent({ sessionId, kind: event.type, payload: {
-				...snapshot, generation, queue: next,
-				...(preview && { latestAssistantPreview: preview }),
-			}, now: now() });
+		const { sessionId, observations: legacyEvidence = [], ...state } = queue;
+		const observation = event.type === "observation" ? event.observation : null;
+		if (observation) {
+			if (!queue.entries.some((entry) => entry.kind !== "stop" && entry.runId === observation.runId
+				&& entry.hostInstanceId === observation.hostInstanceId)) return queue;
+			if (legacyEvidence.some(({ observationId }) => observationId === observation.observationId)
+				|| executorStore.hasHostedObservation(generation, sessionId, observation.observationId)) return queue;
 		}
+		const previous = Object.hasOwn(queue, "observations") ? { sessionId, ...state } : queue;
+		const next = reduceQueue(previous, event);
+		if (next === previous && !observation) return queue;
+		const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
+		const message = observation?.kind === "message_end" ? observation.payload?.message : null;
+		const preview = message?.role === "assistant" && assistantText(message);
+		executorStore.commitExecutorQueue({ generation, queue: next,
+			observations: observation ? [...legacyEvidence, observation] : legacyEvidence,
+			event: { sessionId, kind: event.type, now: now(), payload: progressSnapshot(next, {
+				generation, archive: snapshot?.archive, latestAssistantPreview: preview || snapshot?.latestAssistantPreview,
+				latestObservation: observation ? summarizeObservation(observation) : snapshot?.latestObservation,
+				toolActivity: observation?.kind === "tool_execution_start" ? observation.payload?.toolName : snapshot?.toolActivity,
+			}, readHost(root, sessionId)) },
+		});
 		return next;
 	}
 
@@ -380,7 +391,7 @@ export function createExecutorAdapter({
 			const meta = readMeta(root, sessionId);
 			if (meta?.remote?.workerId !== workerId || (allowedWorkspaces && !allowedWorkspaces.has(meta.remote.workspaceId))) return [];
 			const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
-			const state = snapshot?.archive?.state ?? (snapshot?.queue?.archiveFence ? "archiving" : (meta.archived ? "archived" : "current"));
+			const state = snapshot?.archive?.state ?? (readQueue(sessionId).archiveFence ? "archiving" : (meta.archived ? "archived" : "current"));
 			if (state === "archived" && includeArchived !== true) return [];
 			return [{ sessionId, workspaceId: meta.remote.workspaceId, name: meta.name, state, sessionFile: meta.sessionFile, hostInstanceId: snapshot?.queue?.hostInstanceId }];
 		});
@@ -395,11 +406,13 @@ export function createExecutorAdapter({
 	function publishArchiveTransition(receipt, queue, state) {
 		const { generation, principalId, requestId, sessionId } = receipt;
 		const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
-		executorStore.appendSessionEventOnce(JSON.stringify(["archive", generation, principalId, requestId, sessionId, state]), {
-			sessionId,
-			kind: state,
-			payload: { ...snapshot, generation, queue, archive: { state, requestId } },
-			now: state === "archiving" ? receipt.createdAt : receipt.updatedAt,
+		const { observations = [], ...durableQueue } = queue;
+		executorStore.commitExecutorQueue({ generation, queue: durableQueue, observations,
+			eventKey: JSON.stringify(["archive", generation, principalId, requestId, sessionId, state]),
+			event: {
+				sessionId, kind: state, now: state === "archiving" ? receipt.createdAt : receipt.updatedAt,
+				payload: progressSnapshot(queue, { ...snapshot, generation, archive: { state, requestId } }, readHost(root, sessionId)),
+			},
 		});
 	}
 
@@ -533,7 +546,8 @@ export function createExecutorAdapter({
 			if (observation.type !== "observation" || observation.hostInstanceId !== hostInstanceId
 				|| typeof observation.observationId !== "string") return false;
 			queue = changeQueue(queue, { type: "observation", observation });
-			return queue.observations.some(({ observationId }) => observationId === observation.observationId);
+			return queue.observations?.some(({ observationId }) => observationId === observation.observationId)
+				|| executorStore.hasHostedObservation(generation, sessionId, observation.observationId);
 		}
 	}
 
@@ -714,10 +728,70 @@ export function createExecutorAdapter({
 			const queue = readQueue(receipt.sessionId);
 			publishArchiveTransition(receipt, queue, "archived");
 		},
-		getSessionSnapshot: (sessionId) => executorStore.getSessionSnapshot(sessionId),
-		readEventsAfter: (input) => executorStore.readEventsAfter(input),
-		listSessions, readTranscript, recoverOperations, observations, openAttachChannel, hostedObservations: (sessionId) => readQueue(sessionId).observations, resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
+		getSessionSnapshot(sessionId) {
+			const current = executorStore.getSessionSnapshot(sessionId);
+			if (current?.snapshot.queue && !current.snapshot.projectionVersion) {
+				return { ...current, snapshot: projectLegacySnapshot(current.snapshot, readHost(root, sessionId)) };
+			}
+			return current;
+		},
+		readEventsAfter(input) {
+			// Bound the IPC reply as well as each SSE frame. The next poll resumes
+			// from the last event actually written, including after backpressure.
+			const replay = executorStore.readEventsAfter({ ...input, limit: 32 });
+			return { ...replay, events: replay.events.map((event) => event.payload.queue && !event.payload.projectionVersion
+				? { ...event, payload: projectLegacySnapshot(event.payload) } : event) };
+		},
+		listSessions, readTranscript, recoverOperations, observations, openAttachChannel,
+		hostedObservations: (sessionId) => readQueue(sessionId).observations ?? executorStore.listHostedObservations(generation, sessionId),
+		resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};
+}
+
+function progressSnapshot(queue, { generation, archive, latestAssistantPreview, latestObservation, toolActivity }, host) {
+	const active = activeRun(queue);
+	const queued = queue.entries.filter(({ kind, state }) => kind === "follow_up" && state === "queued");
+	const recoveryRequired = requiresRecovery(queue);
+	const hostActive = !queue.interrupted && !queue.archiveFence && host?.viewId === queue.sessionId
+		&& (host.instanceId === queue.hostInstanceId || host.instanceId === queue.expectedHostInstanceId)
+		&& ["starting", "alive", "stopping"].includes(host.state);
+	const hostAlive = hostActive && hostIsLive(host) && [[host.runnerPid, host.runnerIdentity], [host.childPid, host.childIdentity]]
+		.every(([pid, identity]) => !identity || (identity.pid === pid && (!identity.startToken || captureStartToken(pid) === identity.startToken)));
+	const entry = ({ kind, state, requestId, runId, hostInstanceId, code }) => ({
+		kind: progressText(kind), state: progressText(state), requestId: progressText(requestId), runId: progressText(runId),
+		hostInstanceId: progressText(hostInstanceId), code: progressText(code),
+	});
+	return {
+		projectionVersion: 1, generation: progressText(generation), sessionId: queue.sessionId,
+		activeRun: active ? entry(active) : null, hostAlive, hostActive,
+		queue: {
+			hostInstanceId: progressText(queue.hostInstanceId), recoveryRequired, interrupted: queue.interrupted,
+			needsAnswer: queue.dialogIds.length > 0,
+			queuedFollowUpCount: queued.length, lastQueuedPreview: progressText(queued.at(-1)?.payload?.prompt, 120),
+			entries: queue.entries.slice(-16).map(entry),
+		},
+		...(archive && { archive: { state: progressText(archive.state), requestId: progressText(archive.requestId) } }),
+		latestAssistantPreview: progressText(latestAssistantPreview, 240), toolActivity: progressText(toolActivity),
+		latestObservation: latestObservation ?? null,
+	};
+}
+
+function progressText(value, limit = 128) {
+	return typeof value === "string" ? truncate(sanitizeTerminalText(value), limit) : null;
+}
+
+function summarizeObservation({ kind, runId, hostInstanceId, payload }) {
+	return {
+		kind: progressText(kind), runId: progressText(runId), hostInstanceId: progressText(hostInstanceId),
+		...(typeof payload?.toolName === "string" && { toolName: progressText(payload.toolName) }),
+		...(kind === "agent_settled" && { aborted: payload?.aborted === true }),
+	};
+}
+
+function projectLegacySnapshot(snapshot, host) {
+	const observation = snapshot.queue.observations?.at(-1);
+	const toolActivity = snapshot.queue.observations?.findLast(({ kind }) => kind === "tool_execution_start")?.payload?.toolName;
+	return progressSnapshot(snapshot.queue, { ...snapshot, toolActivity, latestObservation: observation && summarizeObservation(observation) }, host);
 }
 
 function readBoundedSessionView(sessionFile) {

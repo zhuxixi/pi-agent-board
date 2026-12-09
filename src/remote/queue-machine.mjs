@@ -13,7 +13,7 @@ export function decideAdmission(view, action) {
 export function emptyQueue(sessionId) {
 	return {
 		sessionId, hostInstanceId: null, expectedHostInstanceId: null, hostProcesses: [], recoveryRequired: false,
-		interrupted: false, entries: [], dialogIds: [], observations: [],
+		interrupted: false, entries: [], dialogIds: [],
 	};
 }
 
@@ -118,10 +118,10 @@ function updateEntry(queue, operation, update) {
 }
 
 function observe(queue, observation) {
-	const { observationId, kind, runId, hostInstanceId, payload } = observation;
+	const { kind, runId, hostInstanceId, payload } = observation;
 	const run = queue.entries.find((entry) => entry.kind !== "stop" && entry.runId === runId && entry.hostInstanceId === hostInstanceId);
-	if (!run || queue.observations.some((entry) => entry.observationId === observationId)) return queue;
-	let next = { ...queue, observations: [...queue.observations, observation] };
+	if (!run) return queue;
+	let next = queue;
 	if (kind === "abort_requested") {
 		const stop = queue.entries.find((entry) => entry.kind === "stop"
 			&& (entry.state === "claimed" || (entry.state === "outcome_unknown" && entry.code === "handoff_unverified"))

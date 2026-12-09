@@ -536,7 +536,7 @@ test("A03: terminal hosts with cleared PIDs require positive death evidence for 
 	}));
 	await worker.recover({ resolveUnknown: first.sessionId });
 	assert.equal(f.receipt(first).state, "outcome_unknown");
-	const held = f.executorStore.getSessionSnapshot(first.sessionId).snapshot.queue;
+	const held = f.executorStore.getExecutorQueue(first.sessionId).queue;
 	assert.equal(held.entries.find(({ requestId }) => requestId === first.requestId).resolved, undefined);
 	assert.deepEqual(held.hostProcesses.find(({ hostInstanceId }) => hostInstanceId === host.instanceId), {
 		hostInstanceId: host.instanceId, runner: runnerIdentity, child: childIdentity,
@@ -672,7 +672,7 @@ test("A03 R1: an expected host lost before queue binding blocks further admissio
 	};
 	const crashed = f.adapter();
 	await assert.rejects(crashed.create(f.req.input), /crash after reserved launch/);
-	const pending = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
+	const pending = f.executorStore.getExecutorQueue(f.req.input.sessionId).queue;
 	assert.equal(typeof pending.expectedHostInstanceId, "string");
 	assert.equal(pending.hostInstanceId, null);
 	const worker = f.adapter();
@@ -685,24 +685,24 @@ test("A03 R1: an expected host lost before queue binding blocks further admissio
 
 test("A03 R3: an already fenced pre-claim snapshot restarts the identical launch once", async (t) => {
 	const f = queueFixture(t);
-	const appendSessionEvent = f.executorStore.appendSessionEvent;
-	f.executorStore.appendSessionEvent = (event) => {
-		const result = appendSessionEvent(event);
-		if (event.kind === "expect_host") throw new Error("crash before launch claim");
+	const commitExecutorQueue = f.executorStore.commitExecutorQueue;
+	f.executorStore.commitExecutorQueue = (update) => {
+		const result = commitExecutorQueue(update);
+		if (update.event.kind === "expect_host") throw new Error("crash before launch claim");
 		return result;
 	};
 	const crashed = f.adapter();
 	await assert.rejects(crashed.create(f.req.input), /crash before launch claim/);
-	f.executorStore.appendSessionEvent = appendSessionEvent;
-	const pending = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
+	f.executorStore.commitExecutorQueue = commitExecutorQueue;
+	const pending = f.executorStore.getExecutorQueue(f.req.input.sessionId).queue;
 	assert.equal(typeof pending.expectedHostInstanceId, "string");
 	assert.equal(pending.hostInstanceId, null);
 	assert.equal(f.receipts.receiptFor(f.req.input.requestId), null);
 	assert.equal(readHost(f.root, f.req.input.sessionId), null);
 	assert.equal(f.launches.length, 0);
-	f.executorStore.appendSessionEvent({
-		sessionId: f.req.input.sessionId, kind: "expected_host_unverified", now: 42,
-		payload: { generation: "g1", queue: { ...pending, recoveryRequired: true, recoveryCode: "host_unverified" } },
+	f.executorStore.commitExecutorQueue({ generation: "g1",
+		queue: { ...pending, recoveryRequired: true, recoveryCode: "host_unverified" }, observations: [],
+		event: { sessionId: f.req.input.sessionId, kind: "expected_host_unverified", now: 42, payload: { generation: "g1" } },
 	});
 	const worker = f.adapter();
 	await worker.recover();
@@ -718,23 +718,23 @@ test("A03 R3: an already fenced pre-claim snapshot restarts the identical launch
 
 test("A03 R3: malformed host JSON keeps pre-claim recovery fenced without writing a claim", async (t) => {
 	const f = queueFixture(t);
-	const appendSessionEvent = f.executorStore.appendSessionEvent;
-	f.executorStore.appendSessionEvent = (event) => {
-		const result = appendSessionEvent(event);
-		if (event.kind === "expect_host") throw new Error("crash before launch claim");
+	const commitExecutorQueue = f.executorStore.commitExecutorQueue;
+	f.executorStore.commitExecutorQueue = (update) => {
+		const result = commitExecutorQueue(update);
+		if (update.event.kind === "expect_host") throw new Error("crash before launch claim");
 		return result;
 	};
 	const crashed = f.adapter();
 	await assert.rejects(crashed.create(f.req.input), /crash before launch claim/);
-	f.executorStore.appendSessionEvent = appendSessionEvent;
-	const pending = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
+	f.executorStore.commitExecutorQueue = commitExecutorQueue;
+	const pending = f.executorStore.getExecutorQueue(f.req.input.sessionId).queue;
 	assert.equal(f.receipts.receiptFor(f.req.input.requestId), null);
 	mkdirSync(paths.viewDir(f.root, f.req.input.sessionId), { recursive: true });
 	writeFileSync(paths.hostPath(f.root, f.req.input.sessionId), "{not valid JSON");
 	assert.equal(readHost(f.root, f.req.input.sessionId), null);
 	const worker = f.adapter();
 	await worker.recover();
-	const held = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
+	const held = f.executorStore.getExecutorQueue(f.req.input.sessionId).queue;
 	assert.equal(held.expectedHostInstanceId, pending.expectedHostInstanceId);
 	assert.equal(held.recoveryRequired, true);
 	assert.equal(f.receipts.receiptFor(f.req.input.requestId), null);
@@ -754,7 +754,7 @@ test("A03 R1: host mismatch moves submitted work to held unknown without declari
 	writeHost(f.root, { ...original, instanceId: "different-live-host" });
 	await worker.recover();
 	assert.equal(f.receipt(f.req.input).state, "outcome_unknown");
-	const queue = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
+	const queue = f.executorStore.getExecutorQueue(f.req.input.sessionId).queue;
 	assert.equal(queue.interrupted, false);
 	assert.equal(queue.entries.find(({ requestId }) => requestId === f.req.input.requestId).code, "host_unverified");
 	await assert.rejects(worker.followUp(f.follow("blocked by host mismatch")), {
@@ -829,13 +829,13 @@ test("A03 R1: same-timestamp restart imports operations in API commit order", as
 		});
 	}
 	assert.equal(f.receipt(first).createdAt, f.receipt(second).createdAt);
-	assert.equal(f.executorStore.getSessionSnapshot(first.sessionId).snapshot.queue.entries.length, 1);
+	assert.equal(f.executorStore.getExecutorQueue(first.sessionId).queue.entries.length, 1);
 	const reopenedApi = openRequestStore(f.ledgerPath);
 	const reopenedExecutor = openRequestStore(f.executorPath);
 	t.after(() => { reopenedApi.close(); reopenedExecutor.close(); });
 	const worker = f.adapter({ store: reopenedApi, executorStore: reopenedExecutor });
 	await worker.recover();
-	const queued = reopenedExecutor.getSessionSnapshot(first.sessionId).snapshot.queue.entries
+	const queued = reopenedExecutor.getExecutorQueue(first.sessionId).queue.entries
 		.filter(({ kind, state }) => kind === "follow_up" && state === "queued");
 	assert.deepEqual(queued.map(({ requestId, runId }) => ({ requestId, runId })),
 		[first, second].map((input) => ({ requestId: input.requestId, runId: f.receipt(input).runId })));
@@ -945,7 +945,7 @@ test("A09: archive serializes with a claimed handoff and rejects delayed work af
 	f.start(delayed.prompt);
 	f.settle();
 	assert.equal((await worker.archive(archive)).state, "archiving");
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
+	assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.archiveFence.requestId, archive.requestId);
 	const restart = f.adapter();
 	await assert.rejects(restart.followUp(f.follow("arrives after the fence")), { status: 409, code: "session_archiving" });
 	assert.equal((await restart.followUp(delayed)).state, "settled");
@@ -968,11 +968,11 @@ test("A09: production recovery fences cancelled queued prompts before executor d
 	assert.deepEqual(f.receipt(queued).preparedTarget, {
 		runId: null, hostInstanceId: readHost(f.root, sessionId).instanceId,
 	});
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.entries.length, 1);
+	assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.entries.length, 1);
 	const archive = { generation: "g1", principalId: "operator", requestId: randomUUID(), sessionId, discardQueued: true };
 	await assert.rejects(crashed.archive(archive), /crash after archive admission/);
 	assert.equal(f.receipt(queued).state, "cancelled");
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
+	assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.archiveFence, undefined);
 	const promptsBeforeRecovery = f.context.prompts.map(({ text }) => text);
 	const { tls } = remoteTlsCertificates(t, []);
 	const api = runRemoteApi({ root: f.root, workerId: "worker-a", registry: f.registry, tls,
@@ -982,7 +982,7 @@ test("A09: production recovery fences cancelled queued prompts before executor d
 	await api.recover();
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), promptsBeforeRecovery);
 	assert.equal(f.receipt(queued).state, "cancelled");
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
+	assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.archiveFence.requestId, archive.requestId);
 	assert.ok(f.store.getCheckoutReservation(sessionId));
 });
 
@@ -1002,14 +1002,14 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	await assert.rejects(worker.archive(archive), /archive admission unavailable/);
 	assert.equal(f.receipt(archive), null);
 	assert.equal(f.receipt(follow).state, "queued");
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
+	assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.archiveFence, undefined);
 	assert.equal(readHost(f.root, sessionId).state, "alive");
 	apiFault.exec("DROP TRIGGER fail_archive_admission");
 	const crashed = f.adapter({ afterApiCommit() { throw new Error("crash before executor fence"); } });
 	await assert.rejects(crashed.archive(archive), /crash before executor fence/);
 	assert.equal(f.receipt(archive).state, "archiving");
 	assert.equal(f.receipt(follow).state, "cancelled");
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
+	assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.archiveFence, undefined);
 	assert.equal(readHost(f.root, sessionId).state, "alive");
 	await assert.rejects(worker.followUp(f.follow("arrives before the executor fence")), { status: 409, code: "session_archiving" });
 	const executorFault = new DatabaseSync(f.executorPath);
@@ -1019,7 +1019,7 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	await assert.rejects(worker.archive(archive), /executor archive publication unavailable/);
 	assert.equal(f.receipt(archive).state, "archiving");
 	assert.equal(f.receipt(follow).state, "cancelled");
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
+	assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.archiveFence.requestId, archive.requestId);
 	assert.equal(readHost(f.root, sessionId).state, "alive");
 	executorFault.exec("DROP TRIGGER fail_executor_archive");
 	const executorAnchor = f.executorStore.getSessionSnapshot(sessionId);
@@ -1031,7 +1031,7 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 		{ requestId: follow.requestId, state: "cancelled" },
 	]);
 	await worker.recover();
-	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
+	assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.archiveFence.requestId, archive.requestId);
 	assert.equal(f.context.prompts.length, 1);
 	const [{ runner, child }] = f.processes;
 	await Promise.all([terminateArchiveProcess(runner), terminateArchiveProcess(child)]);
@@ -1040,7 +1040,7 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	await assert.rejects(worker.recover(), /executor archive publication unavailable/);
 	assert.equal(f.receipt(archive).state, "archived");
 	assert.equal(f.store.getCheckoutReservation(sessionId), null);
-	assert.ok(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveExit);
+	assert.ok(f.executorStore.getExecutorQueue(sessionId).queue.archiveExit);
 	executorFault.exec("DROP TRIGGER fail_executor_archived");
 	const executorReleaseFault = new DatabaseSync(f.executorPath);
 	t.after(() => executorReleaseFault.close());
@@ -1158,6 +1158,51 @@ test("A02: HTTPS duplicate create hands off the original API reservation once", 
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["HTTPS create"]);
 });
 
+test("A07: Dashboard Ctrl+s targets the actual queue run, Attach is direct, and archived history is rediscovered", { timeout: 10_000 }, async (t) => {
+	const f = archiveFixture(t);
+	const worker = await f.bootstrap();
+	const { sessionId, runId, prompt } = f.req.input;
+	f.start(prompt);
+	await worker.recover();
+	writeFileSync(readMeta(f.root, sessionId).sessionFile, [
+		{ type: "session", id: sessionId },
+		{ type: "message", id: "saved", parentId: null, message: { role: "assistant", content: "Saved transcript after archive" } },
+	].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
+	const api = runRemoteApi({ root: f.root, registry: f.registry, workerId: "worker-a", tls,
+		store: f.store, executorStore: f.executorStore, receipts: f.receipts, service: f.service,
+		executor: worker.executorAdapter });
+	t.after(() => api.close());
+	api.authorizer.grant({ certificateFingerprint: operator.fingerprint, principalId: "operator", workspaceIds: ["demo"] });
+	api.server.listen(0, "127.0.0.1");
+	await once(api.server, "listening");
+	const harness = fileURLToPath(new URL("../test-support/dashboard-remote-execution.ts", import.meta.url));
+	const child = spawn(process.execPath, ["--experimental-transform-types", harness, JSON.stringify({
+		root: f.root, sessionId, runId, baseUrl: `https://127.0.0.1:${api.server.address().port}`,
+		certificate: { cert: operator.cert.toString(), key: operator.key.toString() }, ca: tls.ca.toString(), cacheDir: join(f.root, "laptop"),
+	})], { stdio: ["ignore", "pipe", "pipe"] });
+	const exited = once(child, "exit");
+	let output = "";
+	for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
+	t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited; });
+	async function checkpoint(predicate) {
+		await Promise.race([waitFor(predicate), exited.then(() => assert.fail(output))]);
+	}
+	await checkpoint(() => f.context.aborts.length === 1);
+	const stop = worker.executorAdapter.observations(sessionId).find(({ kind }) => kind === "stop");
+	assert.equal(stop.runId, runId);
+	assert.equal(stop.code, "abort_requested");
+	f.settle(true);
+	await api.recover();
+	await checkpoint(() => f.store.getSessionArchive(sessionId)?.receipt.state === "archiving");
+	const [{ runner, child: pi }] = f.processes;
+	await Promise.all([terminateArchiveProcess(runner), terminateArchiveProcess(pi)]);
+	await api.recover();
+	assert.deepEqual(await exited, [0, null], output);
+	assert.deepEqual(worker.listSessions(), []);
+	assert.equal(worker.listSessions({ includeArchived: true })[0].sessionId, sessionId);
+});
+
 test("A05/A09: the HTTPS composition replays real archive and release from the executor log", { timeout: 8000 }, async (t) => {
 	const f = archiveFixture(t);
 	let archiveAdmitted;
@@ -1253,6 +1298,34 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	assert.ok(snapshotRead.mock.calls.some(({ arguments: args }) => args[0] === sessionId),
 		"HTTPS snapshot must be read through the executor interface");
 
+	const oversized = "x".repeat(300 * 1024);
+	f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: oversized }] } });
+	await worker.recover();
+	const largeCursor = f.executorStore.getSessionSnapshot(sessionId).cursor;
+	const large = (await stream.next()).value;
+	assert.equal(large?.cursor, largeCursor);
+	assert.ok(large.snapshot.latestAssistantPreview.length <= 240);
+	assert.equal(f.executorStore.listHostedObservations("g1", sessionId).at(-1).payload.message.content[0].text, oversized);
+	const fresh = await request(path);
+	t.after(() => fresh.destroy());
+	const freshStream = readSse(fresh);
+	const freshSnapshot = (await freshStream.next()).value;
+	assert.equal(freshSnapshot?.event, "snapshot");
+	assert.equal(freshSnapshot?.cursor, largeCursor);
+	assert.deepEqual(freshSnapshot.snapshot, large.snapshot);
+	f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "After large observation" }] } });
+	await worker.recover();
+	const subsequent = (await stream.next()).value;
+	assert.equal(subsequent?.snapshot.latestAssistantPreview, "After large observation");
+	assert.equal((await freshStream.next()).value?.cursor, subsequent.cursor);
+	const resumed = await request(`${path}?after=${encodeURIComponent(baseline.cursor)}`);
+	t.after(() => resumed.destroy());
+	const resumedStream = readSse(resumed);
+	assert.equal((await resumedStream.next()).value?.cursor, largeCursor);
+	assert.equal((await resumedStream.next()).value?.cursor, subsequent.cursor);
+	await resumedStream.return();
+	await freshStream.return();
+
 	const attachUrl = `wss://127.0.0.1:${api.server.address().port}/v1/sessions/${sessionId}/attach`;
 	const attachTls = { cert: operator.cert, key: operator.key, ca: tls.ca, servername: "localhost" };
 	async function expectAttachRefused() {
@@ -1279,7 +1352,7 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 		await admissionPaused;
 		assert.equal(f.store.getSessionArchive(sessionId).receipt.state, "archiving");
 		assert.equal(readHost(f.root, sessionId).state, "alive");
-		assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
+		assert.equal(f.executorStore.getExecutorQueue(sessionId).queue.archiveFence, undefined);
 	} finally {
 		resumeArchive();
 	}

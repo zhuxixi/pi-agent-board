@@ -250,7 +250,8 @@ test("systemd handoff launches once, recovers FIFO, relays real PTY attach acros
 		const snapshot = await f.executor.getSessionSnapshot(sessionId);
 		return snapshot.snapshot.archive?.state === "archived" && snapshot;
 	});
-	assert.ok(terminal.snapshot.queue.archiveExit);
+	assert.equal(terminal.snapshot.hostAlive, false);
+	assert.equal(terminal.snapshot.activeRun, null);
 	assert.equal(captureStartToken(host.runnerPid), null);
 	assert.equal(captureStartToken(host.childPid), null);
 	const replay = await f.executor.readEventsAfter({ sessionId, cursor: baseline.cursor });

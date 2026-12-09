@@ -329,3 +329,22 @@ function identityKey({ generation, principalId }) {
 function decodeCursor(cursor) {
 	return JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
 }
+
+test("progress: bounded replay pages preserve contiguous cursors", (t) => {
+	const store = testDatabase(t).open();
+	store.setGeneration("g1");
+	const sessionId = "paged";
+	const committed = Array.from({ length: 5 }, (_, now) => store.appendSessionEvent({
+		sessionId, kind: "observation", payload: { now }, now,
+	}));
+	let cursor = null;
+	const applied = [];
+	for (const size of [2, 2, 1, 0]) {
+		const { events, resetRequired } = store.readEventsAfter({ sessionId, cursor, limit: 2 });
+		assert.equal(resetRequired, false);
+		assert.equal(events.length, size);
+		applied.push(...events.map((event) => event.cursor));
+		cursor = events.at(-1)?.cursor ?? cursor;
+	}
+	assert.deepEqual(applied, committed.map((event) => event.cursor));
+});

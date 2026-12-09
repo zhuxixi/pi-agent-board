@@ -59,6 +59,18 @@ export function openRequestStore(dbPath) {
 			seq INTEGER NOT NULL,
 			snapshot TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS executor_queues (
+			session_id TEXT PRIMARY KEY,
+			generation TEXT NOT NULL,
+			queue TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS hosted_observations (
+			generation TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			observation_id TEXT NOT NULL,
+			observation TEXT NOT NULL,
+			PRIMARY KEY (generation, session_id, observation_id)
+		);
 		CREATE TABLE IF NOT EXISTS checkout_reservations (
 			session_id TEXT PRIMARY KEY,
 			workspace_id TEXT NOT NULL,
@@ -364,6 +376,43 @@ export function openRequestStore(dbPath) {
 		});
 	}
 
+	function getExecutorQueue(sessionId) {
+		const row = db.prepare("SELECT generation, queue FROM executor_queues WHERE session_id = ?").get(sessionId);
+		if (row) return { generation: row.generation, queue: decodeJson(row.queue) };
+		const legacy = getSessionSnapshot(sessionId)?.snapshot;
+		return legacy?.queue && !legacy.projectionVersion ? legacy : null;
+	}
+
+	function listHostedObservations(generation, sessionId) {
+		return db.prepare(`SELECT observation FROM hosted_observations
+			WHERE generation = ? AND session_id = ? ORDER BY rowid`).all(generation, sessionId)
+			.map(({ observation }) => decodeJson(observation));
+	}
+
+	function hasHostedObservation(generation, sessionId, observationId) {
+		return Boolean(db.prepare(`SELECT 1 FROM hosted_observations
+			WHERE generation = ? AND session_id = ? AND observation_id = ?`).get(generation, sessionId, observationId));
+	}
+
+	// Commit queue state, raw keyed evidence, and its public cursor before ACK.
+	function commitExecutorQueue({ generation, queue, observations, event, eventKey }) {
+		return transaction(db, () => {
+			if (eventKey !== undefined) {
+				const { changes } = db.prepare("INSERT OR IGNORE INTO published_events(event_key) VALUES (?)").run(eventKey);
+				if (changes === 0) return;
+			}
+			const insert = db.prepare(`INSERT OR IGNORE INTO hosted_observations
+				(generation, session_id, observation_id, observation) VALUES (?, ?, ?, ?)`);
+			for (const observation of observations) {
+				insert.run(generation, queue.sessionId, observation.observationId, encodeJson(observation));
+			}
+			db.prepare(`INSERT INTO executor_queues(session_id, generation, queue) VALUES (?, ?, ?)
+				ON CONFLICT(session_id) DO UPDATE SET generation = excluded.generation, queue = excluded.queue`)
+				.run(queue.sessionId, generation, encodeJson(queue));
+			return writeSessionEvent(event);
+		});
+	}
+
 	function writeSessionEvent({ sessionId, kind, payload, now }) {
 		const row = db.prepare("SELECT seq FROM session_snapshots WHERE session_id = ?").get(sessionId);
 		const seq = (row?.seq ?? 0) + 1;
@@ -388,7 +437,7 @@ export function openRequestStore(dbPath) {
 		});
 	}
 
-	function readEventsAfter({ sessionId, cursor }) {
+	function readEventsAfter({ sessionId, cursor, limit = -1 }) {
 		return readTransaction(db, () => {
 			const generation = getGeneration();
 			// Only the transport can pass a null anchor after sending a baseline with no commits.
@@ -401,15 +450,15 @@ export function openRequestStore(dbPath) {
 			}
 			const rows = db.prepare(`
 				SELECT seq, kind, payload, created_at AS createdAt FROM events
-				WHERE session_id = ? AND seq > ? ORDER BY seq
-			`).all(sessionId, decoded.seq);
+				WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?
+			`).all(sessionId, decoded.seq, limit);
 			const highWater = db.prepare("SELECT seq FROM session_snapshots WHERE session_id = ?").get(sessionId);
 			let expectedSeq = decoded.seq + 1;
 			for (const row of rows) {
 				if (row.seq !== expectedSeq) return { events: [], resetRequired: true };
 				expectedSeq += 1;
 			}
-			if (expectedSeq !== (highWater?.seq ?? 0) + 1) {
+			if (expectedSeq !== Math.min(highWater?.seq ?? 0, limit < 0 ? Infinity : decoded.seq + limit) + 1) {
 				return { events: [], resetRequired: true };
 			}
 			return {
@@ -471,6 +520,10 @@ export function openRequestStore(dbPath) {
 		listUnsettledOperations,
 		appendSessionEvent,
 		appendSessionEventOnce,
+		getExecutorQueue,
+		listHostedObservations,
+		hasHostedObservation,
+		commitExecutorQueue,
 		getSessionSnapshot,
 		readEventsAfter,
 		getGeneration,

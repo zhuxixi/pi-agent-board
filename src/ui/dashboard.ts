@@ -123,7 +123,13 @@ interface LaunchState {
 
 export interface DashboardDeps {
 	service: Service;
-	remoteBackend?: Pick<Service, "rows" | "dispatch" | "reply" | "stop" | "archive"> & { workspaces?: () => Promise<unknown[]>; attachTarget?: (id: string) => Promise<unknown>; unresolvedOperations?: () => Array<{ requestId: string; notice?: string; sessionId?: string | null }> };
+	remoteBackend?: Pick<Service, "rows" | "dispatch" | "reply" | "archive"> & {
+		stop: (id: string, expectedRunId?: string) => ReturnType<Service["stop"]>;
+		workspaces?: () => Promise<unknown[]>;
+		attachTarget?: (id: string) => Promise<unknown>;
+		transcript?: (id: string) => Promise<ReturnType<typeof loadSessionView> & { truncated?: boolean }>;
+		unresolvedOperations?: () => Array<{ requestId: string; notice?: string; sessionId?: string | null }>;
+	};
 	root: string;
 	defaultCwd: string;
 	availableModels: LaunchModel[];
@@ -152,6 +158,7 @@ export class DashboardComponent implements Component {
 	private peekId: string | null = null;
 	private scrollTop = 0;
 	private sessionScrollTop = 0;
+	private remoteTranscript: { key: string; view: (ReturnType<typeof loadSessionView> & { truncated?: boolean }) | null } | null = null;
 	private evidenceScrollTop = 0;
 	private prewarmedId: string | null = null;
 	/** In-flight prewarm (issue #301): prewarmHost is async now, so same-tick
@@ -577,7 +584,7 @@ export class DashboardComponent implements Component {
 		const page = Math.max(1, termRows - 8);
 		if (matchesKey(data, Key.left) || matchesKey(data, Key.escape) || data === "<") {
 			const row = this.selectedRow();
-			if (row) void this.deps.service.markVisited?.(row.meta.id)?.catch(() => {});
+			if (row && !row.meta.remote) void this.deps.service.markVisited?.(row.meta.id)?.catch(() => {});
 			this.mode = "list";
 			return;
 		}
@@ -1115,8 +1122,13 @@ export class DashboardComponent implements Component {
 	private stopSelected(): void {
 		const row = this.selectedRow();
 		if (!row) return;
-		if (!row.alive && !row.hostAlive) return this.notice("No active run or host to stop", "warn");
-		void Promise.resolve(this.serviceFor(row).stop(row.meta.id)).then((res) => {
+		const remote = row.meta.remote && this.deps.remoteBackend;
+		const runId = row.state?.currentRunId;
+		if (remote ? !row.alive || !runId : !row.alive && !row.hostAlive) {
+			return this.notice("No active run or host to stop", "warn");
+		}
+		const stopped = remote ? remote.stop(row.meta.id, runId ?? undefined) : this.deps.service.stop(row.meta.id);
+		void Promise.resolve(stopped).then((res) => {
 			this.notice(res.ok ? "Stopping…" : (res.error ?? "Stop failed"), res.ok ? "info" : "warn");
 			this.refresh();
 		}).catch(() => this.notice("Stop failed", "error"));
@@ -1315,6 +1327,8 @@ export class DashboardComponent implements Component {
 	}
 
 	private startReply(): void {
+		const row = this.selectedRow();
+		if (row?.meta.remote && row.meta.archived) return this.notice("Archived session is read-only", "info");
 		this.peekId = this.peekId ?? this.selectedId;
 		this.setInput("");
 		this.mode = "reply";
@@ -1322,10 +1336,25 @@ export class DashboardComponent implements Component {
 	}
 
 	private openSessionView(): void {
-		if (!this.selectedId) return;
-		void this.deps.service.markVisited?.(this.selectedId)?.catch(() => {});
+		const row = this.selectedRow();
+		if (!row) return;
+		this.selectedId = rowKey(row);
 		this.sessionScrollTop = 0;
 		this.mode = "session";
+		this.remoteTranscript = null;
+		if (!row.meta.remote) {
+			void this.deps.service.markVisited?.(row.meta.id)?.catch(() => {});
+			return;
+		}
+		const backend = this.deps.remoteBackend;
+		if (!backend?.transcript) return;
+		const current: NonNullable<DashboardComponent["remoteTranscript"]> = { key: rowKey(row), view: null };
+		this.remoteTranscript = current;
+		void backend.transcript(row.meta.id).then((view) => { current.view = view; }, () => {
+			current.view = { header: null, items: [], error: "Remote transcript unavailable." };
+		}).finally(() => {
+			if (!this.disposed && this.mode === "session" && this.remoteTranscript === current) this.tui.requestRender();
+		});
 	}
 
 	private openEvidenceView(): void {
@@ -1373,6 +1402,7 @@ export class DashboardComponent implements Component {
 	}
 
 	private requestAttach(row: Row): void {
+		if (row.meta.remote && row.meta.archived) return this.openSessionView();
 		const remote = row.meta.remote ? { remote: true, rowKey: rowKey(row) } : {};
 		// hostActive rows (starting/alive/stopping) attach directly — the async
 		// resolver owns the starting/stopping wait, so no interrupt confirm even
@@ -1779,16 +1809,20 @@ export class DashboardComponent implements Component {
 		if (!row) return [t.fg("muted", "  (no session)")];
 		const st = rowState(row);
 		const out: string[] = [];
-		const session = loadSessionView(row.meta.sessionFile);
-		out.push(`${stageFg(st, stateGlyph(st, row.alive, row.hostAlive))} ${t.fg("accent", t.bold(row.meta.name))} ${t.fg("muted", `[session view${row.alive ? " · live" : ""}${row.hostAlive ? " · hosted" : ""}]`)}`);
+		const archived = row.meta.remote && row.meta.archived;
+		const remoteTranscript = this.remoteTranscript?.key === rowKey(row) ? this.remoteTranscript : null;
+		const session = row.meta.remote ? remoteTranscript?.view : loadSessionView(row.meta.sessionFile);
+		out.push(`${stageFg(st, stateGlyph(st, row.alive, row.hostAlive))} ${t.fg("accent", t.bold(row.meta.name))} ${t.fg("muted", `[${archived ? "archived session" : "session view"}${row.alive ? " · live" : ""}${row.hostAlive ? " · hosted" : ""}]`)}`);
 		out.push(t.fg("dim", `  ${row.meta.repoCwd}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
-		if (session.header?.cwd && session.header.cwd !== row.meta.repoCwd) {
+		if (session?.header?.cwd && session.header.cwd !== row.meta.repoCwd) {
 			out.push(t.fg("dim", `  session cwd: ${session.header.cwd}`));
 		}
 		out.push("");
 
 		const body: string[] = [];
-		if (session.error) {
+		if (!session) {
+			body.push(t.fg("muted", remoteTranscript ? "  Loading remote transcript…" : "  Remote transcript unavailable."));
+		} else if (session.error) {
 			body.push(t.fg("error", `  ${session.error}`));
 		} else if (session.items.length === 0) {
 			body.push(t.fg("muted", "  Session transcript empty yet."));
@@ -1800,11 +1834,12 @@ export class DashboardComponent implements Component {
 			}
 			if (body[body.length - 1] === "") body.pop();
 		}
+		if (remoteTranscript?.view?.truncated) out.push(t.fg("dim", "  Showing a bounded transcript tail."));
 
 		const capacity = Math.max(3, (this.tui.terminal?.rows ?? 24) - out.length - 3);
 		out.push(...this.windowSession(body, capacity));
 		out.push(t.fg("dim", "─".repeat(width)));
-		out.push(clip(t.fg("dim", "←/< back · ↑↓/j/k scroll · pgup/pgdn page · enter attach · d done · r reply · space peek"), width));
+		out.push(clip(t.fg("dim", `←/< back · ↑↓/j/k scroll · pgup/pgdn page${archived ? "" : " · enter attach · d done · r reply · space peek"}`), width));
 		return out;
 	}
 

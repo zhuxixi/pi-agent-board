@@ -151,6 +151,21 @@ test("A04: start deadline is outcome_unknown and quarantines later matching work
 	assert.equal(observations.at(-1).kind, "outcome_unknown");
 });
 
+test("A04: before_agent_start without agent_start still expires and quarantines the binding", async () => {
+	const clock = fakeClock();
+	const { pi, ctl, observations } = lifecycleControl({ clock });
+	await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "work" });
+	await pi.emit("input", { text: "work", source: "extension" });
+	await pi.emit("before_agent_start", { prompt: "work" });
+	assert.equal(ctl.activeRun().phase, "submitted");
+	clock.fire();
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+	assert.deepEqual(observations.at(-1).payload, { reason: "start_deadline" });
+	await pi.emit("agent_start");
+	assert.equal(ctl.activeRun().phase, "outcome_unknown");
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "next" })).code, "run_pending");
+});
+
 test("A04: observed agent_start cancels the bounded start deadline", async () => {
 	const clock = fakeClock();
 	const { pi, ctl, observations } = lifecycleControl({ clock });
@@ -572,6 +587,25 @@ test("review R5: an idle session with pre-existing queued messages refuses submi
 
 	ctx.setPendingMessages(false);
 	assert.equal((await ctl.handle(submit)).code, "submitted");
+});
+
+test("A04: ordered settlement while Pi remains non-idle retains the quarantined run", async () => {
+	let idle = true;
+	const ctx = fakePiContext({ isIdle: () => idle });
+	const { pi, ctl, observations } = lifecycleControl({ ctx });
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o1", runId: "r1", text: "work" })).code, "submitted");
+	await emitOwnedStart(pi, "work");
+	idle = false;
+	await pi.emit("agent_end", { messages: [] });
+	await pi.emit("agent_settled", { aborted: false });
+	assert.equal(ctx.isIdle(), false);
+	assert.equal(ctx.hasPendingMessages(), false);
+	assert.equal(ctl.activeRun()?.runId, "r1");
+	assert.equal(ctl.activeRun()?.phase, "outcome_unknown");
+	assert.deepEqual(observations.at(-1).payload, { reason: "session_busy", event: "agent_settled" });
+	assert.equal(observations.some(({ kind }) => kind === "agent_settled"), false);
+	idle = true;
+	assert.equal((await ctl.handle({ type: "submit", operationId: "o2", runId: "r2", text: "next" })).code, "run_pending");
 });
 
 test("review R5: ordered settlement with queued messages quarantines the run", async () => {

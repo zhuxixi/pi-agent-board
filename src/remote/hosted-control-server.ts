@@ -193,13 +193,13 @@ export function createHostedControlCore(
 					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
 				}
 				promptStage = "awaiting_agent_start";
-				clearStartDeadline();
 				break;
 			case "agent_start":
 				// Pi can start another loop for an automatic continuation.
 				if (promptStage !== "awaiting_agent_start" && promptStage !== "after_agent_end") {
 					return quarantine({ reason: "unexpected_prompt_lifecycle", event: type });
 				}
+				if (promptStage === "awaiting_agent_start") clearStartDeadline();
 				promptStage = "agent_running";
 				break;
 			case "agent_end":
@@ -214,6 +214,9 @@ export function createHostedControlCore(
 				}
 				if (context.hasPendingMessages() !== false) {
 					return quarantine({ reason: "pending_messages", event: type });
+				}
+				if (context.isIdle() !== true) {
+					return quarantine({ reason: "session_busy", event: type });
 				}
 				break;
 			case "message_start":

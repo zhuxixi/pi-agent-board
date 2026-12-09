@@ -12,6 +12,7 @@ import { hostedControlEndpoint, screenLogPath } from "../src/core/paths.mjs";
 import { captureStartToken } from "../src/core/pid.mjs";
 import { readHost, readMeta } from "../src/core/store.mjs";
 import { createExecutorClient } from "../src/remote/executor-handoff.mjs";
+import { openRequestStore } from "../src/remote/request-store.mjs";
 import { completion, promptToComplete, promptToStop, startLoopbackProvider } from "../test-support/remote-loopback-provider.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -174,9 +175,11 @@ test("A10: installed executor and real Pi obey readiness, run identity, continua
 	await waitFor(() => provider.requests.length === 2, "automatic provider retry");
 	assert.ok(lstatSync(hostedSocket).isSocket());
 	const recoveredQueue = async () => { await client.recoverOperations({ operations: [first] }); return queue(); };
-	const observations = (snapshot, run) => snapshot.observations.filter(({ runId }) => runId === run.runId);
+	const executionStore = openRequestStore(config.executorDatabasePath);
+	t.after(() => executionStore.close());
+	const observations = (run) => executionStore.listHostedObservations(generation, sessionId).filter(({ runId }) => runId === run.runId);
 	const retried = await recoveredQueue();
-	const firstEvents = observations(retried, first);
+	const firstEvents = observations(first);
 	assert.ok(firstEvents.every(({ hostInstanceId }) => hostInstanceId === hosted.instanceId));
 	assert.deepEqual(firstEvents.find(({ kind }) => kind === "submitted")?.payload, { operationId: first.requestId });
 	const sequence = firstEvents.map(({ kind }) => kind);
@@ -203,14 +206,14 @@ test("A10: installed executor and real Pi obey readiness, run identity, continua
 	await waitFor(() => settled(next, false), "natural settlement");
 	const final = await queue();
 	assert.deepEqual(provider.requests.map(({ prompt }) => prompt), [promptToStop, promptToStop, promptToComplete]);
-	assert.equal(observations(final, next).find(({ kind }) => kind === "before_agent_start")?.payload.prompt, promptToComplete);
+	assert.equal(observations(next).find(({ kind }) => kind === "before_agent_start")?.payload.prompt, promptToComplete);
 	assert.equal((await client.getSessionSnapshot(sessionId)).snapshot.latestAssistantPreview, completion);
 	assert.equal(final.hostInstanceId, hosted.instanceId);
 	t.diagnostic(`Board ${revision}, Node ${manifest.nodeVersion}, Pi ${manifest.pi.version}, node-pty ${manifest.nodePtyVersion}, session ${sessionId}, host ${hosted.instanceId}, runs ${first.runId} ${next.runId}`);
 
 	async function settled(run, aborted) {
 		const snapshot = await recoveredQueue();
-		const match = observations(snapshot, run).find(({ kind }) => kind === "agent_settled");
+		const match = observations(run).find(({ kind }) => kind === "agent_settled");
 		if (!match) return false;
 		assert.equal(match.hostInstanceId, hosted.instanceId);
 		assert.equal(match.payload.aborted, aborted);
