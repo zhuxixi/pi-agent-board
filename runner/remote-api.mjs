@@ -6,7 +6,7 @@ import { createService } from "../src/runtime/service.mjs";
 import { createAuthorizer } from "../src/remote/authz.mjs";
 import { createAdmissionService } from "../src/remote/admission-service.mjs";
 import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
-import { createExecutorClient } from "../src/remote/executor-handoff.mjs";
+import { createExecutorClient, RecoveryOutcomeUnknown } from "../src/remote/executor-handoff.mjs";
 import { createRemoteApi } from "../src/remote/http-api.mjs";
 import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
@@ -68,11 +68,21 @@ function coordinateAdmission(admission, intervalMs) {
 	let queued = 0;
 	let timer;
 	let closed = false;
+	let unresolvedRecovery;
 	function schedule(work) {
 		if (closed) return Promise.reject(new Error("API is closing"));
 		queued++;
-		const result = tail.then(work).finally(() => queued--);
-		tail = result.catch(() => {});
+		const result = tail.then(() => {
+			if (unresolvedRecovery) throw unresolvedRecovery;
+			return work();
+		});
+		tail = result.catch((error) => {
+			if (error instanceof RecoveryOutcomeUnknown) {
+				// No further admission until a replacement API reconciles on startup.
+				unresolvedRecovery = error;
+				clearInterval(timer);
+			}
+		}).finally(() => queued--);
 		return result;
 	}
 	const recover = (options) => schedule(() => admission.recover(options));

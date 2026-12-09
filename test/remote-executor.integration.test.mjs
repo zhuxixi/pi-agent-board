@@ -13,8 +13,11 @@ import { encodeCommand } from "../src/core/control-protocol.mjs";
 import { captureStartToken } from "../src/core/pid.mjs";
 import { readHost, readMeta, readRoster } from "../src/core/store.mjs";
 import { runRemoteApi } from "../runner/remote-api.mjs";
+import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
+import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
-import { createExecutorClient } from "../src/remote/executor-handoff.mjs";
+import { createService } from "../src/runtime/service.mjs";
+import { createExecutorClient, createExecutorHandoff } from "../src/remote/executor-handoff.mjs";
 import { remoteTlsCertificates } from "../test-support/remote-tls.mjs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -35,7 +38,7 @@ test("both worker entry points require config when run and remain inert on impor
 	}
 });
 
-function fixture(t) {
+function fixture(t, { localExecutor = false } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "ab-exec-"));
 	const children = new Set();
 	const wires = new Set();
@@ -69,6 +72,13 @@ function fixture(t) {
 	const piLog = join(dir, "pi-log");
 	const settleFile = join(dir, "settle");
 	writeFileSync(settleFile, "");
+	if (localExecutor) {
+		for (const [key, value] of Object.entries({ REMOTE_TEST_COMMAND: settleFile, REMOTE_TEST_LOG: piLog, AGENT_BOARD_COORDINATOR: "off" })) {
+			const previous = process.env[key];
+			process.env[key] = value;
+			t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+		}
+	}
 	const piCommand = join(dir, "pi");
 	writeFileSync(piCommand, `#!/bin/sh\nexec '${process.execPath}' --experimental-transform-types '${fileURLToPath(new URL("../test-support/remote-executor-pi.mjs", import.meta.url))}' "$@"\n`, { mode: 0o700 });
 	const config = { generation: "g1", workerId: "worker-a", boardRoot, apiDatabasePath: join(dir, "api.sqlite"),
@@ -348,3 +358,145 @@ test("an HTTPS mutation waits for the in-flight recovery pass over the inherited
 	f.trackedHosts.push(readHost(f.config.boardRoot, sessionId));
 	assert.equal(f.events().filter(({ kind }) => kind === "prompt").length, 1);
 });
+
+for (const disconnect of [false, true]) {
+	test(disconnect ? "lost recovery replies block admission and replacement API recovery waits for the old executor work"
+		: "the admission FIFO waits for recovery past the RPC timeout", { timeout: 10_000 }, async (t) => {
+		const f = fixture(t, { localExecutor: disconnect });
+		const { executorSocketPath: path, generation, workerId } = f.config;
+		const callTimeoutMs = 200;
+		const executor = createExecutorClient({ path, generation, workerId, callTimeoutMs });
+		const entered = Promise.withResolvers();
+		const release = Promise.withResolvers();
+		let passes = 0;
+		let active = false;
+		let handoffs = 0;
+		const registry = { demo: f.config.workspaces[0] };
+		const root = f.config.boardRoot;
+		const executorStore = openRequestStore(f.config.executorDatabasePath);
+		const receipts = openReceiptStore(f.config.executorDatabasePath);
+		executorStore.setGeneration(generation);
+		// Exercise actual prompt recovery after the disconnect. The gate below
+		// lives inside the server's invocation, across the Unix socket from the API.
+		const adapter = createExecutorAdapter({ root, registry, generation, workerId, executorStore, receipts,
+			service: createService({ root, runnerScript: fileURLToPath(new URL("../runner/pty-runner.mjs", import.meta.url)),
+				piCommand: f.config.piCommand, piArgsPrefix: [] }) });
+		const recoveryOrder = [];
+		const handoff = createExecutorHandoff({ generation, workerId, executor: {
+			getSessionSnapshot: () => null,
+			readEventsAfter: () => ({ events: [] }),
+			async recoverOperations(options) {
+				const pass = ++passes;
+				recoveryOrder.push(`start ${pass}`);
+				try {
+					if (pass === 2) {
+						active = true;
+						entered.resolve();
+						await release.promise;
+					}
+					return disconnect ? await adapter.recoverOperations(options) : [];
+				} finally {
+					if (pass === 2) active = false;
+					recoveryOrder.push(`finish ${pass}`);
+				}
+			},
+			enqueueOperation() {
+				handoffs++;
+				assert.equal(active, false, "executor mutation overlapped recovery");
+				return [];
+			},
+			observations: () => [],
+		} });
+		let recoverySocket;
+		handoff.server.on("connection", (socket) => { recoverySocket = socket; });
+		handoff.server.listen(path);
+		await once(handoff.server, "listening");
+		chmodSync(path, 0o600);
+		const store = openRequestStore(f.config.apiDatabasePath);
+		const apiOptions = { root, registry, tls: f.tls, generation, workerId, store, recoveryIntervalMs: 50 };
+		const api = runRemoteApi({ ...apiOptions, executor });
+		let replacement;
+		let request;
+		let replacementClient;
+		t.after(async () => {
+			release.resolve();
+			request?.destroy();
+			await replacement?.close();
+			await api.close();
+			replacementClient?.close();
+			executor.close();
+			await handoff.close();
+			store.close();
+			receipts.close();
+			executorStore.close();
+		});
+		api.authorizer.grant(f.config.grants[0]);
+		await api.recoveryReady;
+		api.server.listen(0, "127.0.0.1");
+		const pending = { generation, principalId: "operator", requestId: randomUUID(), kind: "create", target: "demo",
+			payload: { prompt: "recover once" }, sessionId: randomUUID(), runId: randomUUID(), now: Date.now() };
+		if (disconnect) store.admitOperation({ ...pending, reservation: { workspaceId: "demo",
+			worktreePath: join(root, "remote-worktrees", "demo", pending.sessionId) } });
+		const reservation = store.getCheckoutReservation(pending.sessionId);
+		const recovery = api.recover();
+		let recoverySettled = false;
+		void recovery.then(() => { recoverySettled = true; }, () => { recoverySettled = true; });
+		await once(api.server, "listening");
+		await entered.promise;
+		const heldSocket = recoverySocket;
+
+		// A real HTTPS create queues behind the recovery RPC already executing on the server.
+		const received = once(api.server, "request").then(([req]) => once(req, "end"));
+		const requestId = randomUUID();
+		const operation = () => store.getOperation({ generation, requestId, principalId: "operator" });
+		request = https.request({ host: "127.0.0.1", port: api.server.address().port, ...f.clientTls,
+			method: "POST", path: "/v1/sessions", headers: { "idempotency-key": requestId, "board-worker-generation": generation } });
+		const response = once(request, "response");
+		void response.catch(() => {});
+		request.end(JSON.stringify({ workspaceId: "demo", prompt: "waited" }));
+		await received;
+		if (disconnect) heldSocket.destroy();
+		await sleep(callTimeoutMs * 2);
+		assert.equal(passes, 2, "only one recovery can be in flight");
+		assert.equal(active, true);
+		assert.equal(operation(), null, "API must not admit while executor recovery is unresolved");
+		assert.equal(handoffs, 0);
+		if (disconnect) {
+			await assert.rejects(recovery, { code: "outcome_unknown" });
+			const [res] = await response;
+			assert.equal(res.statusCode, 503);
+			const chunks = [];
+			for await (const chunk of res) chunks.push(chunk);
+			assert.equal(JSON.parse(Buffer.concat(chunks)).code, "outcome_unknown");
+			await assert.rejects(api.recover(), { code: "outcome_unknown" });
+			await api.close();
+			executor.close();
+			const replacementConnected = once(handoff.server, "connection");
+			replacementClient = createExecutorClient({ path, generation, workerId, callTimeoutMs });
+			replacement = runRemoteApi({ ...apiOptions, executor: replacementClient });
+			let startupSettled = false;
+			void replacement.recoveryReady.then(() => { startupSettled = true; }, () => { startupSettled = true; });
+			await replacementConnected;
+			await sleep(callTimeoutMs * 2);
+			assert.equal(startupSettled, false, "replacement API startup still needs executor completion");
+			assert.deepEqual(recoveryOrder, ["start 1", "finish 1", "start 2"]);
+			assert.equal(operation(), null);
+			assert.deepEqual(store.getCheckoutReservation(pending.sessionId), reservation);
+			release.resolve();
+			await replacement.recoveryReady;
+			assert.deepEqual(recoveryOrder.slice(0, 6), ["start 1", "finish 1", "start 2", "finish 2", "start 3", "finish 3"]);
+			assert.deepEqual(f.events().filter(({ kind }) => kind === "prompt").map(({ text }) => text), ["recover once"]);
+			assert.deepEqual(store.getCheckoutReservation(pending.sessionId), reservation);
+			assert.notEqual(store.getOperation(pending).state, "queued");
+		} else {
+			assert.equal(recoverySettled, false, "the RPC deadline cannot settle running recovery");
+			release.resolve();
+			await recovery;
+			const [res] = await response;
+			assert.equal(res.statusCode, 202);
+			res.resume();
+			assert.ok(operation());
+			assert.equal(handoffs, 1);
+		}
+	});
+}

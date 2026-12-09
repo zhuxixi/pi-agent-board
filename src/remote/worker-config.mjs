@@ -46,7 +46,7 @@ export function isMain(url) {
 
 export function reportWorkerError(role, error) {
 	const known = ["invalid_worker_config", "worker_generation_mismatch", "executor_identity_mismatch", "executor_socket_permissions",
-		"invalid_socket_activation", "executor_unavailable", "executor_timeout"];
+		"invalid_socket_activation", "executor_unavailable", "executor_timeout", "outcome_unknown"];
 	const code = known.find((entry) => error?.message === entry || error?.message?.startsWith(`${entry}:`));
 	console.error(`${role}: ${code ?? "worker_startup_failed"}`);
 	process.exitCode = 1;

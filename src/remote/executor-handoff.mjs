@@ -25,6 +25,10 @@ const methods = new Map([
 	["getSessionSnapshot", ([sessionId]) => id(sessionId)],
 	["readEventsAfter", ([input]) => session(input) && (typeof input.cursor === "string" || input.cursor === null)],
 ]);
+// These calls run inside the API recovery coordinator, including archive-first recovery.
+const recoveryMethods = new Set([
+	"archiveEvidence", "prepareArchive", "beginArchive", "reconcileArchive", "publishArchiveTerminal", "recoverOperations",
+]);
 const MAX_LINE = 16 * 1024 * 1024;
 const CALL_TIMEOUT_MS = 60_000;
 const HEADER_TIMEOUT_MS = 5_000;
@@ -56,7 +60,11 @@ export function systemdListenerFd(path, env = process.env) {
 	throw new Error("invalid_socket_activation");
 }
 
-export function createExecutorClient({ path, generation, workerId = generation, apiUid = process.geteuid() }) {
+export class RecoveryOutcomeUnknown extends ApiProblem {
+	constructor() { super(503, "outcome_unknown", "outcome_unknown"); }
+}
+
+export function createExecutorClient({ path, generation, workerId = generation, apiUid = process.geteuid(), callTimeoutMs = CALL_TIMEOUT_MS }) {
 	const sockets = new Set();
 	let closed = false;
 	const client = Object.fromEntries([...methods.keys()].map((method) => [method, (...args) => call(method, args)]));
@@ -68,18 +76,29 @@ export function createExecutorClient({ path, generation, workerId = generation, 
 		sockets.add(socket);
 		socket.on("error", () => {});
 		socket.once("close", () => sockets.delete(socket));
-		const timer = setTimeout(() => socket.destroy(new ApiProblem(503, "executor_timeout", "executor_timeout")), CALL_TIMEOUT_MS);
+		const timer = setTimeout(() => socket.destroy(new ApiProblem(503, "executor_timeout", "executor_timeout")), callTimeoutMs);
+		let awaitingRecoveryReply = false;
+		if (recoveryMethods.has(method)) {
+			socket.once("connect", () => {
+				// Once the queued write can reach the executor, the FIFO needs
+				// its reply for proof of completion.
+				awaitingRecoveryReply = true;
+				clearTimeout(timer);
+			});
+		}
 		try {
 			const reader = readLines(socket);
 			writeLine(socket, { generation, workerId, method, args });
 			const { value } = await reader.next();
 			if (value?.ok === true) return { socket, reader, result: value.result };
-			if (value?.ok !== false) throw unavailable();
+			if (value?.ok !== false || !Number.isInteger(value.status) || typeof value.code !== "string") throw unavailable();
+			awaitingRecoveryReply = false;
 			const error = new ApiProblem(value.status, value.code, value.code);
 			error.operationObservations = value.operationObservations;
 			throw error;
 		} catch (error) {
 			socket.destroy();
+			if (awaitingRecoveryReply) throw new RecoveryOutcomeUnknown();
 			throw error instanceof ApiProblem ? error : unavailable();
 		} finally { clearTimeout(timer); }
 	}
@@ -125,6 +144,7 @@ export function createExecutorClient({ path, generation, workerId = generation, 
 export function createExecutorHandoff({ executor, generation, workerId = generation }) {
 	const sockets = new Set();
 	const pending = new Set();
+	let recoveryTail = Promise.resolve();
 	const server = createServer({ allowHalfOpen: true }, (socket) => {
 		sockets.add(socket);
 		socket.on("error", () => {});
@@ -162,7 +182,17 @@ export function createExecutorHandoff({ executor, generation, workerId = generat
 				return;
 			}
 			if (!methods.get(method)?.(args)) throw badRequest();
-			let result = await executor[method](...args);
+			const invoke = () => executor[method](...args);
+			let result;
+			if (recoveryMethods.has(method)) {
+				// A replacement API reaches recovery through this queue. A lost
+				// socket does not stop work that the executor has already started.
+				const recovery = recoveryTail.then(() => { if (!socket.destroyed) return invoke(); });
+				recoveryTail = recovery.catch(() => {});
+				result = await recovery;
+			} else {
+				result = await invoke();
+			}
 			if (method === "listSessions") result = result.map(({ sessionId, workspaceId, state, name, hostInstanceId }) => ({ sessionId, workspaceId, state, name, hostInstanceId }));
 			endLine(socket, { ok: true, result });
 		} catch (error) {
