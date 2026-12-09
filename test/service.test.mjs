@@ -2865,3 +2865,93 @@ test("a foreground beat is stamped above the persisted foregroundStamp (issue #3
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("issue #320 A2: a late mid-turn projection cannot clobber the agent_end row or its classification", async () => {
+	const root = freshRoot();
+	const { coord, restore } = await startTrackedCoordinator(root);
+	try {
+		const meta = createView(root, { id: "v1", name: "a", cwd: "/r" });
+		const text = "All done with the long task.";
+		// Arrival inversion only: the mid-turn message_end beat is held back past
+		// agent_end's awaited terminal write, exactly like a slower ensure probe.
+		const results = [];
+		const delayed = service(root, {
+			sendStateCommand: async (targetRoot, cmd) => {
+				const projection = cmd.kind === "sync_foreground" ? cmd.payload?.projection : null;
+				const midTurn = projection?.semanticState === "working" && projection.latestAssistantPreview === text;
+				if (midTurn) await new Promise((resolve) => setTimeout(resolve, 150));
+				const result = await sendStateCommand(targetRoot, cmd);
+				results.push({ kind: cmd.kind, midTurn, result });
+				return result;
+			},
+		});
+		await delayed.syncForegroundEvent(meta.sessionFile, { type: "agent_start" });
+		await delayed.syncForegroundEvent(meta.sessionFile, {
+			type: "message_end",
+			message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+		});
+		await delayed.syncForegroundEvent(meta.sessionFile, { type: "agent_end" });
+
+		const late = await waitFor(() => results.find((r) => r.midTurn) ?? null, 3000);
+		assert.ok(late, "the delayed mid-turn beat was dispatched");
+		assert.equal(late.result.status, "rejected");
+		assert.equal(late.result.reason, "stale_projection");
+		// Let the remaining fire-and-forget beats settle before reading the row.
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		const final = readState(root, "v1");
+		assert.equal(final.semanticState, "idle");
+		assert.equal(final.processState, "exited");
+		assert.equal(final.latestAssistantPreview, text);
+		assert.ok(final.autoState && final.autoState.semanticState === "idle", "the agent_end classification survives the late beat");
+		assert.equal(final.foregroundStamp > 0, true);
+		assert.equal(
+			readDiagnostics(root, "v1").some((d) => d.code === "state_command_not_applied" && d.details?.reason === "stale_projection"),
+			true,
+			"sendLifecycleCommand records the decided reject as a warn (spec §3.2)",
+		);
+	} finally {
+		await coord.kill();
+		restore();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("issue #320 A4: a normal foreground turn through the real coordinator lands its newest beat", async () => {
+	const root = freshRoot();
+	const { coord, restore } = await startTrackedCoordinator(root);
+	try {
+		const meta = createView(root, { id: "v1", name: "a", cwd: "/r" });
+		const text = "A normal turn ends here.";
+		const beats = [];
+		const svc = service(root, {
+			sendStateCommand: async (targetRoot, cmd) => {
+				const result = await sendStateCommand(targetRoot, cmd);
+				if (cmd.kind === "sync_foreground") beats.push({ stamp: cmd.payload.projection.updatedAt, result });
+				return result;
+			},
+		});
+		await svc.syncForegroundEvent(meta.sessionFile, { type: "agent_start" });
+		await svc.syncForegroundEvent(meta.sessionFile, {
+			type: "message_end",
+			message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+		});
+		await svc.syncForegroundEvent(meta.sessionFile, { type: "agent_end" });
+		await new Promise((resolve) => setTimeout(resolve, 200));
+
+		const final = readState(root, "v1");
+		assert.equal(final.semanticState, "idle");
+		assert.equal(final.processState, "exited");
+		assert.equal(final.latestAssistantPreview, text);
+		assert.ok(final.autoState && final.autoState.semanticState === "idle", "the turn's classification is materialized");
+		assert.ok(beats.length >= 3, `expected agent_start, message_end and agent_end beats, got ${beats.length}`);
+		const maxStamp = Math.max(...beats.map((b) => b.stamp));
+		for (const b of beats.filter((x) => x.stamp === maxStamp)) {
+			assert.equal(b.result.status, "applied", "the newest beat must never be rejected");
+		}
+		assert.equal(final.foregroundStamp, maxStamp, "the row records the newest applied stamp");
+	} finally {
+		await coord.kill();
+		restore();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
