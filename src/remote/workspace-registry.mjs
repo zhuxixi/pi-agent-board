@@ -9,6 +9,18 @@ const exec = promisify(execFile);
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 export const PILOT_MAX_WRITERS = 3;
 
+/** Build the immutable workspace map used by the executor. */
+export function createWorkspaceRegistry(workspaces) {
+	if (!Array.isArray(workspaces)) throw new TypeError("workspaces must be an array");
+	const registry = Object.create(null);
+	for (const workspace of workspaces) {
+		if (!workspace || typeof workspace.id !== "string" || Object.hasOwn(registry, workspace.id)) throw new TypeError("workspace IDs must be unique strings");
+		resolveWorkspace({ [workspace.id]: workspace }, workspace.id);
+		registry[workspace.id] = { ...workspace };
+	}
+	return Object.freeze(registry);
+}
+
 export function resolveWorkspace(registry, workspaceId) {
 	const workspace = registry && Object.hasOwn(registry, workspaceId) ? registry[workspaceId] : null;
 	if (!workspace) throw new ApiProblem(404, "workspace_not_found", "workspace_not_found: workspace is not registered");

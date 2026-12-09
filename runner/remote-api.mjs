@@ -1,73 +1,140 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { createService } from "../src/runtime/service.mjs";
 import { createAuthorizer } from "../src/remote/authz.mjs";
 import { createAdmissionService } from "../src/remote/admission-service.mjs";
 import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
+import { createExecutorClient } from "../src/remote/executor-handoff.mjs";
 import { createRemoteApi } from "../src/remote/http-api.mjs";
 import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
+import { isMain, readWorkerConfig, reportWorkerError, requireStoreGeneration } from "../src/remote/worker-config.mjs";
 
-/**
- * Thin worker composition root. Configuration, certificates, and registry
- * entries are supplied by the worker launcher; request handlers remain fully
- * injectable for the transport integration tests.
- */
+/** The injectable composition also supports a local adapter for legacy test fixtures. */
 export function runRemoteApi({
 	root, workerId, registry, tls, generation, clock = Date.now,
 	store: injectedStore, executorStore,
 	receipts: injectedReceipts, service: injectedService,
-	executor: injectedExecutor, authorizer: injectedAuthorizer, afterApiCommit,
+	executor: injectedExecutor, authorizer: injectedAuthorizer, afterApiCommit, recoveryIntervalMs,
 } = {}) {
-	if (typeof root !== "string" || !root || typeof workerId !== "string" || !workerId || !registry || !tls || !executorStore) {
-		throw new TypeError("root, workerId, registry, tls, and the existing executorStore are required");
+	if (typeof root !== "string" || !root || !workerId || !registry || !tls
+		|| (!executorStore && !(injectedExecutor && injectedStore && generation))) {
+		throw new TypeError("root, workerId, registry, tls, and the existing executorStore or a remote executor with an API store and generation are required");
 	}
 	root = resolve(root);
-	mkdirSync(root, { recursive: true });
+	if (!injectedStore || (executorStore && !injectedReceipts)) mkdirSync(root, { recursive: true });
 	const store = injectedStore ?? openRequestStore(join(root, "remote-api.sqlite"));
-	const receipts = injectedReceipts ?? openReceiptStore(join(root, "remote-executor.sqlite"));
+	let receipts = injectedReceipts;
 	try {
-		const activeGeneration = store.getGeneration() || executorStore.getGeneration() || generation || randomUUID();
-		if (generation !== undefined && activeGeneration !== generation) throw new Error("Worker generation does not match persistent state");
-		if (!store.getGeneration()) store.setGeneration(activeGeneration);
-		if (!executorStore.getGeneration()) executorStore.setGeneration(activeGeneration);
-		if (store.getGeneration() !== executorStore.getGeneration()) throw new Error("API and executor generations differ");
+		if (executorStore && !receipts) receipts = openReceiptStore(join(root, "remote-executor.sqlite"));
+		const activeGeneration = generation ?? (store.getGeneration() || executorStore?.getGeneration() || randomUUID());
+		requireStoreGeneration(store, activeGeneration);
+		if (executorStore) requireStoreGeneration(executorStore, activeGeneration);
 		const authorizer = injectedAuthorizer ?? createAuthorizer({ store });
-		const service = injectedService ?? createService({ root });
 		const executor = injectedExecutor ?? createExecutorAdapter({
-			root, service, receipts, registry, workerId, now: clock, executorStore, generation: activeGeneration,
+			root, service: injectedService ?? createService({ root }), receipts, registry, workerId, now: clock, executorStore, generation: activeGeneration,
 		});
 		const admission = createAdmissionService({ store, executor, now: clock, afterApiCommit });
-		const recover = admission.recover;
-		// Progress reads cross the executor interface. Receipt, reservation, and
-		// grant methods remain those of the API ledger.
+		const coordinator = recoveryIntervalMs === undefined ? null : coordinateAdmission(admission, recoveryIntervalMs);
+		const recover = coordinator?.recover ?? admission.recover;
 		const composedStore = {
 			...store,
 			getSessionSnapshot: executor.getSessionSnapshot.bind(executor),
 			readEventsAfter: executor.readEventsAfter.bind(executor),
 		};
-		const api = createRemoteApi({ store: composedStore, executor, admission, recover, registry, authorizer, tls, clock, workerId, root });
+		const api = createRemoteApi({ store: composedStore, executor, admission: coordinator?.admission ?? admission,
+			recover, registry, authorizer, tls, clock, workerId, root });
+		coordinator?.start(api.recoveryReady);
 		return {
-			...api,
-			executor,
-			executorAdapter: executor,
-			admission,
-			recover,
-			authorizer,
-			store,
-			executorStore,
-			receipts,
+			...api, executor, executorAdapter: executor, admission: coordinator?.admission ?? admission,
+			recover, authorizer, store, executorStore, receipts,
 			async close() {
-				await api.close();
+				await Promise.all([coordinator?.close(), api.close()]);
 				if (!injectedStore) store.close();
-				if (!injectedReceipts) receipts.close();
+				if (!injectedReceipts) receipts?.close();
 			},
 		};
 	} catch (error) {
 		if (!injectedStore) store.close();
-		if (!injectedReceipts) receipts.close();
+		if (!injectedReceipts) receipts?.close();
 		throw error;
 	}
 }
+
+function coordinateAdmission(admission, intervalMs) {
+	let tail = Promise.resolve();
+	let queued = 0;
+	let timer;
+	let closed = false;
+	function schedule(work) {
+		if (closed) return Promise.reject(new Error("API is closing"));
+		queued++;
+		const result = tail.then(work).finally(() => queued--);
+		tail = result.catch(() => {});
+		return result;
+	}
+	const recover = (options) => schedule(() => admission.recover(options));
+	const coordinated = { ...admission, recover };
+	for (const method of ["create", "followUp", "stop", "archive"]) {
+		coordinated[method] = (input) => schedule(() => admission[method](input));
+	}
+	return {
+		admission: coordinated,
+		recover,
+		start(ready) {
+			void ready.then(() => {
+				if (closed) return;
+				timer = setInterval(() => {
+					if (queued === 0) void recover().catch(() => {});
+				}, intervalMs).unref();
+			}, () => {});
+		},
+		async close() {
+			closed = true;
+			clearInterval(timer);
+			await tail;
+		},
+	};
+}
+
+async function main() {
+	const { boardRoot, registry, tls: tlsPaths, api, executorSocketPath, apiDatabasePath, generation, workerId, grants, recoveryIntervalMs } = readWorkerConfig();
+	const executor = createExecutorClient({ path: executorSocketPath, generation, workerId });
+	await executor.checkGeneration();
+	const tls = { ca: readFileSync(tlsPaths.caPath), cert: readFileSync(tlsPaths.certPath), key: readFileSync(tlsPaths.keyPath) };
+	const store = openRequestStore(apiDatabasePath);
+	let worker;
+	try {
+		requireStoreGeneration(store, generation);
+		const authorizer = createAuthorizer({ store });
+		const configured = new Set(grants.map((grant) => authorizer.grant(grant).certificateFingerprint));
+		for (const { certificateFingerprint } of store.listGrants()) {
+			if (!configured.has(certificateFingerprint)) authorizer.revoke(certificateFingerprint);
+		}
+		worker = runRemoteApi({ root: boardRoot, workerId, registry, tls, generation, store, executor, authorizer, recoveryIntervalMs });
+		await worker.recoveryReady;
+		await new Promise((resolve, reject) => {
+			worker.server.once("error", reject);
+			worker.server.listen(api.port, api.host, resolve);
+		});
+	} catch (error) {
+		await worker?.close();
+		store.close();
+		executor.close();
+		throw error;
+	}
+	console.info(`remote-api: listening on port ${worker.server.address().port}`);
+	let closing = false;
+	const close = async () => {
+		if (closing) return;
+		closing = true;
+		await worker.close();
+		executor.close();
+		store.close();
+	};
+	for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => close().catch((error) => reportWorkerError("remote-api", error)));
+}
+
+if (isMain(import.meta.url)) await main().catch((error) => reportWorkerError("remote-api", error));

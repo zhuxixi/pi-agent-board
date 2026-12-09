@@ -12,21 +12,33 @@ export function createAttachRelay({ authorizer, executor }) {
 	let closed = false;
 
 	async function handleUpgrade(req, socket, head) {
+		let local;
 		try {
 			const fingerprint = req.socket.getPeerCertificate?.().fingerprint256?.replaceAll(":", "").toLowerCase();
 			if (!fingerprint || !req.socket.authorized) throw new Error("forbidden");
 			authorizer.authorize({ certificateFingerprint: fingerprint });
 			const sessionId = decodeURIComponent(ATTACH_UPGRADE_PATH.exec(req.url)[1]);
-			const session = executor.listSessions({ includeArchived: false }).find((item) => item.sessionId === sessionId);
+			const session = (await executor.listSessions({ includeArchived: false, workspaceIds: authorizer.workspaceIds?.(fingerprint) })).find((item) => item.sessionId === sessionId);
 			if (!session || isArchiving(session)) throw new Error("forbidden");
 			const scope = { certificateFingerprint: fingerprint, workspaceId: session.workspaceId, sessionId };
 			authorizer.authorize(scope);
-			const target = await executor.resolveAttachTarget(sessionId);
-			// Resolution can yield while the session is archived, revoked, or rebound.
+			if (executor.openAttachChannel) local = await executor.openAttachChannel(sessionId, session.hostInstanceId);
+			else {
+				const target = await executor.resolveAttachTarget(sessionId);
+				if (!matchesTarget(target, executor.resolveAttachTargetSync(sessionId))) throw new Error("attach unavailable");
+				local = openLocalAttachChannel({ executor, sessionId, target });
+			}
+			// Authorization and archive admission can change while opening the channel.
 			authorizer.authorize(scope);
-			if (closed || socket.destroyed || isArchiving(session) || !matchesTarget(target, executor.resolveAttachTargetSync(sessionId))) throw new Error("attach unavailable");
-			wss.handleUpgrade(req, socket, head, (ws) => proxy(ws, target, scope));
+			if (closed || socket.destroyed || isArchiving(session)) throw new Error("attach unavailable");
+			const abandon = () => local.destroy();
+			socket.once("close", abandon);
+			wss.handleUpgrade(req, socket, head, (ws) => {
+				socket.off("close", abandon);
+				proxy(ws, local, scope);
+			});
 		} catch {
+			local?.destroy();
 			if (!socket.destroyed) socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
 		}
 	}
@@ -35,59 +47,40 @@ export function createAttachRelay({ authorizer, executor }) {
 		return state === "archiving" || state === "archived" || executor.isArchivePending?.(sessionId);
 	}
 
-	function proxy(ws, target, scope) {
-		const local = createConnection(target.socketPath);
-		const decoder = new StringDecoder("utf8");
+	function proxy(ws, local, scope) {
 		const channel = { ...scope, shutdown };
 		let active = true;
-		let buffer = "";
 		channels.add(channel);
 
-		function send(text) {
-			if (text && ws.readyState === WebSocket.OPEN) ws.send(text);
-		}
-
-		function shutdown(code, reason, flush = false) {
+		function shutdown(code, reason) {
 			if (!active) return;
 			active = false;
 			channels.delete(channel);
-			const tail = decoder.end();
-			if (flush) send(tail);
 			if (code !== undefined) ws.close(code, reason);
 			local.destroy();
 		}
 
-		local.on("data", (chunk) => {
-			if (active) send(decoder.write(chunk));
-		});
-		local.on("error", () => shutdown(1011, "host unavailable"));
-		local.on("close", () => shutdown(1000, "host closed", true));
 		ws.on("message", (data, binary) => {
 			if (!active) return;
 			if (binary) return shutdown(1008, "invalid attach frame");
-			buffer += data.toString("utf8");
-			if (Buffer.byteLength(buffer) > MAX_FRAME_BYTES) return shutdown(1009, "frame too large");
-			for (let newline; (newline = buffer.indexOf("\n")) >= 0;) {
-				const line = buffer.slice(0, newline + 1);
-				buffer = buffer.slice(newline + 1);
-				try {
-					const message = JSON.parse(line);
-					if (!message || typeof message.type !== "string") return shutdown(1008, "invalid attach frame");
-					authorizer.authorize(scope);
-					if (isArchiving(scope)) return shutdown(4001, "session archived");
-					if (!matchesTarget(target, executor.resolveAttachTargetSync(scope.sessionId))) return shutdown(1008, "host changed");
-					local.write(line);
-					if (message.type === "detach") {
-						local.end();
-						return;
-					}
-				} catch {
-					return shutdown(1008, "attach frame refused");
-				}
+			try {
+				authorizer.authorize(scope);
+				if (isArchiving(scope)) return shutdown(4001, "session archived");
+				local.write(data.toString("utf8"));
+			} catch {
+				shutdown(1008, "attach frame refused");
 			}
 		});
-		ws.on("close", () => shutdown());
+		ws.on("close", (code) => {
+			if (code === 1000 && active) local.end();
+			else shutdown();
+		});
 		ws.on("error", () => shutdown());
+		local.start({ close: shutdown, data(text) {
+			if (ws.readyState !== WebSocket.OPEN) return;
+			if (ws.bufferedAmount > 512 * 1024) ws.terminate();
+			else if (text) ws.send(text);
+		} });
 	}
 
 	const unsubscribe = authorizer.onRevocation?.((notice) => {
@@ -113,6 +106,72 @@ export function createAttachRelay({ authorizer, executor }) {
 			for (const channel of channels) channel.shutdown(1012, "service restart");
 			wss.close();
 		},
+	};
+}
+
+/** The terminal relay runs on the side that owns the host socket. */
+export function openLocalAttachChannel({ executor, sessionId, target }) {
+	const local = createConnection(target.socketPath);
+	const decoder = new StringDecoder("utf8");
+	const finished = new Promise((resolve) => local.once("close", resolve));
+	let callbacks;
+	let terminal;
+	let active = true;
+	let detaching = false;
+	let buffer = "";
+	local.pause();
+
+	function close(code, reason) {
+		if (!active) return;
+		active = false;
+		terminal = { code, reason };
+		if (code !== undefined) callbacks?.close(code, reason);
+		local.destroy();
+	}
+
+	local.on("data", (chunk) => { if (active) callbacks?.data(decoder.write(chunk)); });
+	local.on("error", () => close(1011, "host unavailable"));
+	local.on("close", () => {
+		if (active) callbacks?.data(decoder.end());
+		close(1000, "host closed");
+	});
+
+	return {
+		start(handlers) {
+			callbacks = handlers;
+			if (terminal?.code !== undefined) callbacks.close(terminal.code, terminal.reason);
+			if (active) local.resume();
+		},
+		write(data) {
+			if (!active || detaching) return;
+			buffer += data;
+			if (Buffer.byteLength(buffer) > MAX_FRAME_BYTES || local.writableLength > 512 * 1024) return close(1009, "frame too large");
+			for (let newline; (newline = buffer.indexOf("\n")) >= 0;) {
+				const line = buffer.slice(0, newline + 1);
+				buffer = buffer.slice(newline + 1);
+				try {
+					const message = JSON.parse(line);
+					if (typeof message?.type !== "string") return close(1008, "invalid attach frame");
+					if (executor.isArchivePending?.(sessionId)) return close(4001, "session archived");
+					if (!matchesTarget(target, executor.resolveAttachTargetSync(sessionId))) return close(1008, "host changed");
+					local.write(line);
+					if (message.type === "detach") {
+						detaching = true;
+						local.end();
+						return;
+					}
+				} catch {
+					return close(1008, "attach frame refused");
+				}
+			}
+		},
+		async end() {
+			if (active && !local.writableEnded) local.end();
+			const timer = setTimeout(() => close(1000, "host closed"), 2000).unref();
+			try { await finished; } finally { clearTimeout(timer); }
+		},
+		close,
+		destroy() { close(); },
 	};
 }
 

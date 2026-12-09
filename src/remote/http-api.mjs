@@ -43,7 +43,12 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 	server.headersTimeout = 10_000;
 	server.requestTimeout = 15_000;
 	server.timeout = 0;
-	const relay = attachRelay ?? (executor.resolveAttachTarget ? createAttachRelay({ authorizer, executor }) : null);
+	const relayExecutor = admission ? {
+		...executor,
+		listSessions: admission.listSessions,
+		isArchivePending: (sessionId) => Boolean(store.getSessionArchive(sessionId)) || executor.isArchivePending?.(sessionId),
+	} : executor;
+	const relay = attachRelay ?? ((executor.openAttachChannel || executor.resolveAttachTarget) ? createAttachRelay({ authorizer, executor: relayExecutor }) : null);
 	const relayUpgrade = (req, socket, head) => {
 		if (ATTACH_UPGRADE_PATH.test(req.url ?? "")) {
 			recoveryReady.then(() => relay.handleUpgrade(req, socket, head)).catch(() => socket.destroy());
@@ -102,18 +107,18 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 				return sendJson(res, 200, listWorkspaces(context));
 			case "list_workspace_sessions": {
 				authorize(context, { workspaceId: request.params.workspaceId });
-				const sessions = (admission ?? executor).listSessions({ workspaceIds: [request.params.workspaceId] });
-				return sendJson(res, 200, { sessions: sessions.map(sessionWithPreview) });
+				const sessions = await (admission ?? executor).listSessions({ workspaceIds: [request.params.workspaceId] });
+				return sendJson(res, 200, { sessions: await Promise.all(sessions.map(sessionWithPreview)) });
 			}
 			case "list_sessions": {
-				const sessions = authorizedSessions(context, request.query.includeArchived === "true");
-				return sendJson(res, 200, { sessions: sessions.map(sessionWithPreview) });
+				const sessions = await authorizedSessions(context, request.query.includeArchived === "true");
+				return sendJson(res, 200, { sessions: await Promise.all(sessions.map(sessionWithPreview)) });
 			}
 			case "create":
 				return await createSession(context, res);
 			case "get_session": {
-				const session = findAuthorizedSession(context, true);
-				const current = store.getSessionSnapshot(session.sessionId);
+				const session = await findAuthorizedSession(context, true);
+				const current = await store.getSessionSnapshot(session.sessionId);
 				return sendJson(res, 200, {
 					session: publicSession(session),
 					cursor: current?.cursor ?? null,
@@ -132,7 +137,7 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 				return operation(context, res);
 			case "attach":
 				if (!relay) throw new ApiProblem(501, "attach_unavailable", "attach_unavailable");
-				findAuthorizedSession(context, false);
+				await findAuthorizedSession(context, false);
 				res.setHeader("upgrade", "websocket");
 				throw new ApiProblem(426, "upgrade_required", "upgrade_required");
 			default:
@@ -156,7 +161,7 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 
 	async function mutateSession(context, res) {
 		const { request } = context;
-		const session = findAuthorizedSession(context, true);
+		const session = await findAuthorizedSession(context, true);
 		const input = {
 			generation: request.generation,
 			principalId: context.principal.principalId,
@@ -175,10 +180,10 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 		return sendJson(res, 202, publicReceipt(receipt));
 	}
 
-	function operation(context, res) {
+	async function operation(context, res) {
 		const { request } = context;
 		const workspaceIds = authorizer.workspaceIds(context.certificateFingerprint);
-		const sessions = authorizedSessions(context, true, workspaceIds);
+		const sessions = await authorizedSessions(context, true, workspaceIds);
 		const receipt = store.getScopedOperation({
 			generation: request.generation,
 			principalId: context.principal.principalId,
@@ -202,9 +207,9 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 		return sendJson(res, 200, publicReceipt(receipt));
 	}
 
-	function transcript(context, res) {
-		const session = findAuthorizedSession(context, true);
-		const view = (admission ?? executor).readTranscript(session.sessionId, { workspaceId: session.workspaceId });
+	async function transcript(context, res) {
+		const session = await findAuthorizedSession(context, true);
+		const view = await (admission ?? executor).readTranscript(session.sessionId, { workspaceId: session.workspaceId });
 		if (!view) throw new ApiProblem(404, "unknown_session", "unknown_session");
 		if (view.error && view.error !== "Session file not created yet.") {
 			throw new ApiProblem(503, "transcript_unavailable", "transcript_unavailable");
@@ -237,20 +242,20 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 		return { workerId, generation: store.getGeneration(), workspaces };
 	}
 
-	function sessionWithPreview(session) {
-		const snapshot = store.getSessionSnapshot(session.sessionId)?.snapshot;
+	async function sessionWithPreview(session) {
+		const snapshot = (await store.getSessionSnapshot(session.sessionId))?.snapshot;
 		return publicSession({ ...session, latestAssistantPreview: snapshot?.latestAssistantPreview });
 	}
 
-	function authorizedSessions(context, includeArchived, workspaceIds = authorizer.workspaceIds(context.certificateFingerprint)) {
-		return (admission ?? executor).listSessions({ includeArchived, workspaceIds }).filter((session) => {
+	async function authorizedSessions(context, includeArchived, workspaceIds = authorizer.workspaceIds(context.certificateFingerprint)) {
+		return (await (admission ?? executor).listSessions({ includeArchived, workspaceIds })).filter((session) => {
 			authorize(context, { workspaceId: session.workspaceId, sessionId: session.sessionId });
 			return true;
 		});
 	}
 
-	function findAuthorizedSession(context, includeArchived) {
-		const session = authorizedSessions(context, includeArchived).find(({ sessionId }) => sessionId === context.request.params.sessionId);
+	async function findAuthorizedSession(context, includeArchived) {
+		const session = (await authorizedSessions(context, includeArchived)).find(({ sessionId }) => sessionId === context.request.params.sessionId);
 		if (!session) throw new ApiProblem(403, "forbidden", "forbidden");
 		authorize(context, { workspaceId: session.workspaceId, sessionId: session.sessionId });
 		return session;
@@ -261,8 +266,8 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 		return context.principal;
 	}
 
-	function events(context, req, res) {
-		const session = findAuthorizedSession(context, true);
+	async function events(context, req, res) {
+		const session = await findAuthorizedSession(context, true);
 		if (streams.size >= MAX_STREAMS) throw new ApiProblem(429, "connection_limit", "connection_limit");
 		res.writeHead(200, {
 			"content-type": "text/event-stream; charset=utf-8",
@@ -276,28 +281,33 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 			workspaceId: session.workspaceId,
 			sessionId: session.sessionId,
 			session,
-			req,
 			res,
 			cursor: null,
 			baselineSent: false,
 			closed: false,
 			blocked: false,
+			polling: false,
 			slowTimer: null,
 			pollTimer: null,
 			heartbeatTimer: null,
 		};
 		streams.add(stream);
-		const initialCursor = context.request.query.after ?? req.headers["last-event-id"];
-		if (initialCursor) {
-			const replay = store.readEventsAfter({ sessionId: session.sessionId, cursor: initialCursor });
-			if (replay.resetRequired) freshSnapshot(stream, session);
-			else {
-				stream.cursor = initialCursor;
-				stream.baselineSent = true;
-				for (const event of replay.events) if (!writeUpdate(stream, event)) break;
+		res.once("close", () => closeStream(stream));
+		try {
+			const initialCursor = context.request.query.after ?? req.headers["last-event-id"];
+			if (initialCursor) {
+				const replay = await store.readEventsAfter({ sessionId: session.sessionId, cursor: initialCursor });
+				if (replay.resetRequired) await freshSnapshot(stream, session);
+				else {
+					stream.cursor = initialCursor;
+					stream.baselineSent = true;
+					for (const event of replay.events) if (!writeUpdate(stream, event)) break;
+				}
+			} else {
+				await freshSnapshot(stream, session);
 			}
-		} else {
-			freshSnapshot(stream, session);
+		} catch {
+			closeStream(stream);
 		}
 		if (stream.closed) return;
 		stream.pollTimer = setInterval(() => pollStream(stream, session), POLL_MS);
@@ -306,21 +316,21 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 		}, HEARTBEAT_MS);
 		stream.pollTimer.unref();
 		stream.heartbeatTimer.unref();
-		req.once("close", () => closeStream(stream));
-		res.once("close", () => closeStream(stream));
 	}
 
-	function pollStream(stream, session) {
-		if (stream.closed || stream.blocked) return;
+	async function pollStream(stream, session) {
+		if (stream.closed || stream.blocked || stream.polling) return;
+		stream.polling = true;
 		try {
 			authorizer.authorize({ certificateFingerprint: stream.certificateFingerprint, workspaceId: stream.workspaceId, sessionId: stream.sessionId });
 			if (!stream.baselineSent) {
-				freshSnapshot(stream, session);
+				await freshSnapshot(stream, session);
 				return;
 			}
-			const replay = store.readEventsAfter({ sessionId: stream.sessionId, cursor: stream.cursor });
+			const replay = await store.readEventsAfter({ sessionId: stream.sessionId, cursor: stream.cursor });
+			if (stream.closed || stream.blocked) return;
 			if (replay.resetRequired) {
-				freshSnapshot(stream, session);
+				await freshSnapshot(stream, session);
 				return;
 			}
 			for (const event of replay.events) {
@@ -330,11 +340,14 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 			stream.slowTimer = null;
 		} catch {
 			closeStream(stream);
+		} finally {
+			stream.polling = false;
 		}
 	}
 
-	function freshSnapshot(stream, session) {
-		const current = store.getSessionSnapshot(stream.sessionId);
+	async function freshSnapshot(stream, session) {
+		const current = await store.getSessionSnapshot(stream.sessionId);
+		if (stream.closed || stream.blocked) return;
 		const snapshot = current?.snapshot ?? publicSession(session);
 		const cursor = current?.cursor ?? null;
 		writeStream(stream, sseFrame("snapshot", cursor, { sessionId: stream.sessionId, cursor, snapshot: sanitizeForWire(snapshot) }));

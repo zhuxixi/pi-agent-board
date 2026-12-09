@@ -62,7 +62,7 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 		evidence ??= await executor.archiveEvidence({ requestId: receipt.requestId, sessionId: receipt.sessionId });
 		if (!evidence?.fence || !evidence.exit) return store.getOperation(receipt) ?? receipt;
 		const completed = store.completeArchive(receipt, { fence: evidence.fence, exit: evidence.exit, now: now() });
-		executor.publishArchiveTerminal?.(completed);
+		await executor.publishArchiveTerminal?.(completed);
 		return completed;
 	}
 
@@ -177,7 +177,9 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 	}
 
 	function listSessions(options = {}) {
-		return executor.listSessions(options).filter(({ sessionId }) => store.getCheckoutReservation(sessionId) || store.getSessionArchive(sessionId));
+		const filter = (sessions) => sessions.filter(({ sessionId }) => store.getCheckoutReservation(sessionId) || store.getSessionArchive(sessionId));
+		const sessions = executor.listSessions(options);
+		return typeof sessions?.then === "function" ? sessions.then(filter) : filter(sessions);
 	}
 	function readTranscript(sessionId, options) { return executor.readTranscript(sessionId, options); }
 
@@ -193,7 +195,7 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 		}
 		for (const receipt of store.listTerminalArchiveSessionIds(store.getGeneration())
 			.map((sessionId) => store.getSessionArchive(sessionId)?.receipt).filter(Boolean)) {
-			executor.publishArchiveTerminal?.(receipt);
+			await executor.publishArchiveTerminal?.(receipt);
 		}
 		return blockedSessions;
 	}

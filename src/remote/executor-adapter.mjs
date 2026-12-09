@@ -14,6 +14,7 @@ import { currentProcessIdentity, isAlive } from "../core/pid.mjs";
 import { readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { parseSessionText } from "../core/session-view.mjs";
 import { addToRoster, createView, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
+import { openLocalAttachChannel } from "./attach-relay.mjs";
 import { ApiProblem, sanitizeTerminalText } from "./protocol.mjs";
 import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
 import { planWorktree, provisionWorktree } from "./workspace-registry.mjs";
@@ -31,6 +32,7 @@ export function createExecutorAdapter({
 	root = resolve(root);
 	const receiptFor = (requestId) => receipts.receiptFor(requestId);
 	let closeAttachChannel = null;
+	const attachChannels = new Map();
 	function setAttachCloser(closer) {
 		closeAttachChannel = closer;
 		return () => { if (closeAttachChannel === closer) closeAttachChannel = null; };
@@ -365,7 +367,7 @@ export function createExecutorAdapter({
 	}
 
 	async function closeArchiveAttach({ sessionId, requestId }) {
-		if (!closeAttachChannel && !hooks.closeAttach) return false;
+		for (const channel of attachChannels.get(sessionId) ?? []) channel.close(4001, "session archived");
 		closeAttachChannel?.(sessionId);
 		await hooks.closeAttach?.({ sessionId, requestId, destination: "workspace_list" });
 		return true;
@@ -380,7 +382,7 @@ export function createExecutorAdapter({
 			const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
 			const state = snapshot?.archive?.state ?? (snapshot?.queue?.archiveFence ? "archiving" : (meta.archived ? "archived" : "current"));
 			if (state === "archived" && includeArchived !== true) return [];
-			return [{ sessionId, workspaceId: meta.remote.workspaceId, name: meta.name, state, sessionFile: meta.sessionFile }];
+			return [{ sessionId, workspaceId: meta.remote.workspaceId, name: meta.name, state, sessionFile: meta.sessionFile, hostInstanceId: snapshot?.queue?.hostInstanceId }];
 		});
 	}
 
@@ -680,6 +682,31 @@ export function createExecutorAdapter({
 		return target;
 	}
 
+	async function openAttachChannel(sessionId, hostInstanceId) {
+		if (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId) || typeof hostInstanceId !== "string") {
+			throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
+		}
+		const target = await resolveAttachTarget(sessionId);
+		if (target.instanceId !== hostInstanceId || readQueue(sessionId).hostInstanceId !== hostInstanceId
+			|| resolveAttachTargetSync(sessionId)?.instanceId !== hostInstanceId) {
+			throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
+		}
+		const local = openLocalAttachChannel({ executor: { resolveAttachTargetSync, isArchivePending }, sessionId, target });
+		const channels = attachChannels.get(sessionId) ?? new Set();
+		attachChannels.set(sessionId, channels);
+		channels.add(local);
+		function remove() {
+			channels.delete(local);
+			if (!channels.size) attachChannels.delete(sessionId);
+		}
+		return {
+			start({ data, close }) { local.start({ data, close(code, reason) { remove(); close(code, reason); } }); },
+			write: local.write,
+			end: local.end,
+			destroy() { remove(); local.destroy(); },
+		};
+	}
+
 	return {
 		ensureReservedSession, receiptFor, reconcileReservedViews, prepareOperation, enqueueOperation,
 		prepareArchive, beginArchive, reconcileArchive, archiveEvidence,
@@ -689,7 +716,7 @@ export function createExecutorAdapter({
 		},
 		getSessionSnapshot: (sessionId) => executorStore.getSessionSnapshot(sessionId),
 		readEventsAfter: (input) => executorStore.readEventsAfter(input),
-		listSessions, readTranscript, recoverOperations, observations, hostedObservations: (sessionId) => readQueue(sessionId).observations, resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
+		listSessions, readTranscript, recoverOperations, observations, openAttachChannel, hostedObservations: (sessionId) => readQueue(sessionId).observations, resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};
 }
 
