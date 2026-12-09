@@ -690,4 +690,5 @@ git commit -m "docs(plan): mark issue 320 acceptance reconciliation"
 | A7 | 5 | `npm run typecheck` | exit 0, no diagnostics |
 | A8 | 5 | `npm run verify` | exit 0 — typecheck clean; test:perf pass 3 / fail 0; test pass total 2220 / fail 0 (unit 1527/0, process 693/0, skips 7+2), no leaked coordinators; test:coverage pass total 2218 / fail 0 (unit 1527/0, process 691/0, skips 7+4 — the two extra skips are the issue #305 `NODE_V8_COVERAGE` exclusion); coverage All files 93.57% lines / 91.7% funcs / 84.73% branch vs thresholds 85 / 80 / 70; pack:dry 352 files, 1.8 MB tarball |
 | A9 | 4 | `node --test test/coordinator-client.test.mjs` | pass 36 / fail 0 — includes `A9 (issue #320): the sync_foreground stale-projection guard ships as protocol 4` |
+| A6 (final review P2) | fix | `node --test --test-name-pattern "legacy row's updatedAt" test/service.test.mjs` | pass 1 / fail 0 — spec §3.1 floor fallback restored (foregroundStamp → updatedAt → 0) |
 | U1 | — | production-clone upgrade + 5-turn smoke | pending (requires the merged commit deployed to `~/.pi/agent/git/github.com/zhuxixi/pi-agent-board` and Pi restarted) |

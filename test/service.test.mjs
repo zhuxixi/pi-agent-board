@@ -2866,6 +2866,36 @@ test("a foreground beat is stamped above the persisted foregroundStamp (issue #3
 	}
 });
 
+test("a legacy row's updatedAt floors the next stamp when no foregroundStamp exists (issue #320, spec §3.1)", async () => {
+	const root = freshRoot();
+	const realNow = Date.now;
+	// A row written before the guard exists: it carries only the last projection
+	// stamp (updatedAt), which sits above the current wall clock. That is the best
+	// available high-water mark, so the next beat must still exceed it.
+	const persisted = 1_700_000_000_000;
+	Date.now = () => persisted - 60_000;
+	try {
+		createView(root, { id: "v1", name: "a", cwd: "/r" });
+		const seeded = readState(root, "v1");
+		seeded.updatedAt = persisted;
+		delete seeded.foregroundStamp;
+		writeState(root, seeded);
+		const sent = [];
+		const svc = service(root, { sendStateCommand: async (_root, cmd) => { sent.push(cmd); return { status: "applied", reason: cmd.kind }; } });
+		await svc.syncHostedEvent("v1", { type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "ls" } });
+		const beats = await waitFor(() => {
+			const found = sent.filter((c) => c.kind === "sync_foreground");
+			return found.length >= 1 ? found : null;
+		});
+		assert.ok(beats, "the tool event produced a sync_foreground beat");
+		const stamp = beats[0].payload.projection.updatedAt;
+		assert.ok(stamp > persisted, `stamp ${stamp} must exceed the legacy updatedAt floor ${persisted}`);
+	} finally {
+		Date.now = realNow;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("issue #320 A2: a late mid-turn projection cannot clobber the agent_end row or its classification", async () => {
 	const root = freshRoot();
 	const { coord, restore } = await startTrackedCoordinator(root);
