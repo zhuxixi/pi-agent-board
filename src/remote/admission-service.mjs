@@ -1,7 +1,7 @@
 import { ApiProblem, requestFingerprint } from "./protocol.mjs";
 
-/** API-owned archive admission, receipt reconciliation, and reservation release. */
-export function createAdmissionService({ store, executor, now = Date.now }) {
+/** API-owned operation admission, receipt reconciliation, and reservation release. */
+export function createAdmissionService({ store, executor, now = Date.now, afterApiCommit }) {
 	async function archive(input) {
 		const candidate = {
 			generation: input.generation, principalId: input.principalId, requestId: input.requestId,
@@ -24,10 +24,15 @@ export function createAdmissionService({ store, executor, now = Date.now }) {
 			return reconcile(archive.receipt);
 		}
 		if (!reservation) throw new ApiProblem(404, "unknown_session", "unknown_session");
-		const prepared = await executor.prepareArchive({ ...input, reservation });
+		let prepared;
+		try {
+			prepared = await executor.prepareArchive({ ...input, reservation, operations: pendingOperations(input.sessionId) });
+		} finally {
+			reconcileObservations(await executor.observations(input.sessionId));
+		}
 		if (!prepared) throw new ApiProblem(409, "session_busy", "session_busy");
 		const admitted = store.admitArchive(candidate, prepared);
-		await executor.hooks?.afterApiCommit?.(admitted);
+		await afterApiCommit?.(admitted);
 		const begun = await executor.beginArchive({
 			requestId: input.requestId, sessionId: input.sessionId, receipt: admitted,
 			reservation, cancelled: prepared.cancelled, hostInstanceId: prepared.hostInstanceId,
@@ -43,7 +48,7 @@ export function createAdmissionService({ store, executor, now = Date.now }) {
 		const { reservation, hostInstanceId, cancelled } = archive;
 		const evidence = await executor.archiveEvidence({ requestId: receipt.requestId, sessionId: receipt.sessionId });
 		if (!evidence?.fence) {
-			const prepared = await executor.prepareArchive({ sessionId: receipt.sessionId, discardQueued: receipt.payload.discardQueued === true });
+			const prepared = await executor.prepareArchive({ sessionId: receipt.sessionId, reservation, discardQueued: receipt.payload.discardQueued === true });
 			const begun = await executor.beginArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation, cancelled: cancelled ?? [], hostInstanceId: hostInstanceId ?? prepared?.hostInstanceId });
 			if (begun?.retry) throw new ApiProblem(409, "recovery_required", "recovery_required");
 			return completeIfVerified(receipt, begun);
@@ -61,8 +66,123 @@ export function createAdmissionService({ store, executor, now = Date.now }) {
 		return completed;
 	}
 
+	async function create(input) {
+		const candidate = {
+			generation: input.generation, principalId: input.principalId, requestId: input.requestId,
+			kind: "create", target: input.workspaceId, payload: { prompt: input.prompt },
+			sessionId: input.sessionId, runId: input.runId, now: now(),
+			reservation: input.reservation,
+		};
+		return admit(candidate);
+	}
+
+	async function followUp(input) {
+		const candidate = operationCandidate(input, "follow_up", { prompt: input.prompt, ...(input.resumeInterrupted === true && { resumeInterrupted: true }) });
+		return admit(candidate);
+	}
+
+	async function stop(input) {
+		const candidate = operationCandidate(input, "stop", { runId: input.runId });
+		return admit(candidate);
+	}
+
+	async function admit(candidate) {
+		if (candidate.generation !== store.getGeneration()) throw new ApiProblem(409, "stale_worker_generation", "stale_worker_generation");
+		const existing = store.getOperation(candidate);
+		if (existing && requestFingerprint(existing) !== requestFingerprint(candidate)) throw new ApiProblem(409, "request_conflict", "request_conflict");
+		const archive = store.getSessionArchive(existing?.sessionId ?? candidate.sessionId);
+		if (archive) {
+			if (existing) return existing;
+			throw new ApiProblem(409, `session_${archive.receipt.state}`, `session_${archive.receipt.state}`);
+		}
+		if (candidate.kind !== "create" && !store.getCheckoutReservation(candidate.sessionId)) {
+			throw new ApiProblem(404, "unknown_session", "unknown_session");
+		}
+		let operation = existing;
+		if (!operation) {
+			let prepared;
+			if (candidate.kind !== "create") {
+				try {
+					prepared = await executor.prepareOperation(candidate);
+				} finally {
+					reconcileObservations(await executor.observations(candidate.sessionId));
+				}
+			}
+			const admitted = store.admitOperation({ ...candidate, ...(prepared && {
+				runId: prepared.runId, preparedTarget: prepared.target,
+			}) });
+			operation = admitted.receipt;
+			if (admitted.created) await afterApiCommit?.(operation);
+		}
+		// An archive can commit while the operation handoff is paused.
+		const current = store.getOperation(operation) ?? operation;
+		if (store.getSessionArchive(operation.sessionId)) return current;
+		let observations;
+		try {
+			observations = await executor.enqueueOperation(handoff(current), pendingOperations(operation.sessionId));
+		} catch (error) {
+			reconcileObservations(await executor.observations(operation.sessionId));
+			throw error;
+		}
+		reconcileObservations(observations);
+		const evidence = observations.find((entry) => entry.generation === operation.generation
+			&& entry.principalId === operation.principalId && entry.requestId === operation.requestId);
+		const receipt = store.getOperation(operation) ?? operation;
+		if (evidence?.retry || (receipt.kind === "stop" && receipt.state === "settled" && evidence?.code !== "abort_requested")) {
+			throw new ApiProblem(409, evidence?.code ?? "handoff_conflict", evidence?.code ?? "handoff_conflict");
+		}
+		return evidence?.code ? { ...receipt, code: evidence.code } : receipt;
+	}
+
+	function handoff(operation) {
+		return operation.kind === "create"
+			? { ...operation, reservation: store.getCheckoutReservation(operation.sessionId) }
+			: operation;
+	}
+
+	function pendingOperations(sessionId) {
+		return store.listUnsettledOperations().filter((operation) => operation.generation === store.getGeneration()
+			&& operation.kind !== "archive" && (sessionId === undefined || sessionId === operation.sessionId)).map(handoff);
+	}
+
+	function operationCandidate(input, kind, payload) {
+		return { generation: input.generation, principalId: input.principalId, requestId: input.requestId,
+			kind, target: input.sessionId, payload, sessionId: input.sessionId,
+			runId: kind === "stop" ? payload.runId : input.runId, now: now() };
+	}
+
+	function reconcileObservations(observations) {
+		for (const observation of observations) {
+			if (observation.generation !== store.getGeneration()) continue;
+			const receipt = store.getOperation(observation);
+			if (!receipt || receipt.kind !== observation.kind || receipt.sessionId !== observation.sessionId || receipt.runId !== observation.runId) continue;
+			if (receipt.state !== observation.state && !["archived", "cancelled", "settled", "interrupted"].includes(receipt.state)) {
+				store.setOperationState(receipt, { state: observation.state }, observation.observedAt ?? now());
+			}
+		}
+	}
+
+	async function recoverOperations(options) {
+		try {
+			reconcileObservations(await executor.recoverOperations({ ...options, operations: pendingOperations() }));
+		} catch (error) {
+			reconcileObservations(error.operationObservations ?? []);
+			throw error;
+		}
+	}
+
+	async function recover(options = {}) {
+		const blockedSessions = await recoverArchives();
+		await recoverOperations({ ...options, skipSessions: blockedSessions });
+	}
+
+	function listSessions(options = {}) {
+		return executor.listSessions(options).filter(({ sessionId }) => store.getCheckoutReservation(sessionId) || store.getSessionArchive(sessionId));
+	}
+	function readTranscript(sessionId, options) { return executor.readTranscript(sessionId, options); }
+
 	async function recoverArchives() {
-		const operations = store.listUnsettledOperations().filter((operation) => operation.kind === "archive");
+		const operations = store.listUnsettledOperations().filter((operation) => operation.kind === "archive" && operation.generation === store.getGeneration());
 		const blockedSessions = operations.map(({ sessionId }) => sessionId);
 		for (const receipt of operations) {
 			try {
@@ -78,5 +198,5 @@ export function createAdmissionService({ store, executor, now = Date.now }) {
 		return blockedSessions;
 	}
 
-	return { archive, recoverArchives };
+	return { archive, create, followUp, stop, listSessions, readTranscript, recover };
 }

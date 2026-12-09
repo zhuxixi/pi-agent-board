@@ -19,7 +19,7 @@ export function runRemoteApi({
 	root, workerId, registry, tls, generation, clock = Date.now,
 	store: injectedStore, executorStore,
 	receipts: injectedReceipts, service: injectedService,
-	executor: injectedExecutor, authorizer: injectedAuthorizer,
+	executor: injectedExecutor, authorizer: injectedAuthorizer, afterApiCommit,
 } = {}) {
 	if (typeof root !== "string" || !root || typeof workerId !== "string" || !workerId || !registry || !tls || !executorStore) {
 		throw new TypeError("root, workerId, registry, tls, and the existing executorStore are required");
@@ -37,15 +37,10 @@ export function runRemoteApi({
 		const authorizer = injectedAuthorizer ?? createAuthorizer({ store });
 		const service = injectedService ?? createService({ root });
 		const executor = injectedExecutor ?? createExecutorAdapter({
-			root, service, store, receipts, registry, workerId, now: clock, executorStore, generation: activeGeneration,
+			root, service, receipts, registry, workerId, now: clock, executorStore, generation: activeGeneration,
 		});
-		const admission = createAdmissionService({ store, executor, now: clock });
-		const executorRecovery = executor.recoverOperations.bind(executor);
-		const recover = async (options) => {
-			const blockedSessions = await admission.recoverArchives();
-			await executorRecovery({ ...options, skipSessions: blockedSessions });
-		};
-		const coordinatedExecutor = { ...executor, recoverOperations: recover };
+		const admission = createAdmissionService({ store, executor, now: clock, afterApiCommit });
+		const recover = admission.recover;
 		// R13: progress methods come only from the executor's queue log. All
 		// receipt, reservation, and grant methods remain those of the API ledger.
 		const composedStore = {
@@ -53,10 +48,10 @@ export function runRemoteApi({
 			getSessionSnapshot: executorStore.getSessionSnapshot,
 			readEventsAfter: executorStore.readEventsAfter,
 		};
-		const api = createRemoteApi({ store: composedStore, executor: coordinatedExecutor, admission, recover, registry, authorizer, tls, clock, workerId, root });
+		const api = createRemoteApi({ store: composedStore, executor, admission, recover, registry, authorizer, tls, clock, workerId, root });
 		return {
 			...api,
-			executor: coordinatedExecutor,
+			executor,
 			executorAdapter: executor,
 			admission,
 			recover,

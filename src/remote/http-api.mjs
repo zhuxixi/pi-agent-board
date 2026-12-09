@@ -102,7 +102,7 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 				return sendJson(res, 200, listWorkspaces(context));
 			case "list_workspace_sessions": {
 				authorize(context, { workspaceId: request.params.workspaceId });
-				const sessions = executor.listSessions({ workspaceIds: [request.params.workspaceId] });
+				const sessions = (admission ?? executor).listSessions({ workspaceIds: [request.params.workspaceId] });
 				return sendJson(res, 200, { sessions: sessions.map(sessionWithPreview) });
 			}
 			case "list_sessions": {
@@ -146,20 +146,11 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 		const sessionId = randomUUID();
 		const runId = randomUUID();
 		const plan = planWorktree({ root, registry, workspaceId: request.target, sessionId });
-		const admitted = store.admitOperation({
-			generation: request.generation,
-			principalId: context.principal.principalId,
-			requestId: request.requestId,
-			kind: request.kind,
-			target: request.target,
-			payload: { prompt: request.payload.prompt },
-			sessionId,
-			runId,
-			now: clock(),
-			reservation: { workspaceId: request.target, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters },
-		});
-		await (recover ?? executor.recoverOperations.bind(executor))({ resolveUnknown: admitted.receipt.sessionId });
-		const receipt = store.getOperation(admitted.receipt) ?? admitted.receipt;
+		const receipt = admission
+			? await admission.create({ generation: request.generation, principalId: context.principal.principalId, requestId: request.requestId,
+				workspaceId: request.target, prompt: request.payload.prompt, sessionId, runId,
+				reservation: { workspaceId: request.target, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters } })
+			: await legacyCreate({ request, principal: context.principal, sessionId, runId, plan, store, executor, recover, clock });
 		return sendJson(res, 202, publicReceipt(receipt));
 	}
 
@@ -174,8 +165,8 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 			...request.payload,
 		};
 		let receipt;
-		if (request.kind === "follow_up") receipt = await executor.enqueueFollowUp(input);
-		else if (request.kind === "stop") receipt = await executor.requestStop(input);
+		if (request.kind === "follow_up") receipt = admission ? await admission.followUp(input) : await executor.enqueueFollowUp(input);
+		else if (request.kind === "stop") receipt = admission ? await admission.stop(input) : await executor.requestStop(input);
 		else {
 			receipt = admission ? await admission.archive(input) : await executor.archiveSession(input);
 			if (!removeAttachCloser && ["archiving", "archived"].includes(receipt?.state)) relay?.closeSession(session.sessionId);
@@ -213,7 +204,7 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 
 	function transcript(context, res) {
 		const session = findAuthorizedSession(context, true);
-		const view = executor.readTranscript(session.sessionId, { workspaceId: session.workspaceId });
+		const view = (admission ?? executor).readTranscript(session.sessionId, { workspaceId: session.workspaceId });
 		if (!view) throw new ApiProblem(404, "unknown_session", "unknown_session");
 		if (view.error && view.error !== "Session file not created yet.") {
 			throw new ApiProblem(503, "transcript_unavailable", "transcript_unavailable");
@@ -252,7 +243,7 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 	}
 
 	function authorizedSessions(context, includeArchived, workspaceIds = authorizer.workspaceIds(context.certificateFingerprint)) {
-		return executor.listSessions({ includeArchived, workspaceIds }).filter((session) => {
+		return (admission ?? executor).listSessions({ includeArchived, workspaceIds }).filter((session) => {
 			authorize(context, { workspaceId: session.workspaceId, sessionId: session.sessionId });
 			return true;
 		});
@@ -410,6 +401,17 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 	}
 
 	return { server, close, attachRelay: relay, recoveryReady };
+}
+
+async function legacyCreate({ request, principal, sessionId, runId, plan, store, executor, recover, clock }) {
+	const admitted = store.admitOperation({
+		generation: request.generation, principalId: principal.principalId, requestId: request.requestId,
+		kind: request.kind, target: request.target, payload: { prompt: request.payload.prompt },
+		sessionId, runId, now: clock(),
+		reservation: { workspaceId: request.target, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters },
+	});
+	await (recover ?? executor.recoverOperations.bind(executor))({ resolveUnknown: admitted.receipt.sessionId });
+	return store.getOperation(admitted.receipt) ?? admitted.receipt;
 }
 
 function publicSession(session) {

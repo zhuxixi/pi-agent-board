@@ -50,6 +50,10 @@ function fixture(t, { ptyAvailable = true, launchHost, maxWriters = 3 } = {}) {
 	const ledgerPath = join(root, "requests.sqlite");
 	const receiptPath = join(root, "executor.sqlite");
 	const store = openRequestStore(ledgerPath);
+	const executorPath = join(root, "executor-state.sqlite");
+	const executorStore = openRequestStore(executorPath);
+	store.setGeneration("g1");
+	executorStore.setGeneration("g1");
 	const receipts = openReceiptStore(receiptPath);
 	const launches = [];
 	const children = [];
@@ -89,6 +93,7 @@ function fixture(t, { ptyAvailable = true, launchHost, maxWriters = 3 } = {}) {
 			try { await exited; } finally { clearTimeout(force); }
 		}
 		receipts.close();
+		executorStore.close();
 		store.close();
 		rmSync(directory, { recursive: true, force: true });
 	});
@@ -101,12 +106,16 @@ function fixture(t, { ptyAvailable = true, launchHost, maxWriters = 3 } = {}) {
 			payload: { prompt: input.prompt }, now: 10,
 			reservation: { workspaceId: input.workspaceId, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters },
 		};
-		return { input, plan, operation, admit: () => ledger.admitOperation(operation) };
+		return {
+			input: { ...input, reservation: operation.reservation }, plan, operation,
+			admit: () => ledger.admitOperation(operation),
+			handoff() { return { ...input, reservation: ledger.getCheckoutReservation(sessionId) }; },
+		};
 	}
 
 	function adapter(options = {}) {
 		return createExecutorAdapter({
-			root, registry, workerId: "worker-a", service, store, receipts, now: () => 42,
+			root, registry, workerId: "worker-a", service, receipts, executorStore, generation: "g1", now: () => 42,
 			hostedControlFactory: async ({ viewId, instanceId }) => ({ type: "hello", viewId, instanceId, ready: true }),
 			...options,
 		});
@@ -119,7 +128,7 @@ function fixture(t, { ptyAvailable = true, launchHost, maxWriters = 3 } = {}) {
 		})).updated, true);
 	}
 
-	return { root, registry, store, receipts, ledgerPath, receiptPath, request, git, adapter, service, launches, capture, promptCapture, publishHost };
+	return { root, registry, store, receipts, executorStore, executorPath, ledgerPath, receiptPath, request, git, adapter, service, launches, capture, promptCapture, publishHost };
 }
 
 async function waitFor(predicate, timeoutMs = 5000) {
@@ -139,10 +148,10 @@ test("A02: PTY preflight and spawn failures never launch JSON or retry the launc
 			const req = f.request("s1");
 			req.admit();
 			const adapter = f.adapter();
-			await assert.rejects(adapter.ensureReservedSession(req.input), ptyAvailable ? /pty_launch_failed/ : /pty_unavailable/);
+			await assert.rejects(adapter.ensureReservedSession(req.handoff()), ptyAvailable ? /pty_launch_failed/ : /pty_unavailable/);
 			assert.deepEqual(readMeta(f.root, "s1").remote, { workspaceId: "demo", workerId: "worker-a" });
 			assert.equal(adapter.receiptFor(req.input.requestId).phase, "failed");
-			assert.equal((await adapter.ensureReservedSession(req.input)).status, "failed");
+			assert.equal((await adapter.ensureReservedSession(req.handoff())).status, "failed");
 			assert.deepEqual(f.launches.map(({ kind }) => kind), ptyAvailable ? ["pty"] : []);
 			assert.equal(readHost(f.root, "s1")?.state ?? null, ptyAvailable ? "failed" : null);
 		});
@@ -165,7 +174,7 @@ test("A02: executor claims before bootstrap and waits for the owned record and r
 			return { type: "hello", viewId, instanceId, ready };
 		},
 	});
-	const first = adapter.ensureReservedSession(req.input);
+	const first = adapter.ensureReservedSession(req.handoff());
 	await afterClaim.promise;
 	const journal = openReceiptStore(f.receiptPath);
 	try {
@@ -175,7 +184,7 @@ test("A02: executor claims before bootstrap and waits for the owned record and r
 	}
 	assert.equal(existsSync(req.plan.worktreePath), false);
 	assert.equal(readMeta(f.root, "s1"), null);
-	assert.equal((await f.adapter().ensureReservedSession(req.input)).status, "claimed");
+	assert.equal((await f.adapter().ensureReservedSession(req.handoff())).status, "claimed");
 	assert.deepEqual(await f.adapter().reconcileReservedViews(), []);
 	assert.equal(adapter.receiptFor(req.input.requestId).phase, "claimed");
 	allowLaunch.resolve();
@@ -192,7 +201,7 @@ test("A02: executor claims before bootstrap and waits for the owned record and r
 	allowHello.resolve(true);
 	const expected = { hostInstanceId: config.instanceId, worktreePath: req.plan.worktreePath, status: "ready" };
 	assert.deepEqual(await first, expected);
-	assert.deepEqual(await adapter.ensureReservedSession(req.input), expected);
+	assert.deepEqual(await adapter.ensureReservedSession(req.handoff()), expected);
 	assert.deepEqual(readRoster(f.root).views, ["s1"]);
 	assert.equal(f.launches.length, 1);
 	assert.equal(f.git("worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree ")).length, 2);
@@ -211,8 +220,8 @@ test("A02: ledger admissions reserve three distinct detached worktrees and rejec
 	assert.equal(f.store.getCheckoutReservation("s4"), null);
 	assert.equal(requests[0].admit().created, false);
 	const adapter = f.adapter();
-	await assert.rejects(adapter.ensureReservedSession(requests[3].input), { code: "reservation_missing" });
-	const results = await Promise.all(requests.slice(0, 3).map(({ input }) => adapter.ensureReservedSession(input)));
+	await assert.rejects(adapter.ensureReservedSession(requests[3].handoff()), { code: "reservation_missing" });
+	const results = await Promise.all(requests.slice(0, 3).map((req) => adapter.ensureReservedSession(req.handoff())));
 	assert.equal(new Set(results.map(({ worktreePath }) => worktreePath)).size, 3);
 	assert.equal(new Set(requests.slice(0, 3).map(({ input }) => readMeta(f.root, input.sessionId).sessionFile)).size, 3);
 	for (const { worktreePath } of results) {
@@ -276,7 +285,7 @@ test("A02: reserved bootstrap preserves existing meta, state, and session histor
 	writeState(f.root, { viewId: "s1", semanticState: "idle", summary: "Existing summary" });
 	const files = [paths.metaPath(f.root, "s1"), paths.statePath(f.root, "s1"), sessionFile];
 	const before = files.map((file) => readFileSync(file, "utf8"));
-	assert.equal((await f.adapter().ensureReservedSession(req.input)).status, "ready");
+	assert.equal((await f.adapter().ensureReservedSession(req.handoff())).status, "ready");
 	assert.deepEqual(files.map((file) => readFileSync(file, "utf8")), before);
 	assert.deepEqual(readRoster(f.root).views, ["s1"]);
 });
@@ -287,7 +296,7 @@ test("A02: recovery adopts only a verified ready host and never repeats an ambig
 	const live = f.request("matching-host");
 	const stale = f.request("stale-host");
 	for (const req of [pending, live, stale]) req.admit();
-	await assert.rejects(f.adapter({ hooks: { afterClaim() { throw new Error("lost after claim"); } } }).ensureReservedSession(pending.input), /lost after claim/);
+	await assert.rejects(f.adapter({ hooks: { afterClaim() { throw new Error("lost after claim"); } } }).ensureReservedSession(pending.handoff()), /lost after claim/);
 	// Reconstruct disk state after host startup and before receipt completion.
 	for (const { input, plan } of [live, stale]) {
 		const hostInstanceId = randomUUID();
@@ -309,17 +318,17 @@ test("A02: recovery adopts only a verified ready host and never repeats an ambig
 		await restarted.reconcileReservedViews();
 		assert.equal(restarted.receiptFor(pending.input.requestId).phase, "unresolved");
 		assert.equal(restarted.receiptFor(stale.input.requestId).phase, "unresolved");
-		assert.deepEqual(await restarted.ensureReservedSession(live.input), {
+		assert.deepEqual(await restarted.ensureReservedSession(live.handoff()), {
 			hostInstanceId: readHost(f.root, "matching-host").instanceId, worktreePath: live.plan.worktreePath, status: "ready",
 		});
-		assert.equal((await restarted.ensureReservedSession(pending.input)).status, "unresolved");
+		assert.equal((await restarted.ensureReservedSession(pending.handoff())).status, "unresolved");
 		assert.equal(readMeta(f.root, "without-host"), null);
 		const unready = f.adapter({
 			receipts: journal,
 			hostedControlFactory: async ({ viewId, instanceId }) => ({ type: "hello", viewId, instanceId, ready: false }),
 		});
 		await unready.reconcileReservedViews();
-		assert.equal((await unready.ensureReservedSession(live.input)).status, "unresolved");
+		assert.equal((await unready.ensureReservedSession(live.handoff())).status, "unresolved");
 		assert.equal(f.launches.length, 2);
 	} finally {
 		journal.close();
@@ -350,7 +359,7 @@ test("A02: remote metadata excludes legacy classification, follow-up draining, a
 	const f = fixture(t, { launchHost(config) { f.publishHost(config); return { pid: process.pid }; } });
 	const req = f.request("s1");
 	req.admit();
-	await f.adapter().ensureReservedSession(req.input);
+	await f.adapter().ensureReservedSession(req.handoff());
 	const state = { ...readState(f.root, "s1"), semanticState: "idle", summary: "Remote", lastActivityAt: 1 };
 	writeState(f.root, state);
 	enqueueFollowUp(f.root, "s1", "legacy follow-up", { kind: "reply", source: "user" });
@@ -381,7 +390,7 @@ test("A02: real PTY runner reaches hosted control with no initial prompt", async
 	const sessionId = randomUUID();
 	const req = f.request(sessionId);
 	req.admit();
-	const result = await f.adapter({ hostedControlFactory: undefined }).ensureReservedSession(req.input);
+	const result = await f.adapter({ hostedControlFactory: undefined }).ensureReservedSession(req.handoff());
 	assert.equal(result.status, "ready");
 	assert.equal(readHost(f.root, sessionId).readyAt > 0, true);
 	assert.equal(readHost(f.root, sessionId).instanceId, result.hostInstanceId);
@@ -391,14 +400,13 @@ test("A02: real PTY runner reaches hosted control with no initial prompt", async
 
 function queueFixture(t, { socket = false, launchHost, maxWriters } = {}) {
 	const f = fixture(t, { maxWriters, launchHost: launchHost ?? ((config) => { f.publishHost(config); return { pid: process.pid }; }) });
-	const executorStore = openRequestStore(f.receiptPath);
-	t.after(() => executorStore.close());
-	for (const ledger of [f.store, executorStore]) ledger.setGeneration("g1");
+	const { executorStore } = f;
 	const req = f.request("queue-session");
 	const context = fakePiContext();
-	let control;
+	const controls = new Map();
 	const exchange = async ({ viewId, instanceId, command, onObservation }) => {
-		if (!control) control = createHostedControlCore(context, { viewId, instanceId });
+		if (!controls.has(viewId)) controls.set(viewId, createHostedControlCore(context, { viewId, instanceId }));
+		const control = controls.get(viewId);
 		const hello = await control.handle({ type: "hello", instanceId });
 		const result = command && await control.handle(command);
 		for (const observation of control.pendingObservations()) {
@@ -406,27 +414,29 @@ function queueFixture(t, { socket = false, launchHost, maxWriters } = {}) {
 		}
 		return { hello, result };
 	};
-	t.after(() => control?.close());
-	const adapter = (options = {}) => {
+	t.after(() => { for (const control of controls.values()) control.close(); });
+	const adapter = ({ store = f.store, afterApiCommit, ...options } = {}) => {
 		const executor = f.adapter({
-			executorStore, generation: "g1", principalId: "operator",
+			executorStore,
 			...(socket ? { hostedExchange: undefined, hostedControlFactory: undefined } : { hostedExchange: exchange }),
 			...options,
 		});
-		const admission = createAdmissionService({ store: options.store ?? f.store, executor, now: () => 42 });
+		const admission = createAdmissionService({ store, executor, now: () => 42, afterApiCommit });
+		const identity = (input) => ({ generation: "g1", principalId: input.principalId ?? "operator", ...input });
 		return {
-			...executor,
 			executorAdapter: executor,
-			archiveSession: (input) => admission.archive({ generation: "g1", principalId: "operator", ...input }),
-			async recoverOperations(input) {
-				await executor.recoverOperations(input);
-				await admission.recoverArchives();
-			},
+			create: (input) => admission.create(identity(input)),
+			followUp: (input) => admission.followUp(identity(input)),
+			stop: (input) => admission.stop(identity(input)),
+			archive: (input) => admission.archive(identity(input)),
+			listSessions: (input) => admission.listSessions(input),
+			readTranscript: (sessionId, input) => admission.readTranscript(sessionId, input),
+			recover: admission.recover,
 		};
 	};
 	const follow = (prompt, extra = {}) => ({ sessionId: req.input.sessionId, requestId: randomUUID(), prompt, ...extra });
 	const receipt = (input, principalId = "operator") => f.store.getOperation({ generation: "g1", principalId, requestId: input.requestId });
-	const emit = (type, payload = {}) => control.emit({ type, ...payload });
+	const emit = (type, payload = {}) => controls.get(req.input.sessionId).emit({ type, ...payload });
 	function start(text) {
 		emit("input", { text, source: "extension" });
 		emit("before_agent_start", { prompt: text });
@@ -437,11 +447,14 @@ function queueFixture(t, { socket = false, launchHost, maxWriters } = {}) {
 		emit("agent_settled", { aborted });
 	}
 	async function bootstrap(worker = adapter()) {
-		req.admit();
-		await worker.recoverOperations();
+		await worker.create(req.input);
+		await worker.recover();
 		return worker;
 	}
-	return { ...f, req, executorStore, adapter, follow, receipt, exchange, context, emit, start, settle, bootstrap, closeControl: () => { control?.close(); control = null; } };
+	return { ...f, req, executorStore, adapter, follow, receipt, exchange, context, emit, start, settle, bootstrap, closeControl: () => {
+		controls.get(req.input.sessionId)?.close();
+		controls.delete(req.input.sessionId);
+	} };
 }
 
 test("A03: restart after API commit delivers the same IDs once and waits for keyed settlement to drain FIFO", async (t) => {
@@ -450,30 +463,30 @@ test("A03: restart after API commit delivers the same IDs once and waits for key
 	assert.equal(f.receipt(f.req.input).state, "submitted");
 	const first = f.follow("queued first");
 	const second = f.follow("queued second");
-	const crashed = f.adapter({ hooks: { afterApiCommit() { throw new Error("after API commit"); } } });
-	await assert.rejects(crashed.enqueueFollowUp(first), /after API commit/);
+	const crashed = f.adapter({ afterApiCommit() { throw new Error("after API commit"); } });
+	await assert.rejects(crashed.followUp(first), /after API commit/);
 	const original = f.receipt(first);
 	assert.equal(original.state, "queued");
 	const recoveredApi = openRequestStore(f.ledgerPath);
-	const recoveredExecutor = openRequestStore(f.receiptPath);
+	const recoveredExecutor = openRequestStore(f.executorPath);
 	t.after(() => { recoveredApi.close(); recoveredExecutor.close(); });
 	const worker = f.adapter({ store: recoveredApi, executorStore: recoveredExecutor });
-	await worker.recoverOperations();
-	assert.equal((await worker.enqueueFollowUp(first)).runId, original.runId);
-	assert.equal((await worker.enqueueFollowUp(second)).state, "queued");
+	await worker.recover();
+	assert.equal((await worker.followUp(first)).runId, original.runId);
+	assert.equal((await worker.followUp(second)).state, "queued");
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt"]);
 	f.start("first prompt");
 	f.emit("agent_end");
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(f.req.input).state, "submitted");
 	f.emit("agent_settled", { aborted: false });
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(first).runId, original.runId);
 	assert.equal(f.receipt(first).state, "submitted");
 	assert.equal(f.receipt(second).state, "queued");
 	f.start(first.prompt);
 	f.settle();
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", first.prompt, second.prompt]);
 });
 
@@ -499,17 +512,17 @@ test("A03: terminal hosts with cleared PIDs require positive death evidence for 
 	const crashed = f.adapter({ hooks: { afterClaim(receipt) {
 		if (receipt.requestId === first.requestId) throw new Error("after executor claim");
 	} } });
-	await crashed.enqueueFollowUp(first);
-	await crashed.enqueueFollowUp(follower);
+	await crashed.followUp(first);
+	await crashed.followUp(follower);
 	f.settle();
-	await assert.rejects(crashed.recoverOperations(), /after executor claim/);
+	await assert.rejects(crashed.recover(), /after executor claim/);
 	assert.equal(f.receipt(first).state, "claimed");
 	const worker = f.adapter();
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(first).state, "outcome_unknown");
 	assert.equal(f.receipt(follower).state, "queued");
-	await assert.rejects(worker.enqueueFollowUp(f.follow("blocked")), { status: 409, code: "recovery_required" });
-	await worker.recoverOperations({ resolveUnknown: first.sessionId });
+	await assert.rejects(worker.followUp(f.follow("blocked")), { status: 409, code: "recovery_required" });
+	await worker.recover({ resolveUnknown: first.sessionId });
 	assert.equal(f.receipt(follower).state, "queued", "a stop request alone cannot resolve uncertainty");
 	const host = readHost(f.root, first.sessionId);
 	assert.equal(host.state, "stopping");
@@ -521,7 +534,7 @@ test("A03: terminal hosts with cleared PIDs require positive death evidence for 
 	updateOwnedHost(f.root, first.sessionId, host.instanceId, (current) => ({
 		...current, state: "exited", runnerPid: null, runnerIdentity: null, childPid: null, childIdentity: null,
 	}));
-	await worker.recoverOperations({ resolveUnknown: first.sessionId });
+	await worker.recover({ resolveUnknown: first.sessionId });
 	assert.equal(f.receipt(first).state, "outcome_unknown");
 	const held = f.executorStore.getSessionSnapshot(first.sessionId).snapshot.queue;
 	assert.equal(held.entries.find(({ requestId }) => requestId === first.requestId).resolved, undefined);
@@ -532,11 +545,11 @@ test("A03: terminal hosts with cleared PIDs require positive death evidence for 
 	const childExited = once(child, "exit");
 	child.kill("SIGKILL");
 	await childExited;
-	await worker.recoverOperations({ resolveUnknown: first.sessionId });
+	await worker.recover({ resolveUnknown: first.sessionId });
 	assert.equal(f.receipt(first).state, "outcome_unknown");
 	assert.equal(f.receipt(follower).state, "interrupted");
-	await assert.rejects(worker.enqueueFollowUp(f.follow("implicit")), { status: 409, code: "recovery_required" });
-	const resumed = await worker.enqueueFollowUp(f.follow("explicit resume", { resumeInterrupted: true }));
+	await assert.rejects(worker.followUp(f.follow("implicit")), { status: 409, code: "recovery_required" });
+	const resumed = await worker.followUp(f.follow("explicit resume", { resumeInterrupted: true }));
 	assert.notEqual(resumed.runId, f.receipt(first).runId);
 	assert.notEqual(readHost(f.root, first.sessionId).instanceId, host.instanceId);
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", "explicit resume"]);
@@ -547,19 +560,19 @@ test("A03: a lost submit receipt reconciles retained observations without resend
 	const worker = await f.bootstrap();
 	f.start("first prompt");
 	f.settle();
-	await worker.recoverOperations();
+	await worker.recover();
 	const input = f.follow("only once");
 	const crash = f.adapter({ hooks: { afterSubmit() { throw new Error("after submit"); } } });
-	await assert.rejects(crash.enqueueFollowUp(input), /after submit/);
+	await assert.rejects(crash.followUp(input), /after submit/);
 	assert.equal(f.receipt(input).state, "claimed");
-	await worker.recoverOperations();
-	assert.equal((await worker.enqueueFollowUp(input)).state, "submitted");
+	await worker.recover();
+	assert.equal((await worker.followUp(input)).state, "submitted");
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", input.prompt]);
 	f.start(input.prompt);
 	f.settle();
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(input).state, "settled");
-	assert.equal(worker.observations(input.sessionId).filter(({ kind, runId }) => kind === "agent_settled" && runId === f.receipt(input).runId).length, 1);
+	assert.equal(worker.executorAdapter.hostedObservations(input.sessionId).filter(({ kind, runId }) => kind === "agent_settled" && runId === f.receipt(input).runId).length, 1);
 });
 
 test("A03: live question blocks follow-up and stop request is distinct from stopped settlement", async (t) => {
@@ -568,16 +581,37 @@ test("A03: live question blocks follow-up and stop request is distinct from stop
 	const { input } = f.req;
 	f.start(input.prompt);
 	f.emit("tool_execution_start", { toolName: "ask_questions", toolCallId: "question-1" });
-	await assert.rejects(worker.enqueueFollowUp(f.follow("blocked by dialog")), { status: 409, code: "needs_answer" });
+	await assert.rejects(worker.followUp(f.follow("blocked by dialog")), { status: 409, code: "needs_answer" });
 	const stop = { requestId: randomUUID(), sessionId: input.sessionId, runId: input.runId };
-	assert.equal((await worker.requestStop(stop)).code, "abort_requested");
-	assert.equal((await worker.requestStop(stop)).code, "abort_requested");
+	assert.equal((await worker.stop(stop)).code, "abort_requested");
+	assert.equal((await worker.stop(stop)).code, "abort_requested");
 	assert.equal(f.context.aborts.length, 1);
 	assert.equal(f.receipt(input).state, "submitted");
 	f.settle(true);
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(input).state, "settled");
-	assert.ok(worker.observations(input.sessionId).some(({ kind, payload }) => kind === "agent_settled" && payload.aborted));
+	assert.ok(worker.executorAdapter.hostedObservations(input.sessionId).some(({ kind, payload }) => kind === "agent_settled" && payload.aborted));
+});
+
+test("A03: committed follow-up and stop handoffs reject a changed active run", async (t) => {
+	const f = queueFixture(t);
+	const worker = await f.bootstrap();
+	const { sessionId, runId, prompt } = f.req.input;
+	f.start(prompt);
+	const paused = f.adapter({ afterApiCommit: () => f.settle() });
+	const follow = f.follow("eligible only before settlement");
+	await assert.rejects(paused.followUp(follow), { status: 409, code: "stale_run" });
+	await assert.rejects(worker.followUp(follow), { status: 409, code: "stale_run" });
+	const replacement = f.follow("new active run");
+	const submitted = await worker.followUp(replacement);
+	f.start(replacement.prompt);
+	const stop = { sessionId, requestId: randomUUID(), runId: submitted.runId };
+	await assert.rejects(paused.stop(stop), { status: 409, code: "stale_run" });
+	await worker.recover();
+	assert.equal(f.receipt(stop).state, "settled");
+	assert.equal(f.receipt(f.req.input).runId, runId);
+	assert.deepEqual(f.context.aborts, []);
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), [prompt, replacement.prompt]);
 });
 
 test("A03: delayed stop carries the old host identity into the Pi callback", async (t) => {
@@ -598,7 +632,7 @@ test("A03: delayed stop carries the old host identity into the Pi callback", asy
 		if (exchange.command?.type !== "abort") return f.exchange(exchange);
 		return { result: await replacement.handle(exchange.command) };
 	} });
-	await assert.rejects(worker.requestStop({ requestId: randomUUID(), sessionId: input.sessionId, runId: input.runId }), { status: 409, code: "stale_host" });
+	await assert.rejects(worker.stop({ requestId: randomUUID(), sessionId: input.sessionId, runId: input.runId }), { status: 409, code: "stale_host" });
 	assert.equal(f.context.aborts.length, 0);
 });
 
@@ -607,23 +641,23 @@ test("A03: store restoration and duplicate receipts are fenced by executor gener
 	const worker = await f.bootstrap();
 	f.start("first prompt");
 	const input = f.follow("same ID across principals");
-	const left = await worker.enqueueFollowUp(input);
-	const right = await worker.enqueueFollowUp({ ...input, principalId: "other" });
+	const left = await worker.followUp(input);
+	const right = await worker.followUp({ ...input, principalId: "other" });
 	assert.notEqual(left.runId, right.runId);
-	await assert.rejects(worker.enqueueFollowUp({ ...input, prompt: "different" }), { status: 409, code: "request_conflict" });
+	await assert.rejects(worker.followUp({ ...input, prompt: "different" }), { status: 409, code: "request_conflict" });
 	const recoveredApi = openRequestStore(f.ledgerPath);
-	const recoveredExecutor = openRequestStore(f.receiptPath);
+	const recoveredExecutor = openRequestStore(f.executorPath);
 	t.after(() => { recoveredApi.close(); recoveredExecutor.close(); });
 	const recovered = f.adapter({ store: recoveredApi, executorStore: recoveredExecutor });
 	const originalHost = readHost(f.root, input.sessionId).instanceId;
 	recoveredExecutor.setGeneration("foreign");
-	await assert.rejects(recovered.recoverOperations(), { status: 409, code: "recovery_required" });
-	await assert.rejects(recovered.enqueueFollowUp(f.follow("blocked")), { status: 409, code: "recovery_required" });
+	await assert.rejects(recovered.recover(), { status: 409, code: "recovery_required" });
+	await assert.rejects(recovered.followUp(f.follow("blocked")), { status: 409, code: "recovery_required" });
 	recoveredExecutor.setGeneration("g1");
-	await recovered.recoverOperations();
+	await recovered.recover();
 	assert.equal(readHost(f.root, input.sessionId).instanceId, originalHost);
-	assert.equal((await recovered.enqueueFollowUp(input)).runId, left.runId);
-	assert.equal((await recovered.enqueueFollowUp({ ...input, principalId: "other" })).runId, right.runId);
+	assert.equal((await recovered.followUp(input)).runId, left.runId);
+	assert.equal((await recovered.followUp({ ...input, principalId: "other" })).runId, right.runId);
 });
 
 test("A03 R1: an expected host lost before queue binding blocks further admission", async (t) => {
@@ -637,14 +671,13 @@ test("A03 R1: an expected host lost before queue binding blocks further admissio
 		throw new Error("crash after reserved launch");
 	};
 	const crashed = f.adapter();
-	f.req.admit();
-	await assert.rejects(crashed.recoverOperations(), /crash after reserved launch/);
+	await assert.rejects(crashed.create(f.req.input), /crash after reserved launch/);
 	const pending = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
 	assert.equal(typeof pending.expectedHostInstanceId, "string");
 	assert.equal(pending.hostInstanceId, null);
 	const worker = f.adapter();
-	await worker.recoverOperations();
-	await assert.rejects(worker.enqueueFollowUp(f.follow("must not queue behind an unverified launch")), {
+	await worker.recover();
+	await assert.rejects(worker.followUp(f.follow("must not queue behind an unverified launch")), {
 		status: 409, code: "recovery_required",
 	});
 	assert.equal(f.receipt(f.req.input).state, "queued");
@@ -659,8 +692,7 @@ test("A03 R3: an already fenced pre-claim snapshot restarts the identical launch
 		return result;
 	};
 	const crashed = f.adapter();
-	f.req.admit();
-	await assert.rejects(crashed.recoverOperations(), /crash before launch claim/);
+	await assert.rejects(crashed.create(f.req.input), /crash before launch claim/);
 	f.executorStore.appendSessionEvent = appendSessionEvent;
 	const pending = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
 	assert.equal(typeof pending.expectedHostInstanceId, "string");
@@ -673,8 +705,8 @@ test("A03 R3: an already fenced pre-claim snapshot restarts the identical launch
 		payload: { generation: "g1", queue: { ...pending, recoveryRequired: true, recoveryCode: "host_unverified" } },
 	});
 	const worker = f.adapter();
-	await worker.recoverOperations();
-	await worker.recoverOperations();
+	await worker.recover();
+	await worker.recover();
 	assert.equal(f.receipt(f.req.input).state, "submitted");
 	assert.equal(f.receipt(f.req.input).runId, f.req.input.runId);
 	assert.equal(f.receipts.receiptFor(f.req.input.requestId).hostInstanceId, pending.expectedHostInstanceId);
@@ -693,8 +725,7 @@ test("A03 R3: malformed host JSON keeps pre-claim recovery fenced without writin
 		return result;
 	};
 	const crashed = f.adapter();
-	f.req.admit();
-	await assert.rejects(crashed.recoverOperations(), /crash before launch claim/);
+	await assert.rejects(crashed.create(f.req.input), /crash before launch claim/);
 	f.executorStore.appendSessionEvent = appendSessionEvent;
 	const pending = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
 	assert.equal(f.receipts.receiptFor(f.req.input.requestId), null);
@@ -702,7 +733,7 @@ test("A03 R3: malformed host JSON keeps pre-claim recovery fenced without writin
 	writeFileSync(paths.hostPath(f.root, f.req.input.sessionId), "{not valid JSON");
 	assert.equal(readHost(f.root, f.req.input.sessionId), null);
 	const worker = f.adapter();
-	await worker.recoverOperations();
+	await worker.recover();
 	const held = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
 	assert.equal(held.expectedHostInstanceId, pending.expectedHostInstanceId);
 	assert.equal(held.recoveryRequired, true);
@@ -710,7 +741,7 @@ test("A03 R3: malformed host JSON keeps pre-claim recovery fenced without writin
 	assert.equal(f.receipt(f.req.input).state, "queued");
 	assert.equal(f.launches.length, 0);
 	assert.deepEqual(f.context.prompts, []);
-	await assert.rejects(worker.enqueueFollowUp(f.follow("malformed host remains fenced")), {
+	await assert.rejects(worker.followUp(f.follow("malformed host remains fenced")), {
 		status: 409, code: "recovery_required",
 	});
 });
@@ -721,12 +752,12 @@ test("A03 R1: host mismatch moves submitted work to held unknown without declari
 	f.start("first prompt");
 	const original = readHost(f.root, f.req.input.sessionId);
 	writeHost(f.root, { ...original, instanceId: "different-live-host" });
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(f.req.input).state, "outcome_unknown");
 	const queue = f.executorStore.getSessionSnapshot(f.req.input.sessionId).snapshot.queue;
 	assert.equal(queue.interrupted, false);
 	assert.equal(queue.entries.find(({ requestId }) => requestId === f.req.input.requestId).code, "host_unverified");
-	await assert.rejects(worker.enqueueFollowUp(f.follow("blocked by host mismatch")), {
+	await assert.rejects(worker.followUp(f.follow("blocked by host mismatch")), {
 		status: 409, code: "recovery_required",
 	});
 });
@@ -736,7 +767,7 @@ test("A03 R1: late keyed submit and settlement evidence resolves adapter handoff
 	await f.bootstrap();
 	f.start("first prompt");
 	f.settle();
-	await f.adapter().recoverOperations();
+	await f.adapter().recover();
 	const input = f.follow("timeout is not Pi outcome");
 	const timedOut = f.adapter({ async hostedExchange(exchange) {
 		if (exchange.command?.type !== "submit") {
@@ -745,21 +776,21 @@ test("A03 R1: late keyed submit and settlement evidence resolves adapter handoff
 		const { hello } = await f.exchange({ ...exchange, onObservation: () => false });
 		return { hello };
 	} });
-	assert.equal((await timedOut.enqueueFollowUp(input)).code, "handoff_unverified");
+	assert.equal((await timedOut.followUp(input)).code, "handoff_unverified");
 	assert.equal(f.receipt(input).state, "outcome_unknown");
-	await assert.rejects(timedOut.enqueueFollowUp(f.follow("still fenced")), { status: 409, code: "recovery_required" });
+	await assert.rejects(timedOut.followUp(f.follow("still fenced")), { status: 409, code: "recovery_required" });
 	f.start(input.prompt);
 	const worker = f.adapter();
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(input).state, "submitted");
-	const confirmed = await worker.enqueueFollowUp(input);
+	const confirmed = await worker.followUp(input);
 	assert.equal(confirmed.state, "submitted");
 	assert.equal(confirmed.code, "submitted");
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", input.prompt]);
 	f.settle();
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(input).state, "settled");
-	assert.equal(worker.observations(input.sessionId).filter(({ kind, runId }) => kind === "agent_settled" && runId === f.receipt(input).runId).length, 1);
+	assert.equal(worker.executorAdapter.hostedObservations(input.sessionId).filter(({ kind, runId }) => kind === "agent_settled" && runId === f.receipt(input).runId).length, 1);
 });
 
 test("A03 R1: late keyed stop acknowledgement resolves only the adapter stop timeout", async (t) => {
@@ -772,14 +803,14 @@ test("A03 R1: late keyed stop acknowledgement resolves only the adapter stop tim
 		const { hello } = await f.exchange({ ...exchange, onObservation: () => false });
 		return { hello };
 	} });
-	assert.equal((await timedOut.requestStop(stop)).code, "handoff_unverified");
+	assert.equal((await timedOut.stop(stop)).code, "handoff_unverified");
 	assert.equal(f.receipt(stop).state, "outcome_unknown");
 	const worker = f.adapter();
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(stop).state, "settled");
 	assert.equal(f.receipt(f.req.input).state, "submitted");
 	f.settle(true);
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(f.req.input).state, "settled");
 });
 
@@ -796,12 +827,12 @@ test("A03 R1: same-timestamp restart imports operations in API commit order", as
 		});
 	}
 	const worker = f.adapter();
-	await worker.recoverOperations();
+	await worker.recover();
 	const queued = f.executorStore.getSessionSnapshot(first.sessionId).snapshot.queue.entries
 		.filter(({ kind, state }) => kind === "follow_up" && state === "queued");
 	assert.deepEqual(queued.map(({ requestId }) => requestId), [first.requestId, second.requestId]);
 	f.settle();
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.receipt(first).state, "submitted");
 	assert.equal(f.receipt(second).state, "queued");
 	assert.equal(f.context.prompts.at(-1).text, first.prompt);
@@ -817,14 +848,13 @@ test("A03 R1: production hosted socket replays a lost submit receipt without dup
 		return { pid: child.pid };
 	} });
 	const crashed = f.adapter({ hooks: { afterSubmit() { throw new Error("socket receipt lost"); } } });
-	f.req.admit();
-	await assert.rejects(crashed.recoverOperations(), /socket receipt lost/);
+	await assert.rejects(crashed.create(f.req.input), /socket receipt lost/);
 	assert.equal(f.receipt(f.req.input).state, "claimed");
 	const worker = f.adapter();
-	await worker.recoverOperations();
-	await worker.recoverOperations();
+	await worker.recover();
+	await worker.recover();
 	assert.equal(f.receipt(f.req.input).state, "submitted");
-	assert.equal(worker.observations(f.req.input.sessionId).filter(({ kind, runId }) => kind === "submitted" && runId === f.req.input.runId).length, 1);
+	assert.equal(worker.executorAdapter.hostedObservations(f.req.input.sessionId).filter(({ kind, runId }) => kind === "submitted" && runId === f.req.input.runId).length, 1);
 	const prompts = readFileSync(f.promptCapture, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 	assert.deepEqual(prompts, [{ text: "first prompt" }]);
 });
@@ -860,24 +890,24 @@ test("A09: archive checks recovery, active run and then queued follow-ups", asyn
 	const worker = f.adapter();
 	const archive = archiveRequest(f);
 	f.req.admit();
-	await assert.rejects(worker.archiveSession(archive), { status: 409, code: "session_busy" });
+	await assert.rejects(worker.archive(archive), { status: 409, code: "session_busy" });
 	assert.equal(f.launches.length, 0);
-	await worker.recoverOperations();
+	await worker.recover();
 	const follow = f.follow("still queued");
-	await worker.enqueueFollowUp(follow);
-	await assert.rejects(worker.archiveSession(archive), { status: 409, code: "session_busy" });
+	await worker.followUp(follow);
+	await assert.rejects(worker.archive(archive), { status: 409, code: "session_busy" });
 	assert.equal(f.receipt(archive), null);
 	f.start("first prompt");
 	f.settle();
-	await assert.rejects(worker.archiveSession(archive), { status: 409, code: "queued_follow_ups" });
+	await assert.rejects(worker.archive(archive), { status: 409, code: "queued_follow_ups" });
 	assert.equal(f.receipt(follow).state, "queued");
 	const pending = f.adapter({ async hostedExchange(exchange) {
 		if (exchange.command?.type === "submit") return {};
 		return f.exchange(exchange);
 	} });
-	await pending.recoverOperations();
+	await pending.recover();
 	assert.equal(f.receipt(follow).state, "outcome_unknown");
-	await assert.rejects(worker.archiveSession({ ...archive, discardQueued: true }), { status: 409, code: "recovery_required" });
+	await assert.rejects(worker.archive({ ...archive, discardQueued: true }), { status: 409, code: "recovery_required" });
 	assert.equal(f.receipt(archive), null);
 });
 
@@ -896,23 +926,23 @@ test("A09: archive serializes with a claimed handoff and rejects delayed work af
 		claimed.resolve();
 		return resume.promise;
 	} } });
-	const submitting = submitter.enqueueFollowUp(delayed);
+	const submitting = submitter.followUp(delayed);
 	await claimed.promise;
 	try {
-		await assert.rejects(worker.archiveSession({ ...archive, discardQueued: true }), { status: 409, code: "session_busy" });
+		await assert.rejects(worker.archive({ ...archive, discardQueued: true }), { status: 409, code: "session_busy" });
 	} finally {
 		resume.resolve();
 		await submitting;
 	}
 	f.start(delayed.prompt);
 	f.settle();
-	assert.equal((await worker.archiveSession(archive)).state, "archiving");
+	assert.equal((await worker.archive(archive)).state, "archiving");
 	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
 	const restart = f.adapter();
-	await assert.rejects(restart.enqueueFollowUp(f.follow("arrives after the fence")), { status: 409, code: "session_archiving" });
-	assert.equal((await restart.enqueueFollowUp(delayed)).state, "settled");
-	await assert.rejects(restart.ensureReservedSession({ ...f.req.input, requestId: randomUUID() }), { status: 409, code: "session_archiving" });
-	await restart.recoverOperations();
+	await assert.rejects(restart.followUp(f.follow("arrives after the fence")), { status: 409, code: "session_archiving" });
+	assert.equal((await restart.followUp(delayed)).state, "settled");
+	await assert.rejects(restart.create({ ...f.req.input, requestId: randomUUID() }), { status: 409, code: "session_archiving" });
+	await restart.recover();
 	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["first prompt", delayed.prompt]);
 	assert.equal(f.launches.length, 1);
 });
@@ -933,9 +963,8 @@ test("A09: production recovery fences cancelled queued prompts before executor d
 		store: f.store, receipts: f.receipts, service: f.service, executor: worker.executorAdapter, executorStore: f.executorStore });
 	t.after(() => api.close());
 	const archive = { generation: "g1", principalId: "operator", requestId: randomUUID(), sessionId, discardQueued: true };
-	const crashed = f.adapter({ hooks: { afterApiCommit() { throw new Error("crash after archive admission"); } } });
-	const crashedAdmission = createAdmissionService({ store: f.store, executor: crashed, now: () => 44 });
-	await assert.rejects(crashedAdmission.archive(archive), /crash after archive admission/);
+	const crashed = f.adapter({ afterApiCommit() { throw new Error("crash after archive admission"); } });
+	await assert.rejects(crashed.archive(archive), /crash after archive admission/);
 	assert.equal(f.receipt(queued).state, "cancelled");
 	const promptsBeforeRecovery = f.context.prompts.map(({ text }) => text);
 	await api.recover();
@@ -950,7 +979,7 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	const { sessionId } = f.req.input;
 	const worker = await f.bootstrap();
 	const follow = f.follow("never submitted");
-	await worker.enqueueFollowUp(follow);
+	await worker.followUp(follow);
 	f.start("first prompt");
 	f.settle();
 	const archive = archiveRequest(f, { discardQueued: true });
@@ -958,24 +987,24 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	t.after(() => apiFault.close());
 	apiFault.exec(`CREATE TRIGGER fail_archive_admission BEFORE INSERT ON operations WHEN NEW.kind = 'archive'
 		BEGIN SELECT RAISE(ABORT, 'archive admission unavailable'); END`);
-	await assert.rejects(worker.archiveSession(archive), /archive admission unavailable/);
+	await assert.rejects(worker.archive(archive), /archive admission unavailable/);
 	assert.equal(f.receipt(archive), null);
 	assert.equal(f.receipt(follow).state, "queued");
 	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
 	assert.equal(readHost(f.root, sessionId).state, "alive");
 	apiFault.exec("DROP TRIGGER fail_archive_admission");
-	const crashed = f.adapter({ hooks: { afterApiCommit() { throw new Error("crash before executor fence"); } } });
-	await assert.rejects(crashed.archiveSession(archive), /crash before executor fence/);
+	const crashed = f.adapter({ afterApiCommit() { throw new Error("crash before executor fence"); } });
+	await assert.rejects(crashed.archive(archive), /crash before executor fence/);
 	assert.equal(f.receipt(archive).state, "archiving");
 	assert.equal(f.receipt(follow).state, "cancelled");
 	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence, undefined);
 	assert.equal(readHost(f.root, sessionId).state, "alive");
-	await assert.rejects(worker.enqueueFollowUp(f.follow("arrives before the executor fence")), { status: 409, code: "session_archiving" });
-	const executorFault = new DatabaseSync(f.receiptPath);
+	await assert.rejects(worker.followUp(f.follow("arrives before the executor fence")), { status: 409, code: "session_archiving" });
+	const executorFault = new DatabaseSync(f.executorPath);
 	t.after(() => executorFault.close());
 	executorFault.exec(`CREATE TRIGGER fail_executor_archive BEFORE INSERT ON events WHEN NEW.kind = 'archiving'
 		BEGIN SELECT RAISE(ABORT, 'executor archive publication unavailable'); END`);
-	await assert.rejects(worker.archiveSession(archive), /executor archive publication unavailable/);
+	await assert.rejects(worker.archive(archive), /executor archive publication unavailable/);
 	assert.equal(f.receipt(archive).state, "archiving");
 	assert.equal(f.receipt(follow).state, "cancelled");
 	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
@@ -989,39 +1018,39 @@ test("A09: archive ledger transitions are atomic and missed executor publication
 	assert.deepEqual(f.store.getSessionArchive(sessionId).cancelled.map(({ requestId, state }) => ({ requestId, state })), [
 		{ requestId: follow.requestId, state: "cancelled" },
 	]);
-	await worker.recoverOperations();
+	await worker.recover();
 	assert.equal(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveFence.requestId, archive.requestId);
 	assert.equal(f.context.prompts.length, 1);
 	const [{ runner, child }] = f.processes;
 	await Promise.all([terminateArchiveProcess(runner), terminateArchiveProcess(child)]);
 	executorFault.exec(`CREATE TRIGGER fail_executor_archived BEFORE INSERT ON events WHEN NEW.kind = 'archived'
 		BEGIN SELECT RAISE(ABORT, 'executor archive publication unavailable'); END`);
-	await assert.rejects(worker.recoverOperations(), /executor archive publication unavailable/);
+	await assert.rejects(worker.recover(), /executor archive publication unavailable/);
 	assert.equal(f.receipt(archive).state, "archived");
 	assert.equal(f.store.getCheckoutReservation(sessionId), null);
 	assert.ok(f.executorStore.getSessionSnapshot(sessionId).snapshot.queue.archiveExit);
 	executorFault.exec("DROP TRIGGER fail_executor_archived");
-	const executorReleaseFault = new DatabaseSync(f.receiptPath);
+	const executorReleaseFault = new DatabaseSync(f.executorPath);
 	t.after(() => executorReleaseFault.close());
 	executorReleaseFault.exec(`CREATE TRIGGER fail_release_publication BEFORE INSERT ON events WHEN NEW.kind = 'archived'
 		BEGIN SELECT RAISE(ABORT, 'executor release publication unavailable'); END`);
-	await assert.rejects(f.adapter().recoverOperations(), /executor release publication unavailable/);
+	await assert.rejects(f.adapter().recover(), /executor release publication unavailable/);
 	assert.equal(f.receipt(archive).state, "archived");
 	assert.equal(f.store.getCheckoutReservation(sessionId), null);
 	executorReleaseFault.exec("DROP TRIGGER fail_release_publication");
 
-	const reopened = openRequestStore(f.receiptPath);
+	const reopened = openRequestStore(f.executorPath);
 	t.after(() => reopened.close());
 	const recovered = f.adapter({ executorStore: reopened });
-	await recovered.recoverOperations();
+	await recovered.recover();
 	const transitions = reopened.readEventsAfter({ sessionId, cursor: executorAnchor.cursor }).events
 		.filter(({ kind }) => kind === "archiving" || kind === "archived");
 	assert.deepEqual(transitions.map(({ kind }) => kind), ["archiving", "archived"]);
 	const terminal = reopened.getSessionSnapshot(sessionId);
 	assert.equal(terminal.snapshot.archive.state, "archived");
 	reopened.expireProgress({ now: 10_000, maxAgeMs: 1, maxPerSession: 1 });
-	await recovered.recoverOperations();
-	assert.equal((await recovered.archiveSession(archive)).state, "archived");
+	await recovered.recover();
+	assert.equal((await recovered.archive(archive)).state, "archived");
 	assert.deepEqual(reopened.getSessionSnapshot(sessionId), terminal);
 	assert.deepEqual(f.store.getCheckoutReservation(sessionId), null);
 });
@@ -1040,7 +1069,7 @@ test("A09: restart keeps the checkout until both retained processes exit and pre
 	const archive = archiveRequest(f);
 	f.start(prompt);
 	f.settle();
-	assert.equal((await worker.archiveSession(archive)).state, "archiving");
+	assert.equal((await worker.archive(archive)).state, "archiving");
 	assert.equal(readHost(f.root, sessionId).stopReason, "remote_archive");
 	assert.deepEqual(closed, [{ sessionId, requestId: archive.requestId, destination: "workspace_list" }]);
 	assert.throws(second.admit, { code: "workspace_busy" });
@@ -1050,16 +1079,16 @@ test("A09: restart keeps the checkout until both retained processes exit and pre
 		...current, state: "exited", runnerPid: null, runnerIdentity: null, childPid: null, childIdentity: null,
 	}));
 	const api = openRequestStore(f.ledgerPath);
-	const executor = openRequestStore(f.receiptPath);
+	const executor = openRequestStore(f.executorPath);
 	t.after(() => { api.close(); executor.close(); });
 	const restarted = f.adapter({ store: api, executorStore: executor, hooks });
-	await restarted.recoverOperations();
+	await restarted.recover();
 	assert.equal(f.receipt(archive).state, "archiving");
 	assert.equal(readDiagnosticSummary(f.root, sessionId).lastCode, "archive_shutdown_unverified");
 	assert.equal(restarted.listSessions()[0].state, "archiving");
 	assert.throws(second.admit, { code: "workspace_busy" });
 	await terminateArchiveProcess(child);
-	await restarted.recoverOperations();
+	await restarted.recover();
 	assert.equal(f.receipt(archive).state, "archived");
 	assert.equal(f.store.getCheckoutReservation(sessionId), null);
 	assert.deepEqual(restarted.listSessions(), []);
@@ -1069,17 +1098,52 @@ test("A09: restart keeps the checkout until both retained processes exit and pre
 	assert.equal(readFileSync(archived.sessionFile, "utf8"), '{"history":"preserved"}\n');
 	assert.equal(readFileSync(join(f.req.plan.worktreePath, "tracked.txt"), "utf8"), "base content\n");
 	assert.throws(f.request(sessionId).admit, { code: "reservation_conflict" });
-	assert.equal(second.admit().created, true);
-	assert.equal((await restarted.ensureReservedSession(second.input)).status, "ready");
+	assert.equal((await restarted.create(second.input)).state, "submitted");
+	assert.equal(f.receipts.receiptFor(second.input.requestId).phase, "ready");
 	const reservation = f.store.getCheckoutReservation(second.input.sessionId);
 	assert.notEqual(reservation.worktreePath, f.req.plan.worktreePath);
-	assert.deepEqual(await restarted.archiveSession(archive), f.receipt(archive));
-	await assert.rejects(restarted.archiveSession({ ...archive, discardQueued: true }), { status: 409, code: "request_conflict" });
-	await assert.rejects(restarted.archiveSession({ ...archive, generation: "g0" }), { status: 409, code: "stale_worker_generation" });
-	await assert.rejects(restarted.archiveSession({ ...archive, principalId: "other" }), { status: 409, code: "session_archived" });
+	assert.deepEqual(await restarted.archive(archive), f.receipt(archive));
+	await assert.rejects(restarted.archive({ ...archive, discardQueued: true }), { status: 409, code: "request_conflict" });
+	await assert.rejects(restarted.archive({ ...archive, generation: "g0" }), { status: 409, code: "stale_worker_generation" });
+	await assert.rejects(restarted.archive({ ...archive, principalId: "other" }), { status: 409, code: "session_archived" });
 	assert.deepEqual(f.store.getCheckoutReservation(second.input.sessionId), reservation);
 	assert.deepEqual(restarted.listSessions().map((session) => session.sessionId), [second.input.sessionId]);
 	assert.equal(closed.length, 1);
+});
+
+test("A02: HTTPS duplicate create hands off the original API reservation once", async (t) => {
+	const f = queueFixture(t);
+	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
+	const api = runRemoteApi({ root: f.root, registry: f.registry, workerId: "worker-a", tls,
+		store: f.store, executorStore: f.executorStore, receipts: f.receipts, service: f.service,
+		executor: f.adapter().executorAdapter });
+	t.after(() => api.close());
+	api.authorizer.grant({ certificateFingerprint: operator.fingerprint, principalId: "operator", workspaceIds: ["demo"] });
+	api.server.listen(0, "127.0.0.1");
+	await once(api.server, "listening");
+
+	const requestId = randomUUID();
+	async function create(prompt) {
+		const req = https.request({ host: "127.0.0.1", port: api.server.address().port, servername: "localhost",
+			path: "/v1/sessions", method: "POST", ca: tls.ca, cert: operator.cert, key: operator.key, agent: false,
+			headers: { "content-type": "application/json", "idempotency-key": requestId, "board-worker-generation": "g1" } });
+		req.end(JSON.stringify({ workspaceId: "demo", prompt }));
+		const [res] = await once(req, "response");
+		const chunks = [];
+		for await (const chunk of res) chunks.push(chunk);
+		return { status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
+	}
+	const first = await create("HTTPS create");
+	assert.equal(first.status, 202);
+	assert.equal(first.body.state, "submitted");
+	const original = f.store.getCheckoutReservation(first.body.sessionId);
+	assert.equal(original.requestId, requestId);
+	assert.equal(original.runId, first.body.runId);
+	assert.equal(f.launches[0].config.cwd, original.worktreePath);
+	assert.deepEqual(await create("HTTPS create"), first);
+	assert.equal((await create("conflicting prompt")).status, 409);
+	assert.equal(f.launches.length, 1);
+	assert.deepEqual(f.context.prompts.map(({ text }) => text), ["HTTPS create"]);
 });
 
 test("A05/A09: the HTTPS composition replays real archive and release from the executor log", { timeout: 8000 }, async (t) => {
@@ -1089,12 +1153,7 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	const admissionPaused = new Promise((resolve) => { archiveAdmitted = resolve; });
 	const resumeAdmission = new Promise((resolve) => { resumeArchive = resolve; });
 	t.after(resumeArchive);
-	const worker = await f.bootstrap(f.adapter({ hooks: { afterApiCommit(admitted) {
-		if (admitted.kind === "archive") {
-			archiveAdmitted();
-			return resumeAdmission;
-		}
-	} } }));
+	const worker = await f.bootstrap();
 	const { sessionId, prompt } = f.req.input;
 	const pty = readHost(f.root, sessionId);
 	const sockets = new Set();
@@ -1114,12 +1173,19 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	await once(hostServer, "listening");
 	f.start(prompt);
 	f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Done \x1b[32mnow\x1b[0m" }] } });
-	await worker.recoverOperations();
+	await worker.recover();
 
 	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
 	const options = { root: f.root, registry: f.registry, workerId: "worker-a", store: f.store, receipts: f.receipts, service: f.service, tls };
 	assert.throws(() => runRemoteApi(options), /existing executorStore/);
-	const api = runRemoteApi({ ...options, executor: worker.executorAdapter, executorStore: f.executorStore });
+	const api = runRemoteApi({ ...options, executor: worker.executorAdapter, executorStore: f.executorStore,
+		afterApiCommit(admitted) {
+			if (admitted.kind === "archive") {
+				archiveAdmitted();
+				return resumeAdmission;
+			}
+		},
+	});
 	t.after(() => api.close());
 	api.authorizer.grant({ certificateFingerprint: operator.fingerprint, principalId: "operator", workspaceIds: ["demo"] });
 	api.server.listen(0, "127.0.0.1");
@@ -1184,7 +1250,7 @@ test("A05/A09: the HTTPS composition replays real archive and release from the e
 	// Attaching while the initial run is active must work. Settle only once
 	// the terminal channel is open, so archive can pass its idle gate.
 	f.settle();
-	await worker.recoverOperations();
+	await worker.recover();
 	const closed = once(attached, "close");
 	const beforeArchive = hostConnections;
 	const requestId = randomUUID();

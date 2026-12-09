@@ -33,6 +33,7 @@ export function openRequestStore(dbPath) {
 			payload TEXT NOT NULL,
 			session_id TEXT,
 			run_id TEXT,
+			prepared_target TEXT,
 			state TEXT NOT NULL,
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL,
@@ -136,8 +137,8 @@ export function openRequestStore(dbPath) {
 		db.prepare(`
 			INSERT INTO operations(
 				generation, principal_id, request_id, fingerprint, kind, target,
-				payload, session_id, run_id, state, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				payload, session_id, run_id, prepared_target, state, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`).run(
 			input.generation,
 			input.principalId,
@@ -148,6 +149,7 @@ export function openRequestStore(dbPath) {
 			encodeJson(input.payload),
 			input.sessionId ?? null,
 			input.runId ?? null,
+			input.preparedTarget ? encodeJson(input.preparedTarget) : null,
 			state,
 			input.now,
 			input.now,
@@ -532,6 +534,7 @@ function operationReceipt(row) {
 		payload: decodeJson(row.payload),
 		sessionId: row.session_id,
 		runId: row.run_id,
+		...(row.prepared_target && { preparedTarget: decodeJson(row.prepared_target) }),
 		state: row.state,
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
