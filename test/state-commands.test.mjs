@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { validateCommand, decideStateTransition, commandRejectDiagnostic, DECIDED_REJECT_REASONS, STATE_COMMAND_KINDS, COMMAND_SOURCES, TRANSIENT_KINDS, PATCHABLE_FIELDS } from "../src/core/state-commands.mjs";
+import { validateCommand, decideStateTransition, commandRejectDiagnostic, isStaleForegroundProjection, DECIDED_REJECT_REASONS, STATE_COMMAND_KINDS, COMMAND_SOURCES, TRANSIENT_KINDS, PATCHABLE_FIELDS } from "../src/core/state-commands.mjs";
 
 const baseCmd = {
 	type: "state_command", commandId: "cmd-1", viewId: "v1", runId: "r1",
@@ -868,4 +868,77 @@ test("reconcile_finalize project mode derives the verdict from the materialized 
 	assert.equal(d.mutate.state.processState, "exited");
 	// No status to project from → nothing faithful to materialize.
 	assert.deepEqual(decideStateTransition(cmd, { ...liveState, currentRunId: "r1" }, null, 50), { action: "reject", reason: "stale_run" });
+});
+
+// -- issue #320: stale foreground projection guard --
+
+test("isStaleForegroundProjection: only a strictly older numeric pair is stale", () => {
+	assert.equal(isStaleForegroundProjection(99, 100), true);
+	assert.equal(isStaleForegroundProjection(100, 100), false);
+	assert.equal(isStaleForegroundProjection(101, 100), false);
+	// Missing / non-numeric stamps on either side keep the pre-guard semantics.
+	assert.equal(isStaleForegroundProjection(undefined, 100), false);
+	assert.equal(isStaleForegroundProjection("99", 100), false);
+	assert.equal(isStaleForegroundProjection(Number.NaN, 100), false);
+	assert.equal(isStaleForegroundProjection(Number.POSITIVE_INFINITY, 100), false);
+	assert.equal(isStaleForegroundProjection(99, undefined), false);
+	assert.equal(isStaleForegroundProjection(99, "100"), false);
+	assert.equal(isStaleForegroundProjection(99, null), false);
+});
+
+function foregroundBeat(updatedAt, overrides = {}) {
+	return {
+		...baseCmd, source: "service", kind: "sync_foreground",
+		payload: { projection: { semanticState: "working", processState: "alive", summary: "Running…", updatedAt, ...overrides } },
+	};
+}
+
+test("sync_foreground rejects a strictly older projection as stale_projection (issue #320)", () => {
+	const state = { ...liveState, foregroundStamp: 100 };
+	const d = decideStateTransition(foregroundBeat(99, { semanticState: "idle", processState: "exited" }), state, null, 50);
+	assert.deepEqual(d, { action: "reject", reason: "stale_projection" });
+	assert.equal(DECIDED_REJECT_REASONS.has("stale_projection"), true);
+	assert.equal(commandRejectDiagnostic("sync_foreground", "Foreground mirror", "stale_projection", "tail").level, "info");
+});
+
+test("sync_foreground applies an equal or newer stamp and records it (issue #320)", () => {
+	const equal = decideStateTransition(foregroundBeat(100), { ...liveState, foregroundStamp: 100 }, null, 50);
+	assert.equal(equal.action, "apply");
+	assert.equal(equal.mutate.state.foregroundStamp, undefined, "an unchanged stamp is not in the diff");
+	assert.equal(equal.mutate.state.currentRunId, null, "the forced-null run id still applies");
+
+	const newer = decideStateTransition(foregroundBeat(101, { semanticState: "idle", processState: "exited" }), { ...liveState, foregroundStamp: 100 }, null, 50);
+	assert.equal(newer.action, "apply");
+	assert.equal(newer.mutate.state.foregroundStamp, 101);
+	assert.equal(newer.mutate.state.semanticState, "idle");
+	assert.equal(newer.mutate.state.processState, "exited");
+});
+
+test("sync_foreground without stamps keeps the legacy apply semantics (issue #320)", () => {
+	// Legacy row (no foregroundStamp) + an old-looking stamp: applies and installs the stamp.
+	const legacy = decideStateTransition(foregroundBeat(5), { ...liveState, updatedAt: 5 }, null, 50);
+	assert.equal(legacy.action, "apply");
+	assert.equal(legacy.mutate.state.foregroundStamp, 5);
+	// Stamp-less projection on a guarded row: applies and preserves the recorded stamp.
+	const bare = { ...baseCmd, source: "service", kind: "sync_foreground", payload: { projection: { semanticState: "idle", processState: "exited" } } };
+	const d = decideStateTransition(bare, { ...liveState, foregroundStamp: 100 }, null, 50);
+	assert.equal(d.action, "apply");
+	assert.equal(d.mutate.state.semanticState, "idle");
+	assert.equal(d.mutate.state.foregroundStamp, undefined);
+});
+
+test("non-foreground writers never carry foregroundStamp in their patches (issue #320, spec I3/A5)", () => {
+	const guarded = { ...liveState, foregroundStamp: 500 };
+	const idleGuarded = { ...manualCompletedState, semanticState: "idle", autoState: { source: "model" }, foregroundStamp: 500 };
+	const cases = [
+		["auto_state_classified", baseCmd, { ...manualCompletedState, semanticState: "idle", autoState: { source: "heuristic" }, foregroundStamp: 500 }, null],
+		["patch_fields", { ...baseCmd, source: "service", kind: "patch_fields", payload: { state: { lastVisitedAt: 1 } } }, guarded, makeStatus()],
+		["mark_completed", { ...baseCmd, source: "dashboard-user", kind: "mark_completed", payload: {} }, idleGuarded, null],
+		["run_finalized", { ...baseCmd, source: "job-runner", kind: "run_finalized", payload: { exitCode: 0, endedAt: 100 } }, guarded, makeStatus()],
+	];
+	for (const [kind, cmd, state, status] of cases) {
+		const d = decideStateTransition(cmd, state, status, 100);
+		assert.equal(d.action, "apply", `${kind} must apply against the fixture`);
+		assert.equal(Object.hasOwn(d.mutate.state ?? {}, "foregroundStamp"), false, `${kind} must not patch foregroundStamp`);
+	}
 });

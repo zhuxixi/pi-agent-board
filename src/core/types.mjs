@@ -137,6 +137,7 @@ export const GROUP_LABELS = {
  * @property {CodeRefsSummary} [codeRefs] Compact issue/PR reference summary.
  * @property {AutoStateClassification|null} [autoState] Latest automatic terminal-state classification.
  * @property {number} [materializedRevision] Coordinator-stamped monotonic revision (issue #91). Absent on legacy rows until the View State Coordinator first materializes the view.
+ * @property {number} [foregroundStamp] Monotonic stamp of the last applied `sync_foreground` projection (issue #320). The coordinator rejects a strictly older projection as `stale_projection`; only `sync_foreground` writes it. Absent on rows no foreground mirror has touched since the guard shipped.
  */
 
 /**
