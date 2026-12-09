@@ -1,0 +1,14 @@
+[Unit]
+Description=Pi Agent Board API-to-executor Unix listener
+
+[Socket]
+ListenStream=/run/pi-agent-board-remote/executor.sock
+SocketUser=pi-board-api
+SocketGroup=pi-board-api
+SocketMode=0600
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
