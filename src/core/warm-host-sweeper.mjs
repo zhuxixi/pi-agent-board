@@ -35,7 +35,7 @@ export function isAgentBusy(row) {
  */
 export function canAutoDrain(row) {
 	const st = row.state?.semanticState;
-	return !isAgentBusy(row) && (st === "idle" || st === "completed");
+	return !row.meta?.remote && !isAgentBusy(row) && (st === "idle" || st === "completed");
 }
 
 /**
@@ -62,6 +62,7 @@ export function selectIdleHostsToEvict(rows, { now, maxWarm, ttlMs, graceMs = 0,
 	if (maxWarm === 0 && ttlMs === 0) return { ttlEvicted: [], excessEvicted: [] };
 	const idle = [];
 	for (const row of rows) {
+		if (row.meta.remote) continue;
 		if (keepViewId != null && row.meta.id === keepViewId) continue;
 		if (!row.hostAlive) continue;
 		if (isAgentBusy(row)) continue;

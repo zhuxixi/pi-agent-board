@@ -1,0 +1,10 @@
+{
+	"extensions": [
+		"/opt/pi-agent-board-remote/src/index.ts",
+		"-builtin:mcp",
+		"-builtin:codemode",
+		"-builtin:tool-search",
+		"-builtin:llama.cpp"
+	],
+	"defaultTools": ["read", "bash", "edit", "write"]
+}

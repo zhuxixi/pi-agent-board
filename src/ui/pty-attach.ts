@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
+import type { EventEmitter } from "node:events";
 import type { Component, KeybindingsManager, RgbColor, TUI, TerminalColorScheme, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { CURSOR_MARKER, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { resolveAttachDeleteKey } from "../core/attach-delete.mjs";
@@ -116,7 +117,8 @@ export interface AttachGeometryDiagnosticPatch {
 }
 
 export interface PtyAttachOptions {
-	socketPath: string;
+	socketPath?: string;
+	transportFactory?: () => EventEmitter & { write(data: string): unknown; destroy(): unknown; end?(): unknown };
 	screenLogPath?: string;
 	title: string;
 	/** Persisted winning PR/MR reference shown beside the session name. */
@@ -389,8 +391,18 @@ type AttachScreenOwnerTransition = {
 type MouseSelection = { anchor: MousePoint; focus: MousePoint; screenAnchor?: ScreenCell };
 type NormalizedSelection = { start: MousePoint; end: MousePoint };
 
+type AttachSocket = {
+	on(event: string, listener: (...args: any[]) => void): AttachSocket;
+	once(event: string, listener: (...args: any[]) => void): AttachSocket;
+	write(data: string): unknown;
+	destroy(): unknown;
+	end?(): unknown;
+	/** Present on the local net.Socket; remote transports emit already-decoded text frames. */
+	setEncoding?(encoding: "utf8"): AttachSocket;
+};
+
 export class PtyAttachComponent implements Component {
-	private socket: Socket | null = null;
+	private socket: AttachSocket | null = null;
 	private connected = false;
 	private closed = false;
 	private status = "connecting";
@@ -1213,19 +1225,26 @@ export class PtyAttachComponent implements Component {
 		// On Windows the control socket is a named pipe — it never exists as a
 		// filesystem entry, so existsSync can't gate the connect; a missing pipe
 		// surfaces as an error event on the socket and retries via scheduleReconnect.
-		if (process.platform !== "win32" && !existsSync(this.opts.socketPath)) {
+		if (!this.opts.transportFactory && !this.opts.socketPath) {
+			this.status = "host not reachable";
+			this.scheduleReconnect();
+			return;
+		}
+		if (!this.opts.transportFactory && process.platform !== "win32" && !existsSync(this.opts.socketPath!)) {
 			this.status = `starting host… ${Math.ceil((Date.now() - this.connectStartedAt) / 1000)}s`;
 			this.scheduleReconnect();
 			return;
 		}
-		const socket = createConnection(this.opts.socketPath);
+		const socket = (this.opts.transportFactory ? this.opts.transportFactory() : createConnection(this.opts.socketPath!)) as AttachSocket;
 		// Issue #321: decode with a stateful UTF-8 decoder so a read that ends inside
 		// a multibyte character (CJK text, the `…` in `Working…`) does not turn into
 		// U+FFFD cells. `chunk.toString("utf8")` per `data` event is stateless; it grew
 		// a 36×175 frame by one cell, wrapped its bottom row and tripped the #316
 		// overflow detector. Node's decoder carries the partial character across reads;
 		// this is the socket's only `data` consumer, and `write()` is unaffected.
-		socket.setEncoding("utf8");
+		// A remote transport has no `setEncoding`; it emits whole WebSocket text
+		// frames, each a complete UTF-8 sequence, so its decode stays per frame.
+		socket.setEncoding?.("utf8");
 		this.socket = socket;
 		// A partial protocol line left over from a failed socket would prefix the
 		// replacement connection's first line; start each socket with a clean buffer.
@@ -1282,14 +1301,19 @@ export class PtyAttachComponent implements Component {
 			if (!this.emptyResetPending) this.scheduleRender();
 			this.startAttachSettle();
 		});
-		socket.on("data", (text: string) => {
+		socket.on("data", (chunk: string | Buffer) => {
 			if (this.socket !== socket) return;
-			this.onSocketData(text);
+			this.onSocketData(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
 		});
-		socket.on("close", () => {
+		socket.on("close", (code?: number) => {
 			// A failed socket can close after a replacement connection has already
 			// succeeded. Never let that stale event clear the replacement state.
 			if (this.socket !== socket) return;
+			if (code === 4001 && !this.closed) {
+				this.close();
+				this.done({ action: "closed" });
+				return;
+			}
 			this.captureRecoveryView();
 			this.socket = null;
 			this.connected = false;
@@ -3612,7 +3636,7 @@ export class PtyAttachComponent implements Component {
 		// socket.end() preserves the ordering of the already-buffered restore and
 		// detach packets. destroy() would discard buffered writes under backpressure.
 		socket.once("close", () => this.clearGracefulSocketCloseTimer());
-		try { socket.end(); } catch { /* fallback timer below forces cleanup */ }
+		try { if (socket.end) socket.end(); else socket.destroy(); } catch { /* fallback timer below forces cleanup */ }
 		this.gracefulSocketCloseTimer = setTimeout(() => {
 			this.gracefulSocketCloseTimer = null;
 			try { socket.destroy(); } catch { /* best-effort teardown */ }
