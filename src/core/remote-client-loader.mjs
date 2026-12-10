@@ -31,6 +31,8 @@ const REMOTE_ATTACH_ERROR = "Remote attach transport unavailable; local mode rem
 export function createRemoteConfigLoader({ env = process.env, root = process.cwd(), importConfig = () => import("../remote/client-config.mjs") } = {}) {
 	/** @type {Promise<RemoteConfig>|null} */
 	let pending = null;
+	/** @type {Promise<void>|null} */
+	let closing = null;
 	return {
 		load() {
 			if (!env.AGENT_BOARD_REMOTE_URL) return Promise.resolve({ backend: null, error: null });
@@ -39,11 +41,15 @@ export function createRemoteConfigLoader({ env = process.env, root = process.cwd
 				.catch(() => ({ backend: null, error: REMOTE_CONFIG_ERROR }));
 			return pending;
 		},
-		async close() {
-			if (!pending) return;
-			const config = await pending.catch(() => null);
-			pending = null;
-			await config?.backend?.close?.();
+		close() {
+			if (!pending) return Promise.resolve();
+			// `pending` stays memoized for the loader's lifetime; the closure is
+			// memoized separately so repeated shutdown calls stay idempotent.
+			closing ??= (async () => {
+				const config = await pending.catch(() => null);
+				await config?.backend?.close?.();
+			})();
+			return closing;
 		},
 	};
 }

@@ -54,13 +54,21 @@ test("remote config loader degrades to local mode without leaking the import err
 
 test("remote config loader closes a loaded backend once", async () => {
 	let closes = 0;
+	let imports = 0;
+	const configured = { backend: { async close() { closes += 1; } }, error: null };
 	const loader = createRemoteConfigLoader({
 		env: { AGENT_BOARD_REMOTE_URL: "https://worker.example" },
-		importConfig: async () => ({ createConfiguredRemoteBackend: () => ({ backend: { async close() { closes += 1; } }, error: null }) }),
+		importConfig: async () => {
+			imports += 1;
+			return { createConfiguredRemoteBackend: () => configured };
+		},
 	});
-	await loader.load();
+	assert.equal(await loader.load(), configured);
 	await loader.close();
-	assert.equal(closes, 1);
+	assert.equal(await loader.load(), configured, "the memoized config survives close");
+	assert.equal(imports, 1, "close must not reset the lifetime memoization");
+	await loader.close();
+	assert.equal(closes, 1, "repeated close is idempotent");
 });
 
 test("remote attach builds its transport through the dynamically imported module", async () => {
