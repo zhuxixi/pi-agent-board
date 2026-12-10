@@ -23,6 +23,7 @@ import {
 	existingCwdCandidates,
 	modelRefAvailable,
 	nextCwdPickerState,
+	nextLaunchFieldIndex,
 	resolveDirectoryValue,
 	resolveLaunchContext,
 	supportedThinkingLevels,
@@ -674,11 +675,11 @@ export class DashboardComponent implements Component {
 			return;
 		}
 		if (matchesKey(data, Key.up)) {
-			launch.fieldIndex = launch.fieldIndex === 0 ? 4 : launch.fieldIndex - 1;
+			launch.fieldIndex = nextLaunchFieldIndex(launch.fieldIndex, -1, this.launchFieldCount());
 			return;
 		}
 		if (matchesKey(data, Key.down)) {
-			launch.fieldIndex = launch.fieldIndex === 5 ? 0 : launch.fieldIndex + 1;
+			launch.fieldIndex = nextLaunchFieldIndex(launch.fieldIndex, 1, this.launchFieldCount());
 			return;
 		}
 		if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
@@ -695,6 +696,11 @@ export class DashboardComponent implements Component {
 				this.openLaunchPicker(launch.fieldIndex === 1 ? "cwd" : "model", seeded);
 			}
 		}
+	}
+
+	private launchFieldCount(): number {
+		// Field 5 (workspace) is rendered only when a remote backend is present.
+		return this.deps.remoteBackend ? 6 : 5;
 	}
 
 	private handleLaunchPickerKey(data: string, launch: LaunchState): void {
