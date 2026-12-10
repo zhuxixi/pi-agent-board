@@ -15,7 +15,7 @@ import { createService, envInt } from "./runtime/service.mjs";
 import { attachWarmHostSweeper } from "./core/warm-host-sweeper.mjs";
 import { openDashboard, registerAgentBoardCommand } from "./commands/agent-board.js";
 import { registerBgCommand } from "./commands/bg.js";
-import { createConfiguredRemoteBackend } from "./remote/client-config.mjs";
+import { createRemoteConfigLoader } from "./core/remote-client-loader.mjs";
 
 const RUNNER_SCRIPT = fileURLToPath(new URL("../runner/job-runner.mjs", import.meta.url));
 const PTY_RUNNER_SCRIPT = fileURLToPath(new URL("../runner/pty-runner.mjs", import.meta.url));
@@ -45,12 +45,10 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 	const isRemoteWorkerChild = process.env.AGENT_BOARD_CHILD === "1" && process.env.AGENT_BOARD_REMOTE_WORKER === "1";
 	const hostedViewId = process.env.AGENT_BOARD_VIEW_ID ?? process.env.AGENT_VIEW_VIEW_ID;
 
-	const remoteConfig = createConfiguredRemoteBackend({ root });
-	const remoteBackend = remoteConfig.backend;
+	const remoteConfig = createRemoteConfigLoader({ root });
 	const commandOpts = {
 		root,
-		remoteBackend,
-		remoteConfigError: remoteConfig.error,
+		loadRemoteConfig: () => remoteConfig.load(),
 		runnerScript: RUNNER_SCRIPT,
 		titleRunnerScript: TITLE_RUNNER_SCRIPT,
 		autoStateRunnerScript: AUTO_STATE_RUNNER_SCRIPT,
@@ -255,7 +253,7 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		try {
-			remoteBackend?.close();
+			void remoteConfig.close();
 			hostedFrameWitness?.stop();
 			hostedRemoteControl?.close();
 		} catch {

@@ -14,10 +14,11 @@ import { createService } from "../runtime/service.mjs";
 import { planAttachPrelude, planAttachResolved } from "./attach-decision.mjs";
 import { screenLogPath } from "../core/paths.mjs";
 import { appendDiagnostic } from "../core/diagnostics.mjs";
+import { createRemoteAttachTransportFactory } from "../core/remote-client-loader.mjs";
 import { DashboardComponent, type DashboardResult } from "../ui/dashboard.ts";
 import { PtyAttachComponent, type PtyAttachResult } from "../ui/pty-attach.ts";
 import { attachPrLabel } from "../core/attach-pr-label.mjs";
-import { openAttachTransport } from "../remote/client-attach-transport.mjs";
+import type { openAttachTransport } from "../remote/client-attach-transport.mjs";
 
 const POLL_MS = 700;
 
@@ -29,11 +30,11 @@ export interface AgentBoardCommandOptions {
 	piCommand: string;
 	piArgsPrefix: string[];
 	getThinkingLevel: () => "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	remoteBackend?: RemoteAttachBackend | null;
-	remoteConfigError?: string | null;
+	loadRemoteConfig?: () => Promise<RemoteConfig>;
 }
 
 type RemoteAttachBackend = ReturnType<typeof import("../remote/client-backend.mjs").createRemoteBackend>;
+type RemoteConfig = { backend: RemoteAttachBackend | null; error: string | null };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -41,7 +42,9 @@ export function registerAgentBoardCommand(pi: ExtensionAPI, opts: AgentBoardComm
 	pi.registerCommand("agent-board", {
 		description: "Open the background agent-board dashboard",
 		handler: async (args, ctx) => {
-			if (opts.remoteConfigError) ctx.ui.notify(opts.remoteConfigError, "warning");
+			const remoteConfig = opts.loadRemoteConfig ? await opts.loadRemoteConfig() : { backend: null, error: null };
+			if (remoteConfig.error) ctx.ui.notify(remoteConfig.error, "warning");
+			const remoteBackend = remoteConfig.backend;
 			const attachMatch = /(?:^|\s)--attach\s+(\S+)/.exec(args);
 			const stopFirst = /(^|\s)--stop(\s|$)/.test(args);
 			const service = createService({
@@ -70,11 +73,11 @@ export function registerAgentBoardCommand(pi: ExtensionAPI, opts: AgentBoardComm
 
 			if (attachMatch) {
 				const outcome = await attach(ctx, service, opts.root, attachMatch[1], stopFirst);
-				if (outcome.action !== "switched") await dashboardAttachLoop(ctx, service, opts.root, attachMatch[1], opts.getThinkingLevel, opts.remoteBackend);
+				if (outcome.action !== "switched") await dashboardAttachLoop(ctx, service, opts.root, attachMatch[1], opts.getThinkingLevel, remoteBackend);
 				return;
 			}
 
-			await dashboardAttachLoop(ctx, service, opts.root, null, opts.getThinkingLevel, opts.remoteBackend);
+			await dashboardAttachLoop(ctx, service, opts.root, null, opts.getThinkingLevel, remoteBackend);
 		},
 	});
 }
@@ -155,7 +158,7 @@ export async function dashboardAttachLoop(
 	root: string,
 	initialSelectedId: string | null,
 	getThinkingLevel?: () => "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max",
-	remoteBackend?: AgentBoardCommandOptions["remoteBackend"],
+	remoteBackend?: RemoteAttachBackend | null,
 ): Promise<void> {
 	let selectedId = initialSelectedId;
 	let again = true;
@@ -198,7 +201,8 @@ async function attachRemote(ctx: ExtensionCommandContext, remoteBackend: RemoteA
 		}
 		const target = await remoteBackend.attachTarget(viewId);
 		const row = remoteBackend.rows().find((candidate) => candidate.meta.id === viewId);
-		const result = await openPtyAttach(ctx, service.root, viewId, row?.meta.name ?? viewId, "", "", () => openAttachTransport({ url: target.url, tls: remoteBackend.attachTls() }) as never);
+		const transportFactory = await createRemoteAttachTransportFactory({ url: target.url, tls: remoteBackend.attachTls() });
+		const result = await openPtyAttach(ctx, service.root, viewId, row?.meta.name ?? viewId, "", "", transportFactory as never);
 		if (result.action === "delete") {
 			const rows = [...service.rows(), ...remoteBackend.rows()] as Row[];
 			const ordered = groupRowsByFolder(rows, Date.now()).flatMap((group) => group.folders.flatMap((folder) => folder.rows.map(({ rowKey }) => rowKey)));
