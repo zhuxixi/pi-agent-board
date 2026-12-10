@@ -81,6 +81,9 @@ export const DECIDED_REJECT_REASONS = Object.freeze(new Set([
 	"unknown_kind",
 	"field_not_allowed",
 	"source_not_allowed",
+	// issue #320: a sync_foreground projection strictly older than the last one
+	// applied for the view (see isStaleForegroundProjection).
+	"stale_projection",
 ]));
 
 /**
@@ -100,6 +103,32 @@ export function commandRejectDiagnostic(code, label, reason, ambiguousTail) {
 	return decided
 		? { level: "info", code: `${code}_skipped`, message: `${label} skipped by the coordinator (${reason}); its decision is authoritative` }
 		: { level: "warn", code: `${code}_ambiguous`, message: `${label} outcome unknown (${reason}); if the command was journaled, coordinator replay will recover it; ${ambiguousTail}` };
+}
+
+/**
+ * Issue #320: whether a foreground projection is too old to apply.
+ *
+ * Foreground mirrors are fire-and-forget and every command pays its own
+ * ensure probe, so two beats can reach the coordinator in either order. The
+ * writer stamps each projection with a strictly increasing per-view number
+ * (`foregroundProjectionCache.nextStamp`) and `sync_foreground` records the
+ * applied stamp on `state.foregroundStamp`; a projection strictly older than
+ * that record must not overwrite the newer row.
+ *
+ * A missing or non-finite stamp on either side is never stale: legacy rows and
+ * stamp-less projections keep the pre-guard apply semantics (spec I4).
+ * Pure: numbers in, boolean out (spec I6).
+ * @param {unknown} incomingStamp `payload.projection.updatedAt`
+ * @param {unknown} lastForegroundStamp `currentState.foregroundStamp`
+ * @returns {boolean}
+ */
+export function isStaleForegroundProjection(incomingStamp, lastForegroundStamp) {
+	return isFiniteStamp(incomingStamp) && isFiniteStamp(lastForegroundStamp) && incomingStamp < lastForegroundStamp;
+}
+
+/** @param {unknown} value */
+function isFiniteStamp(value) {
+	return typeof value === "number" && Number.isFinite(value);
 }
 
 /**
@@ -612,9 +641,20 @@ export function decideStateTransition(command, currentState, currentStatus, now 
 		case "sync_foreground": {
 			// Foreground mirrors never own a background run: the projection is the
 			// caller's, but currentRunId stays null regardless of what it carries.
+			// Issue #320: two mirrors can reach the coordinator in either order
+			// (each command pays its own ensure probe), so honor the writer's
+			// monotonic stamp — a strictly older projection is a decided reject
+			// (journaled, no mutate), never an overwrite of the newer row.
+			const projection = command.payload.projection;
+			if (isStaleForegroundProjection(projection.updatedAt, currentState.foregroundStamp)) {
+				return reject("stale_projection");
+			}
 			const stateClone = cloneJson(currentState);
-			Object.assign(stateClone, command.payload.projection);
+			Object.assign(stateClone, projection);
 			stateClone.currentRunId = null;
+			// Only this kind writes the stamp (spec I3); stamp-less projections
+			// leave the recorded value untouched (spec I4).
+			if (isFiniteStamp(projection.updatedAt)) stateClone.foregroundStamp = projection.updatedAt;
 			return { action: "apply", reason: command.kind, mutate: { state: diffFields(currentState, stateClone) } };
 		}
 		case "plan_ready": {

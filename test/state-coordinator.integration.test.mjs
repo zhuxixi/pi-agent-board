@@ -1448,3 +1448,39 @@ test("#255 A5: a replaced endpoint steps the coordinator down and the replacemen
 	assert.equal(lost.details.state, "replaced");
 	assert.ok(existsSync(socketPath), "the replacement endpoint must survive the step-down");
 });
+
+test("issue #320 A3: the coordinator rejects a late older sync_foreground as stale_projection", async (t) => {
+	const root = freshRoot();
+	let child = null;
+	t.after(async () => {
+		if (child && isAlive(child.pid)) { child.kill("SIGTERM"); await waitForExit(child); }
+		rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+	createView(root, { id: "v1", name: "x", cwd: root });
+	writeState(root, legacyRowState("v1"));
+	child = startCoordinator(root);
+	await waitFor(() => existsSync(P.coordinatorEndpointPathFor(process.platform, root)));
+
+	const beat = (updatedAt, semanticState, processState) => ({
+		type: "state_command", viewId: "v1", source: "service", kind: "sync_foreground",
+		payload: { projection: { viewId: "v1", semanticState, processState, summary: "beat", updatedAt, currentRunId: null } },
+	});
+	// The terminal projection (newer stamp) lands first …
+	const terminal = await sendStateCommand(root, beat(2000, "idle", "exited"));
+	assert.equal(terminal.status, "applied");
+	const afterTerminal = readState(root, "v1");
+	assert.equal(afterTerminal.semanticState, "idle");
+	assert.equal(afterTerminal.foregroundStamp, 2000);
+	// … then the mid-turn projection that was delayed in flight.
+	const late = await sendStateCommand(root, { ...beat(1000, "working", "alive"), commandId: "late-320" });
+	assert.deepEqual(late, { status: "rejected", reason: "stale_projection", materializedRevision: terminal.materializedRevision });
+	const afterLate = readState(root, "v1");
+	assert.equal(afterLate.semanticState, "idle", "the late projection must not overwrite the terminal row");
+	assert.equal(afterLate.processState, "exited");
+	assert.equal(afterLate.foregroundStamp, 2000);
+	assert.equal(afterLate.materializedRevision, terminal.materializedRevision, "a decided reject does not bump the revision");
+	const record = readJournal(root).find((r) => r.command?.commandId === "late-320");
+	assert.equal(record?.result?.status, "rejected");
+	assert.equal(record?.result?.reason, "stale_projection");
+	assert.equal(record?.mutate, undefined, "a rejection journals no patch");
+});

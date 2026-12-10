@@ -10,6 +10,7 @@ import { isManualVerdict } from "../src/core/auto-state.mjs";
 import { foregroundPreviewCache } from "../src/core/foreground-preview-cache.mjs";
 import { foregroundProjectionCache } from "../src/core/foreground-projection-cache.mjs";
 import { readCodeRefs } from "../src/core/code-refs-store.mjs";
+import { sendStateCommand } from "../src/core/coordinator-client.mjs";
 import { diagnoseNodePtyFailure } from "../src/core/pty-support.mjs";
 import { readJournal } from "../src/core/coordinator-journal.mjs";
 import * as P from "../src/core/paths.mjs";
@@ -2833,6 +2834,154 @@ test("a fast-failing compaction cannot strand an idle row in working (issue #297
 		assert.equal(settled.processState, "exited");
 	} finally {
 		setEnv("AGENT_BOARD_COORDINATOR", prevCoordinator);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a foreground beat is stamped above the persisted foregroundStamp (issue #320, spec A6)", async () => {
+	const root = freshRoot();
+	const realNow = Date.now;
+	// A stamp persisted by an earlier process (or before a clock rollback) that
+	// sits ABOVE the current wall clock: the next beat must still exceed it.
+	const persisted = 1_700_000_000_000;
+	Date.now = () => persisted - 60_000;
+	try {
+		createView(root, { id: "v1", name: "a", cwd: "/r" });
+		const seeded = readState(root, "v1");
+		seeded.foregroundStamp = persisted;
+		writeState(root, seeded);
+		const sent = [];
+		const svc = service(root, { sendStateCommand: async (_root, cmd) => { sent.push(cmd); return { status: "applied", reason: cmd.kind }; } });
+		await svc.syncHostedEvent("v1", { type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "ls" } });
+		const beats = await waitFor(() => {
+			const found = sent.filter((c) => c.kind === "sync_foreground");
+			return found.length >= 1 ? found : null;
+		});
+		assert.ok(beats, "the tool event produced a sync_foreground beat");
+		const stamp = beats[0].payload.projection.updatedAt;
+		assert.ok(stamp > persisted, `stamp ${stamp} must exceed the persisted floor ${persisted}`);
+	} finally {
+		Date.now = realNow;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a legacy row's updatedAt floors the next stamp when no foregroundStamp exists (issue #320, spec §3.1)", async () => {
+	const root = freshRoot();
+	const realNow = Date.now;
+	// A row written before the guard exists: it carries only the last projection
+	// stamp (updatedAt), which sits above the current wall clock. That is the best
+	// available high-water mark, so the next beat must still exceed it.
+	const persisted = 1_700_000_000_000;
+	Date.now = () => persisted - 60_000;
+	try {
+		createView(root, { id: "v1", name: "a", cwd: "/r" });
+		const seeded = readState(root, "v1");
+		seeded.updatedAt = persisted;
+		delete seeded.foregroundStamp;
+		writeState(root, seeded);
+		const sent = [];
+		const svc = service(root, { sendStateCommand: async (_root, cmd) => { sent.push(cmd); return { status: "applied", reason: cmd.kind }; } });
+		await svc.syncHostedEvent("v1", { type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "ls" } });
+		const beats = await waitFor(() => {
+			const found = sent.filter((c) => c.kind === "sync_foreground");
+			return found.length >= 1 ? found : null;
+		});
+		assert.ok(beats, "the tool event produced a sync_foreground beat");
+		const stamp = beats[0].payload.projection.updatedAt;
+		assert.ok(stamp > persisted, `stamp ${stamp} must exceed the legacy updatedAt floor ${persisted}`);
+	} finally {
+		Date.now = realNow;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("issue #320 A2: a late mid-turn projection cannot clobber the agent_end row or its classification", async () => {
+	const root = freshRoot();
+	const { coord, restore } = await startTrackedCoordinator(root);
+	try {
+		const meta = createView(root, { id: "v1", name: "a", cwd: "/r" });
+		const text = "All done with the long task.";
+		// Arrival inversion only: the mid-turn message_end beat is held back past
+		// agent_end's awaited terminal write, exactly like a slower ensure probe.
+		const results = [];
+		const delayed = service(root, {
+			sendStateCommand: async (targetRoot, cmd) => {
+				const projection = cmd.kind === "sync_foreground" ? cmd.payload?.projection : null;
+				const midTurn = projection?.semanticState === "working" && projection.latestAssistantPreview === text;
+				if (midTurn) await new Promise((resolve) => setTimeout(resolve, 150));
+				const result = await sendStateCommand(targetRoot, cmd);
+				results.push({ kind: cmd.kind, midTurn, result });
+				return result;
+			},
+		});
+		await delayed.syncForegroundEvent(meta.sessionFile, { type: "agent_start" });
+		await delayed.syncForegroundEvent(meta.sessionFile, {
+			type: "message_end",
+			message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+		});
+		await delayed.syncForegroundEvent(meta.sessionFile, { type: "agent_end" });
+
+		const late = await waitFor(() => results.find((r) => r.midTurn) ?? null, 3000);
+		assert.ok(late, "the delayed mid-turn beat was dispatched");
+		assert.equal(late.result.status, "rejected");
+		assert.equal(late.result.reason, "stale_projection");
+		// Let the remaining fire-and-forget beats settle before reading the row.
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		const final = readState(root, "v1");
+		assert.equal(final.semanticState, "idle");
+		assert.equal(final.processState, "exited");
+		assert.equal(final.latestAssistantPreview, text);
+		assert.ok(final.autoState && final.autoState.semanticState === "idle", "the agent_end classification survives the late beat");
+		assert.equal(final.foregroundStamp > 0, true);
+		assert.equal(
+			readDiagnostics(root, "v1").some((d) => d.code === "state_command_not_applied" && d.details?.reason === "stale_projection"),
+			true,
+			"sendLifecycleCommand records the decided reject as a warn (spec §3.2)",
+		);
+	} finally {
+		await coord.kill();
+		restore();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("issue #320 A4: a normal foreground turn through the real coordinator lands its newest beat", async () => {
+	const root = freshRoot();
+	const { coord, restore } = await startTrackedCoordinator(root);
+	try {
+		const meta = createView(root, { id: "v1", name: "a", cwd: "/r" });
+		const text = "A normal turn ends here.";
+		const beats = [];
+		const svc = service(root, {
+			sendStateCommand: async (targetRoot, cmd) => {
+				const result = await sendStateCommand(targetRoot, cmd);
+				if (cmd.kind === "sync_foreground") beats.push({ stamp: cmd.payload.projection.updatedAt, result });
+				return result;
+			},
+		});
+		await svc.syncForegroundEvent(meta.sessionFile, { type: "agent_start" });
+		await svc.syncForegroundEvent(meta.sessionFile, {
+			type: "message_end",
+			message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+		});
+		await svc.syncForegroundEvent(meta.sessionFile, { type: "agent_end" });
+		await new Promise((resolve) => setTimeout(resolve, 200));
+
+		const final = readState(root, "v1");
+		assert.equal(final.semanticState, "idle");
+		assert.equal(final.processState, "exited");
+		assert.equal(final.latestAssistantPreview, text);
+		assert.ok(final.autoState && final.autoState.semanticState === "idle", "the turn's classification is materialized");
+		assert.ok(beats.length >= 3, `expected agent_start, message_end and agent_end beats, got ${beats.length}`);
+		const maxStamp = Math.max(...beats.map((b) => b.stamp));
+		for (const b of beats.filter((x) => x.stamp === maxStamp)) {
+			assert.equal(b.result.status, "applied", "the newest beat must never be rejected");
+		}
+		assert.equal(final.foregroundStamp, maxStamp, "the row records the newest applied stamp");
+	} finally {
+		await coord.kill();
+		restore();
 		rmSync(root, { recursive: true, force: true });
 	}
 });

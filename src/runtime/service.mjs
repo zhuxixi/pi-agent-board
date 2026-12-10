@@ -1017,8 +1017,17 @@ export function createService(opts) {
 	async function writeForegroundState(row, status, opts = {}) {
 		// Issue #225: a strictly increasing stamp lets the next disk rebuild tell a stale
 		// snapshot from this write, even when both land in the same millisecond.
-		const stamp = foregroundProjectionCache.nextStamp(row.meta.id);
-		const projected = projectViewState(status, stamp, readState(root, row.meta.id) ?? row.state ?? null);
+		// Issue #320: read the previous state FIRST and floor the stamp on the last
+		// stamp the coordinator applied — after a restart or a clock rollback the
+		// in-process counter is empty, and a stamp below the recorded one would be
+		// rejected as stale_projection forever.
+		const previous = readState(root, row.meta.id) ?? row.state ?? null;
+		// Spec §3.1: floor on the recorded foreground stamp; a legacy row that
+		// predates the guard has none, so fall back to its last projection stamp
+		// (updatedAt) — still a high-water mark the next beat must exceed.
+		const floor = [previous?.foregroundStamp, previous?.updatedAt].find((v) => typeof v === "number" && Number.isFinite(v)) ?? 0;
+		const stamp = foregroundProjectionCache.nextStamp(row.meta.id, floor);
+		const projected = projectViewState(status, stamp, previous);
 		foregroundProjectionCache.remember(row.meta.id, status, stamp);
 		// Foreground turns are driven by the interactive Pi process, not a detached
 		// runner, so keep currentRunId null. This prevents reconcile()/stop() from
