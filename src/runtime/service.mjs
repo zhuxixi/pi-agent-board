@@ -46,6 +46,7 @@ import {
 	readHostPid,
 	writeHostPid,
 	readLaunchPrefs,
+	readMeta,
 	readPid,
 	readState,
 	readStatus,
@@ -1347,7 +1348,7 @@ export function createService(opts) {
 	 * @returns {Promise<{ ok: boolean, recovered?: boolean, instanceId?: string, socketPath?: string|null, error?: string }>}
 	 */
 	async function recoverHost(viewId, expectedInstanceId, sessionFile = loadRow(root, viewId)?.meta.sessionFile ?? null) {
-		if (loadRow(root, viewId)?.meta.remote) return { ok: false, error: "Remote session is owned by its executor" };
+		if (readMeta(root, viewId)?.remote) return { ok: false, error: "Remote session is owned by its executor" };
 		const ended = hostRoleEnded;
 		const probeMemo = new Map();
 		// Token reads are memoized separately from probes: probe values are objects,
