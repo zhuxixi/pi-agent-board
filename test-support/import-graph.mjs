@@ -25,8 +25,14 @@ function scriptKind(file) {
 	return ts.ScriptKind.JS;
 }
 
+/** Non-empty and every binding is type-only: `import { type A }` is erased,
+ *  while an empty `import {}` still evaluates the target module. */
+function hasOnlyTypeBindings(bindings) {
+	return bindings.length > 0 && bindings.every((binding) => binding.isTypeOnly);
+}
+
 function isTypeOnlyNamedBindings(named) {
-	return ts.isNamedImports(named) && named.elements.every((element) => element.isTypeOnly);
+	return ts.isNamedImports(named) && hasOnlyTypeBindings(named.elements);
 }
 
 /** @returns {string[]} module specifiers evaluated when the file loads */
@@ -43,7 +49,7 @@ function runtimeSpecifiers(file, source) {
 		}
 		if (ts.isExportDeclaration(statement) && statement.moduleSpecifier) {
 			if (statement.isTypeOnly) continue;
-			if (statement.exportClause && ts.isNamedExports(statement.exportClause) && statement.exportClause.elements.every((element) => element.isTypeOnly)) continue;
+			if (statement.exportClause && ts.isNamedExports(statement.exportClause) && hasOnlyTypeBindings(statement.exportClause.elements)) continue;
 			specifiers.push(statement.moduleSpecifier.text);
 		}
 	}

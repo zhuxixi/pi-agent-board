@@ -15,21 +15,29 @@ test("the walker resolves .js to the .ts sibling, ignores type-only imports and 
 	writeFileSync(join(dir, "entry.ts"), [
 		'import type { Kind } from "./kind.js";',
 		'import { value } from "./lib.js";',
+		'import {} from "./empty-import.js";',
 		'import "some-package";',
 		'import "node:fs";',
 		'export type { Kind as KindAgain } from "./kind.js";',
 		'export * from "./lib.js";',
+		'export {} from "./empty-export.js";',
 		'void import("./dynamic.js");',
 		"void value;",
 		"",
 	].join("\n"));
 	writeFileSync(join(dir, "lib.ts"), "export const value = 1;\n");
 	writeFileSync(join(dir, "kind.ts"), "export type Kind = string;\n");
+	writeFileSync(join(dir, "empty-import.ts"), "export {};\n");
+	writeFileSync(join(dir, "empty-export.ts"), "export {};\n");
 	writeFileSync(join(dir, "dynamic.ts"), "export const dynamic = 1;\n");
 
 	const graph = collectStaticImportGraph(join(dir, "entry.ts"));
 
-	assert.deepEqual(graph.files.sort(), [join(dir, "entry.ts"), join(dir, "lib.ts")].sort(), "type-only and dynamic targets are not reached");
+	assert.deepEqual(
+		graph.files.sort(),
+		[join(dir, "entry.ts"), join(dir, "lib.ts"), join(dir, "empty-import.ts"), join(dir, "empty-export.ts")].sort(),
+		"type-only and dynamic targets are not reached; empty import/export clauses are runtime dependencies",
+	);
 	assert.deepEqual(graph.bareSpecifiers, ["some-package"], "bare package specifiers are reported; node: builtins are not");
 });
 
