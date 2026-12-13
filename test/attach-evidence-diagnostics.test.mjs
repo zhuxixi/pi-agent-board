@@ -88,8 +88,10 @@ function collectFrom(dir, overrides) {
 	return {
 		childEventsPath: join(dir, "child-events.jsonl"),
 		runnerScreenLogPath: join(dir, "screen.log"),
+		hostJsonPath: join(dir, "host.json"),
 		transport: { txLines: [], rxLines: [] },
 		observer: null,
+		policy: null,
 		seedFrameMatches: () => false,
 		seedLiteralLine: SEED_LINE,
 		...overrides,
@@ -349,8 +351,13 @@ test("A2: the D2 summary counts correlated F0 writes/flushes, UI-socket traffic 
 		status: "collected",
 		child: { readStatus: "ok", sawStart: true, sawF0Write: true, sawF0Flushed: true },
 		runner: { readStatus: "ok", bytes: 58, sawSeedLine: true },
-		transport: { status: "collected", uiSockets: 1, hello: 1, snapshotBegin: 1, snapshotEnd: 1, output: 2, viewProof: 0 },
+		transport: { status: "collected", uiSockets: 1, hello: 1, snapshotBegin: 1, snapshotEnd: 1, output: 2, viewProof: 0, snapshotFrame: 0, snapshotEmpty: true, snapshotHadSeed: false, outputHadSeed: false },
 		observer: { status: "collected", renderRequests: 2, observerWrites: 3, frameObservations: 2, seedMatchedFrames: 1 },
+		host: { readStatus: "missing", state: null, frameWitnessEnabled: null },
+		policy: {
+			status: "unavailable", events: 0, settled: false, readyReason: null, waitExpiredBudget: false, waitExpiredCap: false,
+			notReadyReason: null, publishabilityState: null, deadlineState: null, proofStatus: null, committedViewSource: null, committedContentKind: null,
+		},
 	});
 });
 
@@ -408,6 +415,9 @@ test("A2: no UI socket is unavailable, a silent UI socket is collected with zero
 		{ uiSockets: 1, hello: 0, snapshotBegin: 0, snapshotEnd: 0, output: 0, viewProof: 0 },
 		"zero counts on a KNOWN UI socket are observations, not the unavailable state",
 	);
+	const snapshotFacts = (transport) => ({ snapshotFrame: transport.snapshotFrame, snapshotEmpty: transport.snapshotEmpty, snapshotHadSeed: transport.snapshotHadSeed, outputHadSeed: transport.outputHadSeed });
+	assert.deepEqual(snapshotFacts(silent.transport), { snapshotFrame: 0, snapshotEmpty: false, snapshotHadSeed: false, outputHadSeed: false }, "a silent UI socket reports zero snapshot facts");
+	assert.deepEqual(snapshotFacts(unavailable.transport), { snapshotFrame: 0, snapshotEmpty: false, snapshotHadSeed: false, outputHadSeed: false }, "the unavailable transport carries the fixed zero/false facts");
 });
 
 test("A2: missing, unreadable and non-regular inputs are explicit read states", async (t) => {
@@ -572,6 +582,176 @@ test("A2: the D2 diagnostic cap appends small snapshots and swaps in a fixed sta
 	const fixed = capped.match(/f0TimeoutEvidence=(\{"status":"unavailable","reason":"[^"]*"\})/);
 	assert.notEqual(fixed, null, `a fixed status record replaces the oversize snapshot: ${capped}`);
 	assert.ok(Buffer.byteLength(fixed[1], "utf8") <= 2048);
+});
+
+// ---------------------------------------------------------------------------
+// A2 (round 2): snapshot content, host witness state and policy facts
+// ---------------------------------------------------------------------------
+
+test("A2: the D2 summary reports whether the delivered snapshot and the live output carried the seed", async () => {
+	const s = await scenarioSeam("summarizeD2SeedTimeout");
+	const summarize = (rxLines) =>
+		s.summarizeD2SeedTimeout({
+			childEvents: { readStatus: "ok", content: "" },
+			runnerScreenLog: { readStatus: "ok", content: "", bytes: 0 },
+			transport: {
+				txLines: [
+					{ at: 1, socketId: 1, msg: { type: "hello", clientId: "ui-s20b" } },
+					{ at: 2, socketId: 2, msg: { type: "hello", clientId: "frame-reporter" } },
+				],
+				rxLines,
+			},
+			observer: null,
+			seedFrameMatches: () => false,
+			seedLiteralLine: SEED_LINE,
+		});
+	const facts = (transport) => ({ snapshotFrame: transport.snapshotFrame, snapshotEmpty: transport.snapshotEmpty, snapshotHadSeed: transport.snapshotHadSeed, outputHadSeed: transport.outputHadSeed });
+	// The 12-08 CI shape: an empty baseline, then the seed arrives as live output.
+	const emptyBaseline = summarize([
+		{ at: 3, socketId: 1, msg: { type: "snapshot_begin", empty: true } },
+		{ at: 4, socketId: 1, msg: { type: "snapshot_end", nextSeq: 1 } },
+		{ at: 5, socketId: 1, msg: { type: "output", data: `\u001b[1;1H${SEED_LINE}\u001b[K\r\n` } },
+		// Only UI-socket traffic counts: a frame on the reporter socket is ignored.
+		{ at: 6, socketId: 2, msg: { type: "snapshot_frame", data: SEED_LINE } },
+	]);
+	assert.deepEqual(facts(emptyBaseline.transport), { snapshotFrame: 0, snapshotEmpty: true, snapshotHadSeed: false, outputHadSeed: true }, "an empty baseline with the seed only in the live stream is told apart from a snapshot that carried it");
+	// A snapshot that already held the seed.
+	const seededSnapshot = summarize([
+		{ at: 3, socketId: 1, msg: { type: "snapshot_begin", snapshotSeq: 4, rows: 24 } },
+		{ at: 4, socketId: 1, msg: { type: "snapshot_frame", data: `\u001b[1;1H${SEED_LINE}\u001b[K` } },
+		{ at: 5, socketId: 1, msg: { type: "snapshot_end", nextSeq: 5 } },
+	]);
+	assert.deepEqual(facts(seededSnapshot.transport), { snapshotFrame: 1, snapshotEmpty: false, snapshotHadSeed: true, outputHadSeed: false });
+	// A frame without the seed never claims it.
+	const seedless = summarize([
+		{ at: 3, socketId: 1, msg: { type: "snapshot_begin", snapshotSeq: 4, rows: 24 } },
+		{ at: 4, socketId: 1, msg: { type: "snapshot_frame", data: "fake pi boot" } },
+		{ at: 5, socketId: 1, msg: { type: "snapshot_end", nextSeq: 5 } },
+	]);
+	assert.deepEqual(facts(seedless.transport), { snapshotFrame: 1, snapshotEmpty: false, snapshotHadSeed: false, outputHadSeed: false });
+});
+
+test("A2: host.json read states and the witness flag come from the bounded reader", async (t) => {
+	const s = await scenarioSeam("collectD2SeedTimeoutEvidence");
+	const dir = evidenceDir(t);
+	const missing = s.collectD2SeedTimeoutEvidence(collectFrom(dir));
+	assert.deepEqual(missing.host, { readStatus: "missing", state: null, frameWitnessEnabled: null }, "no host.json is an explicit state, never a crash");
+
+	const hostJsonPath = join(dir, "host.json");
+	writeFileSync(hostJsonPath, JSON.stringify({ state: "alive", frameWitness: { enabled: false } }));
+	assert.deepEqual(s.collectD2SeedTimeoutEvidence(collectFrom(dir, { hostJsonPath })).host, { readStatus: "ok", state: "alive", frameWitnessEnabled: false }, "the #324 fingerprint (witness disabled on a live host) is reported");
+	writeFileSync(hostJsonPath, JSON.stringify({ state: "exited", frameWitness: { enabled: true }, extra: "ignored" }));
+	assert.deepEqual(s.collectD2SeedTimeoutEvidence(collectFrom(dir, { hostJsonPath })).host, { readStatus: "ok", state: "exited", frameWitnessEnabled: true });
+
+	writeFileSync(hostJsonPath, JSON.stringify({ state: "alive" }));
+	assert.deepEqual(s.collectD2SeedTimeoutEvidence(collectFrom(dir, { hostJsonPath })).host, { readStatus: "ok", state: "alive", frameWitnessEnabled: null }, "an absent frameWitness summary is null, not false");
+
+	writeFileSync(hostJsonPath, "{not json");
+	const malformed = s.collectD2SeedTimeoutEvidence(collectFrom(dir, { hostJsonPath })).host;
+	assert.deepEqual([malformed.state, malformed.frameWitnessEnabled], [null, null], "a malformed host.json yields no facts");
+
+	// ENOTDIR: the path traverses an ordinary file as a directory component.
+	const unreadable = s.collectD2SeedTimeoutEvidence(collectFrom(dir, { hostJsonPath: join(hostJsonPath, "host.json") })).host;
+	assert.equal(unreadable.readStatus, "unreadable");
+	assert.deepEqual([unreadable.state, unreadable.frameWitnessEnabled], [null, null]);
+});
+
+test("A2: policy facts come from the component's onDiagnostic channel, never from private fields", async () => {
+	const s = await scenarioSeam("summarizeD2SeedTimeout");
+	const base = {
+		childEvents: { readStatus: "ok", content: "" },
+		runnerScreenLog: { readStatus: "ok", content: "", bytes: 0 },
+		transport: { txLines: [], rxLines: [] },
+		observer: null,
+		seedFrameMatches: () => false,
+		seedLiteralLine: SEED_LINE,
+	};
+	const unavailable = s.summarizeD2SeedTimeout({ ...base, policy: null }).policy;
+	assert.equal(unavailable.status, "unavailable", "no diagnostic channel is an explicit state");
+	assert.deepEqual([unavailable.events, unavailable.settled, unavailable.readyReason], [0, false, null]);
+	// Through the I/O boundary: the collector must hand the channel to the pure
+	// summary unchanged (missing evidence files never shadow the policy facts).
+	const collected = s.collectD2SeedTimeoutEvidence({
+		childEventsPath: "/nonexistent-s315/child-events.jsonl",
+		runnerScreenLogPath: "/nonexistent-s315/screen.log",
+		hostJsonPath: "/nonexistent-s315/host.json",
+		transport: { txLines: [], rxLines: [] },
+		observer: null,
+		policy: [{ code: "attach_settle_ready", details: { readyReason: "complete", notReadyReason: null, publishabilityState: "ready", deadlineState: "pending", proofStatus: "covered", committedView: { source: "runner-snapshot", contentKind: "complete" } } }],
+		seedFrameMatches: () => false,
+		seedLiteralLine: SEED_LINE,
+	}).policy;
+	assert.deepEqual(collected, {
+		status: "collected", events: 1, settled: true, readyReason: "complete", waitExpiredBudget: false, waitExpiredCap: false,
+		notReadyReason: null, publishabilityState: "ready", deadlineState: "pending", proofStatus: "covered",
+		committedViewSource: "runner-snapshot", committedContentKind: "complete",
+	}, "the I/O boundary hands the diagnostic channel through to the pure summary");
+
+	const waited = s.summarizeD2SeedTimeout({
+		...base,
+		policy: [
+			{ source: "attach", level: "info", code: "hydrate_overflow", details: { baseY: 0 } },
+			{ source: "attach", level: "info", code: "attach_wait_expired", message: "attach wait expired at budget deadline", details: { phase: "budget", notReadyReason: "legacy-deadlines-without-reporter", publishabilityState: "wait", deadlineState: "pending", witnessLatched: false, budgetElapsed: true, proofStatus: "none", committedView: null } },
+		],
+	}).policy;
+	assert.deepEqual(waited, {
+		status: "collected", events: 2, settled: false, readyReason: null, waitExpiredBudget: true, waitExpiredCap: false,
+		notReadyReason: "legacy-deadlines-without-reporter", publishabilityState: "wait", deadlineState: "pending", proofStatus: "none",
+		committedViewSource: null, committedContentKind: null,
+	}, "a waiting attach keeps its last wait facts; an unrelated patch is counted but not read");
+
+	const settled = s.summarizeD2SeedTimeout({
+		...base,
+		policy: [
+			{ code: "attach_wait_expired", details: { phase: "budget", notReadyReason: "stale", proofStatus: "invalid" } },
+			{ code: "attach_wait_expired", details: { phase: "cap", notReadyReason: "stale", proofStatus: "invalid" } },
+			{ code: "attach_settle_ready", details: { readyReason: "committed-degraded", notReadyReason: "stale-reason-kept", publishabilityState: "ready", deadlineState: "expired", proofStatus: "invalid", proofStickyInvalid: true, committedView: { generation: 3, geometryRevision: 0, source: "runner-snapshot", sourceCols: 80, sourceRows: 24, contentKind: "complete" } } },
+			"not an object",
+		],
+	}).policy;
+	assert.deepEqual(settled, {
+		status: "collected", events: 4, settled: true, readyReason: "committed-degraded", waitExpiredBudget: true, waitExpiredCap: true,
+		notReadyReason: "stale-reason-kept", publishabilityState: "ready", deadlineState: "expired", proofStatus: "invalid",
+		committedViewSource: "runner-snapshot", committedContentKind: "complete",
+	}, "both expired phases and the settle outcome are retained from the component's own records");
+
+	const garbage = s.summarizeD2SeedTimeout({ ...base, policy: [{ code: "attach_settle_ready", details: { readyReason: 7, notReadyReason: { nested: true }, committedView: "nope" } }] }).policy;
+	assert.deepEqual(
+		{ readyReason: garbage.readyReason, notReadyReason: garbage.notReadyReason, committedViewSource: garbage.committedViewSource },
+		{ readyReason: null, notReadyReason: null, committedViewSource: null },
+		"only string facts are retained; nested or non-string values never leak into the snapshot",
+	);
+});
+
+test("A2: a full round-2 snapshot stays under the 2 KiB diagnostic cap and is appended verbatim", async () => {
+	const diag = await diagnostics("describeD2Failure");
+	const snapshot = {
+		status: "collected",
+		child: { readStatus: "ok", sawStart: true, sawF0Write: true, sawF0Flushed: true },
+		runner: { readStatus: "ok", bytes: 522, sawSeedLine: true },
+		transport: { status: "collected", uiSockets: 1, hello: 2, snapshotBegin: 1, snapshotEnd: 1, output: 1, viewProof: 0, snapshotFrame: 0, snapshotEmpty: true, snapshotHadSeed: false, outputHadSeed: true },
+		observer: { status: "collected", renderRequests: 12, observerWrites: 11, frameObservations: 8, seedMatchedFrames: 0 },
+		host: { readStatus: "ok", state: "alive", frameWitnessEnabled: true },
+		policy: { status: "collected", events: 3, settled: true, readyReason: "committed-degraded", waitExpiredBudget: true, waitExpiredCap: true, notReadyReason: "legacy-deadlines-without-reporter", publishabilityState: "ready", deadlineState: "expired", proofStatus: "none", committedViewSource: "runner-snapshot", committedContentKind: "complete" },
+	};
+	const encoded = JSON.stringify(snapshot);
+	assert.ok(Buffer.byteLength(encoded, "utf8") <= 2048, `the full round-2 shape must fit the cap (${Buffer.byteLength(encoded, "utf8")} bytes)`);
+	const message = diag.describeD2Failure(delayedBResult({ parsed: { trials: [{ iterationsRun: 1, iterations: [{ iteration: 1, f0TimeoutEvidence: snapshot }] }] } }));
+	assert.ok(message.includes(`f0TimeoutEvidence=${encoded}`), "the extended snapshot is appended verbatim, not swapped for the fixed record");
+});
+
+test("A3: runDSingle feeds host.json and the component diagnostics into the evidence collection", () => {
+	const body = topLevelFunctionBody(read(TWENTY_B_SCENARIO), "async function runDSingle");
+	const collectAt = body.indexOf("collectD2SeedTimeoutEvidence({");
+	assert.notEqual(collectAt, -1, "runDSingle collects through the shared collector");
+	const call = body.slice(collectAt, collectAt + 1500);
+	assert.match(call, /hostJsonPath:\s*P\.hostPath\(host!\.root, host!\.viewId\)/, "the host.json path comes from the trial's own host");
+	assert.match(call, /policy:\s*side !== null \? side\.diagnostics : null/, "the policy facts come from the component's onDiagnostic channel, not from private fields");
+});
+
+test("A3: mountRestartSide forwards the component's onDiagnostic channel to side.diagnostics", () => {
+	const body = topLevelFunctionBody(read(TWENTY_B_SCENARIO), "async function mountRestartSide");
+	assert.match(body, /onDiagnostic:\s*\(event: unknown\) => side\.diagnostics\.push\(event\)/, "every diagnostic patch of the mounted component is retained for the evidence");
 });
 
 // ---------------------------------------------------------------------------
