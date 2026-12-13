@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
@@ -216,6 +217,93 @@ test("step 21A: publish ordering is derived from drain/render event indices, not
 	assert.equal(sameTimeInterleaving.lastRenderRequest.observationCount, 3);
 	assert.equal(sameTimeInterleaving.ok, true, "event sequence, not same-time log position, selects the preceding pair");
 	assert.equal(s.evaluatePublishOrdering({ publish: null, parserLog, requestRenders }).ok, false, "no publish is never an ordering pass");
+});
+
+test("step 21A: hasCompleteViewProof accepts standalone F, covered snapshot_end, and covered view_proof_state while rejecting begin/incomplete/stale proofs", async () => {
+	const s = await scenario();
+	const coveredProof = { status: "covered", reason: "exact-proof", proof: { marker: "F", seq: 2, frameId: 1 }, throughSeq: 2 };
+	// Direct message predicate: accepted shapes
+	assert.equal(s.isCompleteViewProofMessage({ type: "view_proof", record: { marker: "F", seq: 2 } }), true);
+	assert.equal(s.isCompleteViewProofMessage({ type: "snapshot_end", nextSeq: 3, viewProof: coveredProof }), true);
+	assert.equal(s.isCompleteViewProofMessage({ type: "view_proof_state", viewProof: { ...coveredProof, reason: "safe-trailing" } }), true);
+	// Direct message predicate: rejected shapes
+	for (const bad of [
+		null,
+		undefined,
+		"view_proof",
+		[],
+		{ type: "view_proof", record: { marker: "S", seq: 1 } },
+		{ type: "view_proof", record: { marker: "A", seq: 1 } },
+		{ type: "view_proof", record: null },
+		{ type: "snapshot_begin", viewProof: coveredProof },
+		{ type: "snapshot_end", nextSeq: 1 },
+		{ type: "snapshot_end", nextSeq: 1, viewProof: { status: "unknown", reason: "empty-baseline", proof: null } },
+		{ type: "snapshot_end", nextSeq: 2, viewProof: { status: "unavailable", reason: "candidate-open", proof: null } },
+		{ type: "snapshot_end", nextSeq: 2, viewProof: { status: "covered", proof: null } },
+		{ type: "snapshot_end", nextSeq: 2, viewProof: { status: "covered", proof: { marker: "S" } } },
+		{ type: "view_proof_state", viewProof: { status: "unknown", proof: null } },
+		{ type: "output", seq: 2, data: "hello" },
+	]) {
+		assert.equal(s.isCompleteViewProofMessage(bad), false, `must reject ${JSON.stringify(bad)}`);
+	}
+	// Empty baseline -> no complete proof until live view_proof(F) arrives
+	const emptyBaseline = [
+		{ msg: { type: "snapshot_begin", empty: true, viewProof: { status: "unknown" } } },
+		{ msg: { type: "snapshot_end", nextSeq: 1, viewProof: { status: "unknown" } } },
+	];
+	assert.equal(s.hasCompleteViewProof(emptyBaseline), false);
+	assert.equal(s.countStandaloneCompleteProofs(emptyBaseline), 0);
+	const withLiveF = [...emptyBaseline, { msg: { type: "view_proof", record: { marker: "S" } } }, { msg: { type: "view_proof", record: { marker: "F" } } }];
+	assert.equal(s.hasCompleteViewProof(withLiveF), true);
+	assert.equal(s.countStandaloneCompleteProofs(withLiveF), 1);
+	// Covered non-empty snapshot -> complete proof satisfied with 0 standalone view_proof(F)
+	const coveredSnapshot = [
+		{ msg: { type: "snapshot_begin", snapshotSeq: 2, viewProof: coveredProof } },
+		{ msg: { type: "snapshot_frame", data: "..." } },
+		{ msg: { type: "snapshot_end", nextSeq: 3, viewProof: coveredProof } },
+	];
+	assert.equal(s.hasCompleteViewProof(coveredSnapshot), true);
+	assert.equal(s.countStandaloneCompleteProofs(coveredSnapshot), 0);
+	// snapshot_begin covered alone (before snapshot_end) is NOT complete proof
+	assert.equal(s.hasCompleteViewProof([{ msg: { type: "snapshot_begin", snapshotSeq: 2, viewProof: coveredProof } }]), false);
+	// Resnapshot boundary: a later snapshot_begin supersedes an earlier baseline's proof
+	const resnapshotUnproven = [
+		...withLiveF,
+		{ msg: { type: "snapshot_begin", empty: true, resnapshot: true, viewProof: { status: "unknown" } } },
+		{ msg: { type: "snapshot_end", nextSeq: 1, viewProof: { status: "unknown" } } },
+	];
+	assert.equal(s.hasCompleteViewProof(resnapshotUnproven), false, "superseded pre-resnapshot proof must not satisfy the new baseline");
+	assert.equal(s.countStandaloneCompleteProofs(resnapshotUnproven), 0);
+	// Direct proof without snapshot_begin still works
+	assert.equal(s.hasCompleteViewProof([{ msg: { type: "view_proof", record: { marker: "F" } } }]), true);
+});
+
+test("step 21A: parseProtocolJsonChunk reassembles split NDJSON lines, skips malformed/non-object lines, and preserves multibyte UTF-8 with StringDecoder", async () => {
+	const s = await scenario();
+	const line1 = JSON.stringify({ type: "snapshot_end", nextSeq: 3, viewProof: { status: "covered", proof: { marker: "F" } } });
+	const line2 = JSON.stringify({ type: "view_proof", record: { marker: "F", seq: 4 } });
+	const stream = `${line1}\n   \nnot-json\n[1,2,3]\n42\n"str"\nnull\n${line2}\n`;
+	// Split across 3 chunks mid-line
+	const cut1 = 18;
+	const cut2 = line1.length + 22;
+	const r1 = s.parseProtocolJsonChunk("", stream.slice(0, cut1));
+	assert.deepEqual(r1.messages, []);
+	assert.equal(r1.carry, stream.slice(0, cut1));
+	const r2 = s.parseProtocolJsonChunk(r1.carry, stream.slice(cut1, cut2));
+	assert.deepEqual(r2.messages, [JSON.parse(line1)]);
+	const r3 = s.parseProtocolJsonChunk(r2.carry, stream.slice(cut2));
+	assert.deepEqual(r3.messages, [JSON.parse(line2)]);
+	assert.equal(r3.carry, "");
+	// Stateful UTF-8 decode across a 3-byte character ("…") split between Buffer chunks
+	const utf8Payload = Buffer.from(`${JSON.stringify({ type: "output", text: "Working…" })}\n`, "utf8");
+	const ellipsisAt = utf8Payload.indexOf(Buffer.from("…", "utf8"));
+	assert.ok(ellipsisAt > 0);
+	const decoder = new StringDecoder("utf8");
+	const d1 = s.parseProtocolJsonChunk("", decoder.write(utf8Payload.subarray(0, ellipsisAt + 1)));
+	const d2 = s.parseProtocolJsonChunk(d1.carry, decoder.write(utf8Payload.subarray(ellipsisAt + 1)));
+	assert.deepEqual(d1.messages, []);
+	assert.deepEqual(d2.messages, [{ type: "output", text: "Working…" }]);
+	assert.equal(d2.carry, "");
 });
 
 // ---------------------------------------------------------------------------

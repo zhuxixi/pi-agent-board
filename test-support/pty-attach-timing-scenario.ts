@@ -24,6 +24,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TuiAltScreen } from "@earendil-works/pi-tui/dist/tui-alt-screen.js";
 import { AttachPresentationObserver, asTerminal, type PresentationObservation } from "./attach-presentation-fixture.ts";
@@ -442,6 +443,82 @@ export function evaluatePublishIdentity(input: { publishIdentity: string | null;
 		: { ok: false, note: `stale identity: published ${input.publishIdentity} vs qualified ${input.qualifiedIdentity}` };
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** True when one protocol rx message carries a verified complete F proof:
+ *  either a standalone live/catch-up `view_proof` record with `marker === "F"`,
+ *  or a `snapshot_end` / `view_proof_state` message whose `viewProof` coverage
+ *  is `covered` with an embedded `F` proof. `snapshot_begin` is deliberately
+ *  rejected because capture-time events can downgrade `snapshot_end` to unknown. */
+export function isCompleteViewProofMessage(msg: unknown): boolean {
+	if (!isPlainObject(msg)) return false;
+	if (msg.type === "view_proof") {
+		return isPlainObject(msg.record) && msg.record.marker === "F";
+	}
+	if (msg.type === "snapshot_end" || msg.type === "view_proof_state") {
+		if (!isPlainObject(msg.viewProof) || msg.viewProof.status !== "covered") return false;
+		return isPlainObject(msg.viewProof.proof) && msg.viewProof.proof.marker === "F";
+	}
+	return false;
+}
+
+function currentBaselineRxStart(rx: ReadonlyArray<{ msg?: unknown }>): number {
+	for (let i = rx.length - 1; i >= 0; i -= 1) {
+		const msg = rx[i]?.msg;
+		if (isPlainObject(msg) && msg.type === "snapshot_begin") return i + 1;
+	}
+	return 0;
+}
+
+/** True when the current baseline window (after the latest `snapshot_begin`, or
+ *  from index 0 if none exists) contains a complete F view proof. */
+export function hasCompleteViewProof(rx: ReadonlyArray<{ msg?: unknown }>): boolean {
+	const start = currentBaselineRxStart(rx);
+	for (let i = start; i < rx.length; i += 1) {
+		if (isCompleteViewProofMessage(rx[i]?.msg)) return true;
+	}
+	return false;
+}
+
+/** Count standalone `type === "view_proof"` F records in the current baseline
+ *  window (after the latest `snapshot_begin`). */
+export function countStandaloneCompleteProofs(rx: ReadonlyArray<{ msg?: unknown }>): number {
+	const start = currentBaselineRxStart(rx);
+	let count = 0;
+	for (let i = start; i < rx.length; i += 1) {
+		const msg = rx[i]?.msg;
+		if (isPlainObject(msg) && msg.type === "view_proof" && isPlainObject(msg.record) && msg.record.marker === "F") {
+			count += 1;
+		}
+	}
+	return count;
+}
+
+/** Pure NDJSON chunk accumulator for protocol transport capture: splits
+ *  `carry + text` on newlines, parses complete plain-object JSON lines while
+ *  skipping blank/malformed/non-object lines, and returns the trailing partial
+ *  fragment as `carry`. */
+export function parseProtocolJsonChunk(
+	carry: string,
+	text: string,
+): { messages: Array<Record<string, unknown>>; carry: string } {
+	const parts = (carry + text).split("\n");
+	const nextCarry = parts.pop() ?? "";
+	const messages: Array<Record<string, unknown>> = [];
+	for (const line of parts) {
+		if (!line.trim()) continue;
+		try {
+			const parsed: unknown = JSON.parse(line);
+			if (isPlainObject(parsed)) messages.push(parsed);
+		} catch {
+			/* non-protocol bytes */
+		}
+	}
+	return { messages, carry: nextCarry };
+}
+
 // ---------------------------------------------------------------------------
 // Real trial scaffold (real runner/child/component/TUI, virtual attach timers)
 // ---------------------------------------------------------------------------
@@ -584,14 +661,14 @@ export async function openTimingTrial(options: TrialOptions): Promise<TimingTria
 		const socket = this as unknown as { on: (event: string, cb: (chunk: Buffer | string) => void) => void; _s21aRx?: boolean };
 		if (socket._s21aRx !== true && typeof socket.on === "function") {
 			socket._s21aRx = true;
+			let rxCarry = "";
+			const decoder = new StringDecoder("utf8");
 			socket.on("data", (chunk: Buffer | string) => {
-				for (const line of chunk.toString("utf8").split("\n")) {
-					if (!line.trim()) continue;
-					try {
-						rx.push({ at: clock.now(), type: "rx", msg: JSON.parse(line) as Record<string, unknown> });
-					} catch {
-						/* non-protocol bytes */
-					}
+				const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+				const parsed = parseProtocolJsonChunk(rxCarry, text);
+				rxCarry = parsed.carry;
+				for (const msg of parsed.messages) {
+					rx.push({ at: clock.now(), type: "rx", msg });
 				}
 			});
 		}
