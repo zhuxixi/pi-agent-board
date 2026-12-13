@@ -725,7 +725,7 @@ function drainTrialVirtualIdle(
 			const inFlight = (trial.component as { parserWritesInFlight?: unknown }).parserWritesInFlight;
 			return typeof inFlight === "number" ? inFlight === 0 : true;
 		},
-		isTuiIdle: () => (trial.tui as { immediateRenderScheduled?: unknown }).immediateRenderScheduled !== true,
+		isTuiIdle: () => (trial.tui as unknown as { immediateRenderScheduled?: unknown }).immediateRenderScheduled !== true,
 		...options,
 	});
 }
@@ -942,6 +942,31 @@ export async function openTimingTrial(options: TrialOptions): Promise<TimingTria
 		frameTokenPath,
 	};
 	return trialRef;
+}
+
+/** Pure check for whether `host.json` reports a runner-recorded complete F proof
+ *  from the active frame witness. */
+export function hasRunnerSeedProof(host: unknown): boolean {
+	if (!isPlainObject(host) || !isPlainObject(host.frameWitness)) return false;
+	const fw = host.frameWitness;
+	return (
+		fw.enabled === true &&
+		typeof fw.proofs === "number" &&
+		fw.proofs >= 1 &&
+		isPlainObject(fw.lastProof) &&
+		fw.lastProof.marker === "F"
+	);
+}
+
+/** Real-time wait until the runner writes a complete F proof to `host.json`.
+ *  Used by the covered-snapshot regression path while `trial.clock` is frozen
+ *  so the UI reconnect timer cannot subscribe before F0 enters the runner. */
+export async function waitForRunnerSeedProof(
+	target: { root: string; viewId: string },
+	timeoutMs: number,
+	label: string,
+): Promise<void> {
+	await waitReal(() => hasRunnerSeedProof(readHost(target.root, target.viewId)), timeoutMs, label);
 }
 
 export async function startLateHost(trial: TimingTrial, script: TrialOptions["script"]): Promise<void> {
@@ -1268,7 +1293,7 @@ function componentFacts(trial: TimingTrial): Record<string, unknown> {
 /** Case 1 — UNDECIDED: no host yet; below the settle/hard windows the loading
  *  banner stays, hooks stay 0 and nothing publishes; firing the timers that
  *  exist in that window must not consume the later modern transition. */
-export async function runUndecided(artifactDir: string): Promise<CaseRecord> {
+export async function runUndecided(artifactDir: string, options?: { seedBeforeSubscribe?: boolean }): Promise<CaseRecord> {
 	return withTrial({ artifactDir, caseId: "undecided", script: "plain", lateHost: true }, async (trial, dims) => {
 		const literal = producerLiteral("F0");
 		await flushVirtual(trial.clock);
@@ -1295,35 +1320,28 @@ export async function runUndecided(artifactDir: string): Promise<CaseRecord> {
 		// Now start the REAL host: the qualified protocol baseline arrives and the
 		// modern transition must complete exactly once, still below the settle window.
 		await startLateHost(trial, "plain");
+		if (options?.seedBeforeSubscribe === true) {
+			await waitForRunnerSeedProof(trial, 12_000, "undecided seed proof before subscribe");
+		}
 		await pumpUntilReal(trial, () => trial.rx.some((line) => line.msg.type === "snapshot_end"), 12_000, "undecided qualified baseline (snapshot_end)");
 		const baseline = trial.rx.filter((line) => line.msg.type === "snapshot_begin").pop() ?? null;
 		const qualifiedIdentity = baseline === null ? null : `${String(baseline.msg.generation ?? "?")}:${String(baseline.msg.snapshotSeq ?? "?")}`;
 		// Deterministic target selection: a non-empty qualified baseline already
-		// carries the complete F0 frame; an EMPTY baseline (the child seeded before
-		// the model captured it) is completed through the documented producer steps
-		// so the transition target never depends on a seed/attach race.
+		// carries the complete F0 frame; after an EMPTY baseline the wrapper makes
+		// the same F0 frame live immediately, so the transition target never
+		// depends on a seed/attach race.
 		const baselineEmpty = baseline !== null && baseline.msg.empty === true;
-		if (baselineEmpty) {
-			// The wrapper may make the seed frame live immediately after an empty
-			// snapshot. It is the current complete frame and is the modern target;
-			// only if no live seed arrives do we drive the documented F1 steps.
-			await waitReal(
-				() => trial.rx.some((line) => line.msg.type === "view_proof" && (line.msg.record as { marker?: string } | undefined)?.marker === "F"),
-				5000,
-				"undecided live seed proof",
-			).catch(() => {});
-			await flushVirtual(trial.clock, 100);
+		// Issue #315: covered snapshots deliver F inside snapshot_end.viewProof, so
+		// the complete proof may exist in ANY accepted shape (never a seed/attach
+		// race); drain the virtual idle queue deterministically and always target
+		// the live F0 frame.
+		await waitReal(() => hasCompleteViewProof(trial.rx), 12_000, "undecided complete proof");
+		const seedDrain = await drainTrialVirtualIdle(trial);
+		if (!seedDrain.settled) {
+			throw new Error(`undecided virtual drain did not settle (${JSON.stringify(seedDrain)})`);
 		}
-		const seedLiteral = producerLiteral("F0");
-		const seedComplete = firstCompleteCommit(commitsOf(trial.observer.observations, dims), seedLiteral);
-		const targetId = seedComplete !== null ? "F0" : "F1";
+		const targetId = "F0";
 		const targetLiteral = producerLiteral(targetId);
-		if (baselineEmpty && seedComplete === null) {
-			await controlSend(trial, { cmd: "step", step: 1 });
-			await controlSend(trial, { cmd: "step", step: 2 });
-			await waitReal(() => readEvents(trial.eventsPath).some((event) => event.phase === "closed"), 6000, "undecided F1 completion");
-		}
-		await flushVirtual(trial.clock);
 		const beforeTransition = commitsOf(trial.observer.observations, dims);
 		const completeBefore = firstCompleteCommit(beforeTransition, targetLiteral);
 		// UNDECIDED contract is "completes exactly once" (the modern-before-settle
@@ -1380,6 +1398,7 @@ export async function runUndecided(artifactDir: string): Promise<CaseRecord> {
 			// transition loop STARTED (not a causal ordering claim).
 			completeBeforeTransitionLoop: completeBefore !== null,
 			baselineKind: baselineEmpty ? "empty-live" : "snapshot",
+			standaloneViewProofFCount: countStandaloneCompleteProofs(trial.rx),
 			targetFrameId: targetId,
 			parserDrains: parserDrains.length,
 			parserDrainEvents: parserDrains.map((entry) => ({ at: entry.at, observationCount: entry.observationCount })),
@@ -1566,7 +1585,7 @@ export async function runSplitS(artifactDir: string, closeOpenInOneChunk = false
 /** Case 4a — DELAYED B: the complete authoritative frame only arrives after fake
  *  250 ms (host starts late); nothing publishes before it, and the publish does
  *  not wait for the 2500 ms hard cap. */
-export async function runDelayedB(artifactDir: string): Promise<CaseRecord> {
+export async function runDelayedB(artifactDir: string, options?: { seedBeforeSubscribe?: boolean }): Promise<CaseRecord> {
 	return withTrial({ artifactDir, caseId: "delayed-B", script: "plain", lateHost: true }, async (trial, dims) => {
 		const literal = producerLiteral("F0");
 		trial.clock.tick(300); // past the settle window, below the hard cap
@@ -1574,17 +1593,24 @@ export async function runDelayedB(artifactDir: string): Promise<CaseRecord> {
 		const beforeCommits = commitsOf(trial.observer.observations, dims);
 		const beforeHooks = { colorProbe: trial.hooks.colorProbe, schemeBridge: trial.hooks.bridgeRegistrations };
 		await startLateHost(trial, "plain");
+		if (options?.seedBeforeSubscribe === true) {
+			await waitForRunnerSeedProof(trial, 12_000, "delayed-B seed proof before subscribe");
+		}
 		await pumpUntilReal(trial, () => trial.rx.some((line) => line.msg.type === "snapshot_end"), 12_000, "delayed-B baseline");
-		await waitReal(
-			() => trial.rx.some((line) => line.msg.type === "view_proof" && (line.msg.record as { marker?: string } | undefined)?.marker === "F"),
-			12_000,
-			"delayed-B complete proof",
-		);
-		await flushVirtual(trial.clock, 200);
+		const baseline = trial.rx.filter((line) => line.msg.type === "snapshot_begin").pop() ?? null;
+		const baselineEmpty = baseline !== null && baseline.msg.empty === true;
+		await waitReal(() => hasCompleteViewProof(trial.rx), 12_000, "delayed-B complete proof");
+		const preBudgetDrain = await drainTrialVirtualIdle(trial);
+		if (!preBudgetDrain.settled) {
+			throw new Error(`delayed-B virtual drain did not settle (${JSON.stringify(preBudgetDrain)})`);
+		}
 		const completeFrameAt = trial.clock.now();
 		// Small modern budget after the real complete boundary (NOT the hard cap).
 		trial.clock.tick(MODERN_PUBLISH_BUDGET_MS);
-		await flushVirtual(trial.clock, 200);
+		const postBudgetDrain = await drainTrialVirtualIdle(trial);
+		if (!postBudgetDrain.settled) {
+			throw new Error(`delayed-B post-budget virtual drain did not settle (${JSON.stringify(postBudgetDrain)})`);
+		}
 		const commits = commitsOf(trial.observer.observations, dims);
 		const publish = firstCompleteCommit(commits, literal);
 		const hooksAfter = { colorProbe: trial.hooks.colorProbe, schemeBridge: trial.hooks.bridgeRegistrations };
@@ -1625,6 +1651,8 @@ export async function runDelayedB(artifactDir: string): Promise<CaseRecord> {
 			oldSettleCursor,
 			oldSettleOrdering,
 			virtualNowBeforeHost: 300,
+			baselineKind: baselineEmpty ? "empty-live" : "snapshot",
+			standaloneViewProofFCount: countStandaloneCompleteProofs(trial.rx),
 			beforeHooks,
 			hooksAfter,
 			beforeClasses: beforeCommits.map((commit) => classifyCommit(commit.rows, literal)),
@@ -1797,14 +1825,15 @@ export async function runLateTimers(artifactDir: string): Promise<CaseRecord> {
 
 const CASES = new Set(["undecided", "B", "S", "S-close-open", "delayed-B", "delayed-S", "late-timers"]);
 
-export async function runCase21A(options: { caseId: string; artifactDir: string }): Promise<Record<string, unknown>> {
+export async function runCase21A(options: { caseId: string; artifactDir: string; seedBeforeSubscribe?: boolean }): Promise<Record<string, unknown>> {
 	const invocationId = `inv-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
+	const seedOpts = { seedBeforeSubscribe: options.seedBeforeSubscribe === true };
 	const record = await (async (): Promise<CaseRecord> => {
-		if (options.caseId === "undecided") return runUndecided(options.artifactDir);
+		if (options.caseId === "undecided") return runUndecided(options.artifactDir, seedOpts);
 		if (options.caseId === "B") return runSameSizeB(options.artifactDir);
 		if (options.caseId === "S") return runSplitS(options.artifactDir, false);
 		if (options.caseId === "S-close-open") return runSplitS(options.artifactDir, true);
-		if (options.caseId === "delayed-B") return runDelayedB(options.artifactDir);
+		if (options.caseId === "delayed-B") return runDelayedB(options.artifactDir, seedOpts);
 		if (options.caseId === "delayed-S") return runDelayedSplit(options.artifactDir);
 		return runLateTimers(options.artifactDir);
 	})();
@@ -1825,7 +1854,7 @@ function cliError(message: string): never {
 	process.exit(2);
 }
 
-export function parse21ACli(argv: string[]): { caseId: string; artifactDir: string } {
+export function parse21ACli(argv: string[]): { caseId: string; artifactDir: string; seedBeforeSubscribe: boolean } {
 	const args = new Map<string, string>();
 	for (let i = 0; i < argv.length; i += 2) {
 		if (!argv[i].startsWith("--") || i + 1 >= argv.length) cliError(`malformed arguments: ${argv.join(" ")}`);
@@ -1834,7 +1863,18 @@ export function parse21ACli(argv: string[]): { caseId: string; artifactDir: stri
 	const caseId = args.get("case") ?? cliError("missing --case");
 	if (!CASES.has(caseId)) cliError(`unsupported --case ${JSON.stringify(caseId)} (only ${[...CASES].join(", ")} are implemented)`);
 	const artifactDir = args.get("artifact-dir") ?? cliError("missing --artifact-dir");
-	return { caseId, artifactDir };
+	const seedFlag = args.get("seed-before-subscribe");
+	let seedBeforeSubscribe = false;
+	if (seedFlag !== undefined) {
+		if (seedFlag !== "0" && seedFlag !== "1") {
+			cliError(`invalid --seed-before-subscribe ${JSON.stringify(seedFlag)} (expected "0" or "1")`);
+		}
+		if (seedFlag === "1" && caseId !== "delayed-B" && caseId !== "undecided") {
+			cliError(`--seed-before-subscribe 1 is only supported for delayed-B and undecided (got ${JSON.stringify(caseId)})`);
+		}
+		seedBeforeSubscribe = seedFlag === "1";
+	}
+	return { caseId, artifactDir, seedBeforeSubscribe };
 }
 
 const isMain = (() => {
@@ -1847,7 +1887,7 @@ const isMain = (() => {
 
 if (isMain) {
 	const cli = parse21ACli(process.argv.slice(2));
-	runCase21A({ caseId: cli.caseId, artifactDir: cli.artifactDir })
+	runCase21A({ caseId: cli.caseId, artifactDir: cli.artifactDir, seedBeforeSubscribe: cli.seedBeforeSubscribe })
 		.then((result) => {
 			exitAfterStdout(JSON.stringify(result) + "\n", typeof result.exitCode === "number" ? result.exitCode : 0);
 		})
