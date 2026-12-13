@@ -609,6 +609,127 @@ async function flushVirtual(clock: FakeClock, turns = 6): Promise<number> {
 	return fired;
 }
 
+export interface VirtualDrainResult {
+	settled: boolean;
+	passes: number;
+	fired: number;
+	clockBefore: number;
+	clockAfter: number;
+	timedOut: boolean;
+	componentIdle: boolean;
+	tuiIdle: boolean;
+	observerIdle: boolean;
+}
+
+/** Condition-based virtual drain at the CURRENT virtual instant (never calls
+ *  `clock.tick`). `@xterm/headless` schedules `WriteBuffer._innerWrite` via
+ *  `globalThis.setTimeout(..., 0)` which is intercepted by `FakeClock`, so
+ *  awaiting `observer.whenIdle()` directly would deadlock whenever
+ *  `observer.pendingCount > 0`. Instead we attach at most one non-blocking
+ *  `whenIdle()` probe while pumping `yieldTurn` + `clock.fireDueNow()` until
+ *  `quietPasses` consecutive quiet checks confirm component, TUI, clock and
+ *  observer are all idle. */
+export async function drainVirtualIdle(input: {
+	clock: Pick<FakeClock, "now" | "fireDueNow">;
+	observer: { whenIdle: () => Promise<void> };
+	isComponentIdle?: () => boolean;
+	isTuiIdle?: () => boolean;
+	maxPasses?: number;
+	timeoutMs?: number;
+	quietPasses?: number;
+	yieldTurn?: () => Promise<void>;
+	waitRealStep?: () => Promise<void>;
+}): Promise<VirtualDrainResult> {
+	const maxPasses = input.maxPasses ?? 200;
+	const timeoutMs = input.timeoutMs ?? 5_000;
+	const quietTarget = Math.max(1, input.quietPasses ?? 2);
+	const yieldTurn = input.yieldTurn ?? flushRealTurn;
+	const waitRealStep = input.waitRealStep ?? (() => realSleep(5));
+	const isComponentIdle = input.isComponentIdle ?? (() => true);
+	const isTuiIdle = input.isTuiIdle ?? (() => true);
+	const clockBefore = input.clock.now();
+	const startedAt = Date.now();
+	let passes = 0;
+	let totalFired = 0;
+	let quietStreak = 0;
+	let observerIdle = false;
+	let observerPending = false;
+
+	const probeObserver = () => {
+		if (observerPending) return;
+		observerIdle = false;
+		observerPending = true;
+		void input.observer.whenIdle().then(
+			() => {
+				observerPending = false;
+				observerIdle = true;
+			},
+			() => {
+				observerPending = false;
+				observerIdle = true;
+			},
+		);
+	};
+
+	const snapshot = (settled: boolean, timedOut: boolean): VirtualDrainResult => ({
+		settled,
+		passes,
+		fired: totalFired,
+		clockBefore,
+		clockAfter: input.clock.now(),
+		timedOut,
+		componentIdle: isComponentIdle(),
+		tuiIdle: isTuiIdle(),
+		observerIdle,
+	});
+
+	while (passes < maxPasses) {
+		if (Date.now() - startedAt >= timeoutMs) return snapshot(false, true);
+		passes += 1;
+		await yieldTurn();
+		await Promise.resolve();
+		const fired = input.clock.fireDueNow();
+		totalFired += fired;
+		if (fired > 0) {
+			quietStreak = 0;
+			continue;
+		}
+		if (!isComponentIdle() || !isTuiIdle()) {
+			quietStreak = 0;
+			if (passes < maxPasses && Date.now() - startedAt < timeoutMs) await waitRealStep();
+			continue;
+		}
+		probeObserver();
+		await Promise.resolve();
+		const extraFired = input.clock.fireDueNow();
+		totalFired += extraFired;
+		if (extraFired === 0 && observerIdle && isComponentIdle() && isTuiIdle()) {
+			quietStreak += 1;
+			if (quietStreak >= quietTarget) return snapshot(true, false);
+		} else {
+			quietStreak = 0;
+			if (extraFired === 0 && passes < maxPasses && Date.now() - startedAt < timeoutMs) await waitRealStep();
+		}
+	}
+	return snapshot(false, Date.now() - startedAt >= timeoutMs);
+}
+
+function drainTrialVirtualIdle(
+	trial: TimingTrial,
+	options?: { maxPasses?: number; timeoutMs?: number; quietPasses?: number },
+): Promise<VirtualDrainResult> {
+	return drainVirtualIdle({
+		clock: trial.clock,
+		observer: trial.observer,
+		isComponentIdle: () => {
+			const inFlight = (trial.component as { parserWritesInFlight?: unknown }).parserWritesInFlight;
+			return typeof inFlight === "number" ? inFlight === 0 : true;
+		},
+		isTuiIdle: () => (trial.tui as { immediateRenderScheduled?: unknown }).immediateRenderScheduled !== true,
+		...options,
+	});
+}
+
 function projectRows(observation: PresentationObservation, dims: AttachSurfaceDims): string[] {
 	return observation.grid.slice(dims.bodyTop, dims.footerRow).map((row) => row.text.replace(/\s+$/u, ""));
 }

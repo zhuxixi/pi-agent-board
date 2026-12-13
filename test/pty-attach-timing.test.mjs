@@ -306,6 +306,134 @@ test("step 21A: parseProtocolJsonChunk reassembles split NDJSON lines, skips mal
 	assert.equal(d2.carry, "");
 });
 
+test("step 21A: drainVirtualIdle settles fake-clock 0ms observer work without deadlock or clock advance, and bounds slow/hung cases", async () => {
+	const s = await scenario();
+	// 1) Observer whose whenIdle() only resolves once a 0ms FakeClock timer fires
+	// (mirrors @xterm/headless WriteBuffer._innerWrite under FakeClock).
+	const clock = s.createFakeClock(390);
+	clock.install();
+	try {
+		let pendingWrites = 1;
+		const waiters = [];
+		globalThis.setTimeout(() => {
+			pendingWrites = 0;
+			while (waiters.length > 0) waiters.shift()();
+		}, 0);
+		// A future timer at +250ms MUST NOT fire during drainVirtualIdle.
+		let futureFired = false;
+		globalThis.setTimeout(() => {
+			futureFired = true;
+		}, 250);
+		const observer = {
+			whenIdle() {
+				if (pendingWrites === 0) return Promise.resolve();
+				return new Promise((resolveIdle) => waiters.push(resolveIdle));
+			},
+		};
+		const r1 = await s.drainVirtualIdle({ clock, observer });
+		assert.equal(r1.settled, true);
+		assert.equal(r1.timedOut, false);
+		assert.equal(r1.clockBefore, 390);
+		assert.equal(r1.clockAfter, 390, "virtual time must never advance");
+		assert.ok(r1.fired >= 1, "the 0ms observer parse timer fired");
+		assert.equal(futureFired, false, "future timers must remain untouched");
+		assert.equal(r1.componentIdle, true);
+		assert.equal(r1.tuiIdle, true);
+		assert.equal(r1.observerIdle, true);
+
+		// 2) Component and TUI start busy, become idle after two passes, then settle after 2 quiet passes.
+		let compChecks = 0;
+		let tuiChecks = 0;
+		const r2 = await s.drainVirtualIdle({
+			clock,
+			observer: { whenIdle: () => Promise.resolve() },
+			isComponentIdle: () => {
+				compChecks += 1;
+				return compChecks >= 2;
+			},
+			isTuiIdle: () => {
+				tuiChecks += 1;
+				return tuiChecks >= 3;
+			},
+			waitRealStep: async () => {},
+		});
+		assert.equal(r2.settled, true);
+		assert.equal(r2.timedOut, false);
+		assert.equal(r2.clockAfter, 390);
+		assert.ok(r2.passes >= 4, `must wait for busy predicates + 2 quiet passes (got ${r2.passes})`);
+
+		// 3) Slow real-async observer resolves after 20ms without exhausting maxPasses.
+		let slowDone = false;
+		const realWait = (ms) => new Promise((r) => setImmediate(() => r()));
+		const slowStart = Date.now();
+		let realSteps = 0;
+		const slowObserver = {
+			whenIdle() {
+				if (slowDone) return Promise.resolve();
+				return new Promise((resolveSlow) => {
+					const check = () => {
+						if (realSteps >= 3) {
+							slowDone = true;
+							resolveSlow();
+						} else {
+							setImmediate(check);
+						}
+					};
+					setImmediate(check);
+				});
+			},
+		};
+		const r3 = await s.drainVirtualIdle({
+			clock,
+			observer: slowObserver,
+			maxPasses: 15,
+			timeoutMs: 2000,
+			waitRealStep: async () => {
+				realSteps += 1;
+				await realWait(1);
+			},
+		});
+		assert.equal(r3.settled, true, `slow async observer must settle cleanly (elapsed ${Date.now() - slowStart}ms)`);
+		assert.equal(r3.timedOut, false);
+		assert.ok(realSteps >= 3, "waitRealStep throttled real-async polling");
+
+		// 4) Hung observer / permanently busy component bounds by timeoutMs with zero clock advance.
+		const hungObserver = { whenIdle: () => new Promise(() => {}) };
+		const r4a = await s.drainVirtualIdle({ clock, observer: hungObserver, timeoutMs: 35, maxPasses: 500 });
+		assert.equal(r4a.settled, false);
+		assert.equal(r4a.timedOut, true);
+		assert.equal(r4a.observerIdle, false);
+		assert.equal(r4a.clockAfter, 390);
+
+		const r4b = await s.drainVirtualIdle({
+			clock,
+			observer: { whenIdle: () => Promise.resolve() },
+			isComponentIdle: () => false,
+			timeoutMs: 35,
+			maxPasses: 500,
+		});
+		assert.equal(r4b.settled, false);
+		assert.equal(r4b.timedOut, true);
+		assert.equal(r4b.componentIdle, false);
+		assert.equal(r4b.clockAfter, 390);
+
+		// 5) maxPasses exhaustion returns settled: false, timedOut: false.
+		const r5 = await s.drainVirtualIdle({
+			clock,
+			observer: hungObserver,
+			maxPasses: 3,
+			timeoutMs: 5000,
+			waitRealStep: async () => {},
+		});
+		assert.equal(r5.settled, false);
+		assert.equal(r5.timedOut, false);
+		assert.equal(r5.passes, 3);
+		assert.equal(r5.clockAfter, 390);
+	} finally {
+		clock.uninstall();
+	}
+});
+
 // ---------------------------------------------------------------------------
 // Real integration (real runner/child/component/TUI/parser, VIRTUAL timers)
 // ---------------------------------------------------------------------------
