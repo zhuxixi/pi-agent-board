@@ -1000,3 +1000,14 @@ test("A3k: a removed root is not resurrected by the skip diagnostic", async () =
 	assert.deepEqual(out, { replaced: false, reason: "lease_owner_mismatch" });
 	assert.equal(existsSync(root), false, "a deleted/missing root must not be recreated");
 });
+
+test("A9 (issue #320): the sync_foreground stale-projection guard ships as protocol 4", async (t) => {
+	assert.equal(COORDINATOR_PROTOCOL_VERSION, 4);
+	// A live version-3 coordinator still applies every projection wholesale; the
+	// bump makes ensureCoordinator replace it instead of trusting it.
+	const fake = await startFakeServer({ protocolVersion: 3 }); // in-process fake: no lease pid to SIGTERM
+	t.after(() => fake.close());
+
+	const ensured = await ensureCoordinator(fake.root, { runnerScript: COORDINATOR_SCRIPT });
+	assert.deepEqual(ensured, { ok: false, error: "coordinator_stale_protocol" });
+});

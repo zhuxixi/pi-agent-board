@@ -174,13 +174,6 @@ export const ATTACH_HARD_TIMEOUT_MS = 2500;
  * re-entry never reset or extend it (invariant I5). Exported for the
  * component harness's diagnostic readouts. */
 export const ATTACH_RECOVERY_BUDGET_MS = 250;
-/** Protocol-race guard for legacy jiggle arming (issue #91 phase 4): the
- * undecided window must not pulse the child before the snapshot probe
- * resolves — a resize-free attach is the protocol-mode contract. Invisible
- * for legacy (the probe timeout decides at 1500ms ≫ 100ms) and the protocol
- * answer (~ms) reliably beats it; a pathologically late snapshot merely costs
- * one harmless shrink pulse that the protocol mode event unwinds. */
-const LEGACY_JIGGLE_ARM_DELAY_MS = 100;
 /** Give ordered detach packets time to flush before using destroy as a fallback. */
 const GRACEFUL_SOCKET_CLOSE_MS = 1000;
 /** Desync detection window: how long output must stay silent before a
@@ -442,7 +435,6 @@ export class PtyAttachComponent implements Component {
 	 * begin → protocol; probe timeout / version mismatch → legacy). Gates
 	 * jiggle arming and probe-vs-cursor reconnects. */
 	private attachMode: "undecided" | "protocol" | "legacy" = "undecided";
-	private jiggleStartTimer: ReturnType<typeof setTimeout> | null = null;
 	private osc52Carry = "";
 	private passthroughCarry = "";
 	private oscQueryCarry = "";
@@ -1294,9 +1286,11 @@ export class PtyAttachComponent implements Component {
 			if (this.attachMode === "undecided") this.attachClient.start();
 			else if (this.attachMode === "protocol") this.attachClient.reconnect(this.attachClient.getLastSeq());
 			// The shrink-and-hold redraw protocol is a LEGACY-path correctness
-			// tool: snapshot mode owns screen correctness via canonical frames,
-			// so the jiggle never runs there (armLegacyJiggle guards the race).
-			this.armLegacyJiggle();
+			// tool: never arm while undecided (issue #267). Transitions into
+			// "legacy" arm inside handleAttachEvent("mode"); this branch covers
+			// connecting when already in legacy mode (e.g. reconnect or
+			// constructor-time forceLegacy).
+			else this.armLegacyJiggle();
 			this.enableMouseScroll();
 			if (!this.emptyResetPending) this.scheduleRender();
 			this.startAttachSettle();
@@ -2366,34 +2360,15 @@ export class PtyAttachComponent implements Component {
 	}
 
 	/**
-	 * Legacy-path jiggle arming with a protocol-race guard (issue #91 phase 4).
-	 * Legacy decided immediately (env-forced) → start now; undecided → start
-	 * after the guard delay unless the snapshot answer wins (protocol). The
-	 * timer guard accepts ANY non-protocol mode, so a fast in-flight decision
-	 * (e.g. frame_version_mismatch landing ~1ms into the probe window) still
-	 * arms the chain — an early-decided legacy session must not end up
-	 * jiggle-less. start() re-arms idempotently, so a late duplicate is safe.
+	 * Legacy-path jiggle arming (issue #91 phase 4, issue #267): never arm
+	 * while attachMode is "undecided" — a late (>100ms) snapshot_begin on a
+	 * modern runner would race a shrink resize, truncating row 0 on
+	 * alternate-screen buffers or tripping a spurious geometry revision. Only
+	 * arm once legacy mode is decided and the socket is connected.
 	 */
 	private armLegacyJiggle(): void {
-		this.clearJiggleStartTimer();
-		if (this.attachMode === "protocol") return;
-		if (this.attachMode === "legacy") {
-			if (this.connected) this.jiggleRetry.start(this.cols, this.rows);
-			return;
-		}
-		this.jiggleStartTimer = setTimeout(() => {
-			this.jiggleStartTimer = null;
-			if (!this.closed && this.connected && this.attachMode !== "protocol") {
-				this.jiggleRetry.start(this.cols, this.rows);
-			}
-		}, LEGACY_JIGGLE_ARM_DELAY_MS);
-		this.jiggleStartTimer.unref?.();
-	}
-
-	private clearJiggleStartTimer(): void {
-		if (!this.jiggleStartTimer) return;
-		clearTimeout(this.jiggleStartTimer);
-		this.jiggleStartTimer = null;
+		if (this.closed || !this.connected || this.attachMode !== "legacy") return;
+		this.jiggleRetry.start(this.cols, this.rows);
 	}
 
 	private clearRetry(): void {
@@ -3114,12 +3089,11 @@ export class PtyAttachComponent implements Component {
 			const prev = this.attachMode;
 			this.attachMode = payload as "protocol" | "legacy";
 			if (this.attachMode === "protocol") {
-				// Snapshot mode owns screen correctness: cancel any pending legacy
-				// jiggle arming and unwind anything already armed (restores a held
-				// resize; no-ops otherwise). The legacy 250 ms settle is cancelled
-				// permanently for this attach; the hard deadline only marks an
-				// explicit expired wait, never a forced publish.
-				this.clearJiggleStartTimer();
+				// Snapshot mode owns screen correctness: unwind anything already
+				// armed (restores a held resize; no-ops otherwise). The legacy
+				// 250 ms settle is cancelled permanently for this attach; the hard
+				// deadline only marks an explicit expired wait, never a forced
+				// publish.
 				this.jiggleRetry.restoreAndStop();
 				if (this.modernCommittedMode() && this.attachSettleTimer !== null) {
 					this.clock.clear(this.attachSettleTimer);
@@ -3132,22 +3106,16 @@ export class PtyAttachComponent implements Component {
 						? "witness-capability-lost"
 						: "legacy-deadlines-without-reporter";
 				this.evaluateAttachReady();
-			} else if (prev === "protocol") {
-				// Downgrade after a protocol session (recovery budget exhausted):
-				// re-arm the legacy screen-healing machinery. This must run whenever
-				// the socket is alive — not only during the attach transition. A
-				// post-settle downgrade that skipped start() left the chain stopped
-				// forever (restoreAndStop on the protocol side), so feed() early-
-				// returned and raw output could never heal a desynced screen.
-				this.clearJiggleStartTimer();
-				if (this.connected) this.jiggleRetry.start(this.cols, this.rows);
-			}
-			if (this.attachMode === "legacy") {
+			} else if (this.attachMode === "legacy") {
+				// Both undecided→legacy (forced legacy, mismatch, probe timeout)
+				// and protocol→legacy (recovery exhaustion) arm the legacy
+				// screen-healing machinery immediately while the socket is alive —
+				// including post-settle downgrades, where a previously stopped
+				// chain would otherwise stay inert.
 				this.externalOutputActive = false;
+				if (prev !== "legacy") this.armLegacyJiggle();
 				this.restoreLegacyDeadlines();
 			}
-			// Legacy decided during the undecided window: the race-guard timer
-			// already fired at 100ms (≪ the 1500ms probe timeout) — nothing to do.
 			return;
 		}
 		if (event === "snapshotBegin") {

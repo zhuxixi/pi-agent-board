@@ -15,12 +15,25 @@
 //                 marker written BEFORE construction) must be wiped too: the
 //                 stale-frame reset cannot be gated on !attaching, or the dead
 //                 session's tail renders in protocol mode once the banner lifts.
+//   delayed-snapshot-d2 (issue #267, 20B D2 shape) delayed (>100ms)
+//                 snapshot_begin with a pre-subscribe legacy-broadcast F0 →
+//                 undecided phase must emit zero resizes so row 0 of the
+//                 alternate-screen buffer is never truncated by a shrink pulse.
+//   delayed-snapshot-witness-idle (issue #267, S-then-idle shape) delayed
+//                 (>100ms) same-size witness-enabled S-then-idle attach →
+//                 zero resizes, geometryRevision===0, resizeIntentRequired===false,
+//                 and committed-degraded settle at the 250ms recovery budget.
+//   probe-timeout-legacy (issue #267) undecided phase emits zero resizes past
+//                 100ms, probe timeout (undecided→legacy) immediately arms the
+//                 legacy jiggle, and reconnect in legacy mode re-arms it.
 // Run via `node --experimental-transform-types`; SCENARIO_MODE selects the
 // scenario; emits ONE JSON result line on stdout.
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createTerminalModel, feedOutput, resizeTerminalModel, whenIdle } from "../src/core/terminal-model.mjs";
+import { captureTerminalSnapshot, synthesizeFullRedrawFrame } from "../src/core/terminal-snapshot.mjs";
 import { PtyAttachComponent } from "../src/ui/pty-attach.ts";
 
 const mode = process.env.SCENARIO_MODE ?? "mismatch";
@@ -28,6 +41,43 @@ const root = mkdtempSync(join(tmpdir(), `agentview-fallback-${mode}-`));
 const socketPath = join(root, "runner.sock");
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function createVirtualClock(startAt = 0) {
+	let nowMs = startAt;
+	let order = 0;
+	let nextId = 1;
+	const queue: Array<{ id: number; order: number; due: number; fn: () => void }> = [];
+	const idOf = (handle: unknown): number => (typeof handle === "number" ? handle : -1);
+	return {
+		now: () => nowMs,
+		schedule(fn: () => void, ms: number) {
+			const entry = { id: nextId++, order: order++, due: nowMs + Math.max(0, ms), fn };
+			queue.push(entry);
+			queue.sort((a, b) => a.due - b.due || a.order - b.order);
+			return entry.id;
+		},
+		clear(handle: unknown) {
+			const index = queue.findIndex((entry) => entry.id === idOf(handle));
+			if (index >= 0) queue.splice(index, 1);
+		},
+		advance(ms: number): number {
+			const target = nowMs + Math.max(0, ms);
+			for (;;) {
+				const entry = queue[0];
+				if (entry === undefined || entry.due > target) break;
+				queue.shift();
+				nowMs = entry.due;
+				entry.fn();
+			}
+			nowMs = target;
+			return nowMs;
+		},
+	};
+}
+
+function stripAnsi(text: string): string {
+	return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
 
 async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
 	const start = Date.now();
@@ -53,6 +103,7 @@ function bufferText(term: any): string {
 
 const result: Record<string, unknown> = { ok: false, mode, error: null };
 const openConns: any[] = [];
+const resizeSizes: Array<{ cols: number; rows: number }> = [];
 // Scenario-scope subscribe counter: reconnects arrive on a NEW connection, so
 // per-connection state would misread the second subscribe as another first.
 let subscribeCount = 0;
@@ -62,6 +113,17 @@ let subscribeCount = 0;
 // reset = fix) run the identical ordering: poison lands → snapshot answer →
 // settle. No reliance on replay/parse timing.
 let allowGhostAnswer = false;
+// Issue #267 D2 shape: canonical runner terminal model holding an alternate-screen
+// F0 frame with the seed header on row 0 and cursor parked on the bottom row (21).
+const D2_ROW0_HEADER = "gen-1 F0 HEADER controlled generation surface";
+const D2_F0_FRAME = `\x1b[?1049h\x1b[?2026h\x1b[2J\x1b[1;1H${D2_ROW0_HEADER}\x1b[22;1Hgen-1 F0 INPUT > \x1b[?2026l`;
+const d2Model = mode === "delayed-snapshot-d2" ? createTerminalModel({ cols: 80, rows: 22 }) : null;
+if (d2Model) {
+	feedOutput(d2Model, D2_F0_FRAME);
+	await whenIdle(d2Model);
+}
+// Issue #267 S-then-idle shape: tracks runner PTY geometry mutated by incoming resizes.
+const witnessModelSize = { cols: 80, rows: 24 };
 const server = createServer((socket) => {
 	openConns.push(socket);
 	let buffer = "";
@@ -77,7 +139,24 @@ const server = createServer((socket) => {
 			let msg: any;
 			try { msg = JSON.parse(line); } catch { continue; }
 			result.lastReceived = msg.type;
-			if (msg.type === "resize") result.resizes = ((result.resizes as number) ?? 0) + 1;
+			if (msg.type === "resize") {
+				result.resizes = ((result.resizes as number) ?? 0) + 1;
+				if (typeof msg.cols === "number" && typeof msg.rows === "number") {
+					resizeSizes.push({ cols: msg.cols, rows: msg.rows });
+					if (d2Model) resizeTerminalModel(d2Model, msg.cols, msg.rows);
+					if (mode === "delayed-snapshot-witness-idle") {
+						witnessModelSize.cols = msg.cols;
+						witnessModelSize.rows = msg.rows;
+					}
+				}
+			}
+			if (msg.type === "hello") {
+				if (mode === "delayed-snapshot-d2" || mode === "probe-timeout-legacy") {
+					send({ type: "hello", generation: "gen-1" });
+				} else if (mode === "delayed-snapshot-witness-idle") {
+					send({ type: "hello", generation: "gen-1", status: { frameWitness: { enabled: true } } });
+				}
+			}
 			if (msg.type === "subscribe_terminal") {
 				subscribeCount += 1;
 				result.subscribeCount = subscribeCount;
@@ -125,6 +204,62 @@ const server = createServer((socket) => {
 							setTimeout(() => send({ type: "output", seq: 1, data: "fresh child line\n" }), 150);
 						});
 					}
+				} else if (mode === "delayed-snapshot-d2" && subscribeCount === 1 && d2Model) {
+					// Pre-subscribe legacy broadcast F0 arrives while the probe is
+					// still undecided (>100ms), then snapshot_begin lands after it.
+					// On the buggy 100ms undecided timer, resize(79,21) already
+					// truncated row 0 on the alternate-screen model and F0's feed
+					// restored 80x22 without row 0 before snapshot capture.
+					setTimeout(() => {
+						send({ type: "output", data: D2_F0_FRAME });
+					}, 180);
+					setTimeout(() => {
+						void (async () => {
+							const dto = await captureTerminalSnapshot(d2Model);
+							const frame = await synthesizeFullRedrawFrame(dto);
+							send({
+								type: "snapshot_begin",
+								snapshotSeq: dto.snapshotSeq,
+								cols: dto.cols,
+								rows: dto.rows,
+								frameVersion: 1,
+								generation: "gen-1",
+							});
+							send({ type: "snapshot_frame", frameVersion: 1, data: frame });
+							send({
+								type: "snapshot_end",
+								nextSeq: dto.snapshotSeq + 1,
+								scrollbackLines: dto.scrollback.length,
+							});
+						})();
+					}, 260);
+				} else if (mode === "delayed-snapshot-witness-idle" && subscribeCount === 1) {
+					// Delayed (>100ms) snapshot_begin on a same-size witness-enabled
+					// attach, followed immediately by a live S record and silence
+					// (no F ever arrives). Sends snapshot + live S in one flush so
+					// the S record is always present before the hydration write commits.
+					setTimeout(() => {
+						const payload = [
+							{
+								type: "snapshot_begin",
+								snapshotSeq: 1,
+								cols: witnessModelSize.cols,
+								rows: witnessModelSize.rows,
+								frameVersion: 1,
+								generation: "gen-1",
+							},
+							{
+								type: "snapshot_frame",
+								frameVersion: 1,
+								data: "\x1b[?1049h\x1b[?2026h\x1b[2J\x1b[1;1HIDLE-E2E VISIBLE LINE\x1b[?2026l",
+							},
+							{ type: "snapshot_end", nextSeq: 2 },
+							{ type: "view_proof", record: { marker: "S", seq: 1, frameId: 1 } },
+						]
+							.map((entry) => JSON.stringify(entry))
+							.join("\n") + "\n";
+						try { socket.write(payload); } catch { /* client went away */ }
+					}, 200);
 				}
 			}
 		}
@@ -153,17 +288,26 @@ try {
 		writeFileSync(screenLogPath, "POISON-GHOST-XYZ dead session tail\n");
 	}
 
+	const tuiRows = mode === "delayed-snapshot-witness-idle" ? 26 : 24;
 	const tui = {
-		terminal: { rows: 24, cols: 80, columns: 80, write: () => {} },
+		terminal: { rows: tuiRows, cols: 80, columns: 80, write: () => {} },
 		requestRender: () => {},
 	};
 	const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+	const virtualClock = mode === "delayed-snapshot-witness-idle" ? createVirtualClock(0) : null;
+	const diagnostics: Array<{ code?: string; details?: Record<string, unknown> }> = [];
 	const component = new PtyAttachComponent(
 		tui as never,
 		theme,
 		{} as never,
 		() => {},
-		{ socketPath, screenLogPath: join(root, "screen.log"), title: `fallback ${mode}` } as never,
+		{
+			socketPath,
+			screenLogPath: join(root, "screen.log"),
+			title: `fallback ${mode}`,
+			...(virtualClock ? { clock: { now: virtualClock.now, schedule: virtualClock.schedule, clear: virtualClock.clear } } : {}),
+			onDiagnostic: (event: any) => diagnostics.push(event),
+		} as never,
 	);
 
 	// Pump renders so scheduleRender-driven paths progress like a real TUI.
@@ -224,6 +368,97 @@ try {
 			const ghostRendered = bufferText((component as any).term).includes("POISON-GHOST-XYZ");
 			result.ghostRendered = ghostRendered;
 			result.ok = poisonInBuffer && settled && !ghostRendered && result.resizes === 0;
+		} else if (mode === "delayed-snapshot-d2") {
+			const c = component as any;
+			const hydrated = await waitFor(
+				() => c.attachMode === "protocol" && c.localHydrationState === "complete" && c.parserWritesInFlight === 0,
+				5000,
+			);
+			const settled = await waitFor(() => c.attaching === false, 5000);
+			const rendered = component.render(80);
+			const renderedRow0 = stripAnsi(rendered[1] ?? "").trim();
+			const bufferRow0 = (c.term.buffer.active.getLine(0)?.translateToString(true) ?? "").trim();
+			result.hydrated = hydrated;
+			result.settled = settled;
+			result.attachMode = c.attachMode;
+			result.resizes = (result.resizes as number) ?? 0;
+			result.resizeSizes = resizeSizes;
+			result.bufferRow0 = bufferRow0;
+			result.renderedRow0 = renderedRow0;
+			result.row0Preserved = bufferRow0.includes(D2_ROW0_HEADER) && renderedRow0.includes(D2_ROW0_HEADER);
+			result.ok = hydrated && settled && result.resizes === 0 && result.row0Preserved === true;
+		} else if (mode === "delayed-snapshot-witness-idle") {
+			const c = component as any;
+			const hydrated = await waitFor(
+				() => c.attachMode === "protocol" && c.localHydrationState === "complete" && c.parserWritesInFlight === 0 && c.viewProofRecordCount >= 1,
+				5000,
+			);
+			await sleep(20);
+			virtualClock!.advance(249);
+			const at249Attaching = c.attaching === true;
+			const at249BudgetElapsed = c.budgetElapsed === true;
+			virtualClock!.advance(1);
+			const settledAt = c.attaching === false ? virtualClock!.now() : null;
+			const rendered = component.render(80).join("\n");
+			const settleDiag = diagnostics.filter((entry) => entry.code === "attach_settle_ready").at(-1)?.details ?? null;
+			result.hydrated = hydrated;
+			result.attachMode = c.attachMode;
+			result.resizes = (result.resizes as number) ?? 0;
+			result.resizeSizes = resizeSizes;
+			result.geometryRevision = c.geometryRevision;
+			result.resizeIntentRequired = c.resizeIntentRequired === true;
+			result.at249Attaching = at249Attaching;
+			result.at249BudgetElapsed = at249BudgetElapsed;
+			result.attaching = c.attaching === true;
+			result.settledAt = settledAt;
+			result.readyReason = c.readyReason ?? null;
+			result.notReadyReason = c.notReadyReason ?? null;
+			result.budgetElapsed = c.budgetElapsed === true;
+			result.deadlineState = c.deadlineState;
+			result.latestViewProof = c.latestViewProof ? { status: c.latestViewProof.status, reason: c.latestViewProof.reason } : null;
+			result.settleDiagnostic = settleDiag;
+			result.showsContent = stripAnsi(rendered).includes("IDLE-E2E VISIBLE LINE");
+			result.ok =
+				hydrated &&
+				result.resizes === 0 &&
+				result.geometryRevision === 0 &&
+				result.resizeIntentRequired === false &&
+				at249Attaching &&
+				!at249BudgetElapsed &&
+				result.attaching === false &&
+				settledAt === 250 &&
+				result.readyReason === "committed-degraded" &&
+				result.deadlineState === "pending" &&
+				result.showsContent === true;
+		} else if (mode === "probe-timeout-legacy") {
+			const c = component as any;
+			await waitFor(() => subscribeCount >= 1, 3000);
+			await sleep(200);
+			const modeBeforeTimeout = c.attachMode;
+			const resizesWhileUndecided = (result.resizes as number) ?? 0;
+			const fellBack = await waitFor(() => c.attachMode === "legacy" && ((result.resizes as number) ?? 0) >= 2, 5000);
+			const resizesAfterFallback = (result.resizes as number) ?? 0;
+			const resizeSizesAfterFallback = [...resizeSizes];
+			// Disconnect after entering legacy mode and verify reconnecting while
+			// already in legacy mode arms the jiggle on the replacement socket.
+			if (openConns[0]) { try { openConns[0].destroy(); } catch {} }
+			const reconnectedInLegacy = await waitFor(
+				() => openConns.length >= 2 && ((result.resizes as number) ?? 0) >= resizesAfterFallback + 2,
+				5000,
+			);
+			result.modeBeforeTimeout = modeBeforeTimeout;
+			result.resizesWhileUndecided = resizesWhileUndecided;
+			result.attachMode = c.attachMode;
+			result.fellBack = fellBack;
+			result.resizesAfterFallback = resizesAfterFallback;
+			result.resizeSizesAfterFallback = resizeSizesAfterFallback;
+			result.reconnectedInLegacy = reconnectedInLegacy;
+			result.resizes = (result.resizes as number) ?? 0;
+			result.ok =
+				modeBeforeTimeout === "undecided" &&
+				resizesWhileUndecided === 0 &&
+				fellBack &&
+				reconnectedInLegacy;
 		}
 	} finally {
 		clearInterval(pump);

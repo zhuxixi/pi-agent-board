@@ -3629,6 +3629,12 @@ export interface D2SeedTimeoutSummaryInput {
 	seedFrameMatches: (observation: PresentationObservation) => boolean;
 	/** First nonempty F0 literal row, checked against the runner log prefix. */
 	seedLiteralLine: string;
+	/** Issue #315 round 2: the host.json bounded read; absent = no file to read. */
+	host?: D2BoundedFileRead | null;
+	/** Issue #315 round 2: the component's `onDiagnostic` patches for this
+	 *  trial (`attach_settle_ready`, `attach_wait_expired`, ...); null marks the
+	 *  channel unavailable. */
+	policy?: readonly unknown[] | null;
 }
 
 export interface D2SeedTimeoutSnapshot {
@@ -3643,6 +3649,11 @@ export interface D2SeedTimeoutSnapshot {
 		snapshotEnd: number;
 		output: number;
 		viewProof: number;
+		/** Issue #315 round 2 */
+		snapshotFrame: number;
+		snapshotEmpty: boolean;
+		snapshotHadSeed: boolean;
+		outputHadSeed: boolean;
 	};
 	observer: {
 		status: "collected" | "unavailable";
@@ -3650,6 +3661,24 @@ export interface D2SeedTimeoutSnapshot {
 		observerWrites: number;
 		frameObservations: number;
 		seedMatchedFrames: number;
+	};
+	/** Issue #315 round 2: the host's own summary (host.json) at the timeout.
+	 *  `frameWitnessEnabled:false` on a live host is the #324 shape. */
+	host: { readStatus: D2FileReadStatus; state: string | null; frameWitnessEnabled: boolean | null };
+	/** Issue #315 round 2: the UI commit policy's own public records. */
+	policy: {
+		status: "collected" | "unavailable";
+		events: number;
+		settled: boolean;
+		readyReason: string | null;
+		waitExpiredBudget: boolean;
+		waitExpiredCap: boolean;
+		notReadyReason: string | null;
+		publishabilityState: string | null;
+		deadlineState: string | null;
+		proofStatus: string | null;
+		committedViewSource: string | null;
+		committedContentKind: string | null;
 	};
 }
 
@@ -3669,8 +3698,10 @@ export function summarizeD2SeedTimeout(input: D2SeedTimeoutSummaryInput): D2Seed
 			bytes: input.runnerScreenLog.bytes,
 			sawSeedLine: input.runnerScreenLog.content.includes(input.seedLiteralLine),
 		},
-		transport: summarizeTransportRead(input.transport),
+		transport: summarizeTransportRead(input.transport, input.seedLiteralLine),
 		observer: summarizeObserverRead(input.observer, input.seedFrameMatches),
+		host: summarizeHostRead(input.host),
+		policy: summarizePolicyRead(input.policy),
 	};
 }
 
@@ -3713,14 +3744,24 @@ function summarizeChildEventsRead(read: { readStatus: D2FileReadStatus; content:
 }
 
 /** The trial's UI sockets are the tx `hello` records whose clientId starts
- *  with `ui-`; only rx counts on those ids are reported (never payloads). */
-function summarizeTransportRead(transport: { txLines: readonly D2TransportRecord[]; rxLines: readonly D2TransportRecord[] }): D2SeedTimeoutSnapshot["transport"] {
+ *  with `ui-`; only rx counts on those ids are reported. Payloads are never
+ *  reported either — only the seed/empty facts derived from them (issue #315
+ *  round 2): whether a `snapshot_frame` was delivered, whether the baseline
+ *  was the runner's empty one (`snapshot_begin.empty`), and whether the
+ *  snapshot or the live `output` stream carried the seed line. A seed line
+ *  split across two `output` chunks reads as false: false never proves absence. */
+function summarizeTransportRead(
+	transport: { txLines: readonly D2TransportRecord[]; rxLines: readonly D2TransportRecord[] },
+	seedLiteralLine: string,
+): D2SeedTimeoutSnapshot["transport"] {
 	const uiSockets = new Set<number>();
 	for (const line of transport.txLines) {
 		if (line.msg?.type === "hello" && typeof line.msg.clientId === "string" && line.msg.clientId.startsWith("ui-")) uiSockets.add(line.socketId);
 	}
-	const counts = { hello: 0, snapshotBegin: 0, snapshotEnd: 0, output: 0, viewProof: 0 };
-	if (uiSockets.size === 0) return { status: "unavailable", uiSockets: 0, ...counts };
+	const counts = { hello: 0, snapshotBegin: 0, snapshotEnd: 0, output: 0, viewProof: 0, snapshotFrame: 0 };
+	const facts = { snapshotEmpty: false, snapshotHadSeed: false, outputHadSeed: false };
+	if (uiSockets.size === 0) return { status: "unavailable", uiSockets: 0, ...counts, ...facts };
+	const carriesSeed = (msg: Record<string, unknown>): boolean => JSON.stringify(msg).includes(seedLiteralLine);
 	for (const line of transport.rxLines) {
 		if (!uiSockets.has(line.socketId)) continue;
 		switch (line.msg?.type) {
@@ -3729,12 +3770,19 @@ function summarizeTransportRead(transport: { txLines: readonly D2TransportRecord
 				break;
 			case "snapshot_begin":
 				counts.snapshotBegin += 1;
+				if (line.msg.empty === true) facts.snapshotEmpty = true;
+				if (carriesSeed(line.msg)) facts.snapshotHadSeed = true;
+				break;
+			case "snapshot_frame":
+				counts.snapshotFrame += 1;
+				if (carriesSeed(line.msg)) facts.snapshotHadSeed = true;
 				break;
 			case "snapshot_end":
 				counts.snapshotEnd += 1;
 				break;
 			case "output":
 				counts.output += 1;
+				if (carriesSeed(line.msg)) facts.outputHadSeed = true;
 				break;
 			case "view_proof":
 				counts.viewProof += 1;
@@ -3743,7 +3791,7 @@ function summarizeTransportRead(transport: { txLines: readonly D2TransportRecord
 				break;
 		}
 	}
-	return { status: "collected", uiSockets: uiSockets.size, ...counts };
+	return { status: "collected", uiSockets: uiSockets.size, ...counts, ...facts };
 }
 
 function summarizeObserverRead(
@@ -3757,6 +3805,93 @@ function summarizeObserverRead(
 		observerWrites: observer.writes.length,
 		frameObservations: observer.observations.filter((o) => o.kind === "frame").length,
 		seedMatchedFrames: observer.observations.filter((o) => seedFrameMatches(o)).length,
+	};
+}
+
+/** Issue #315 round 2: the host's own summary (host.json) at the timeout.
+ *  Only `state` and the witness `enabled` flag are kept. A missing, unreadable
+ *  or malformed file yields null facts with its read status — never a
+ *  collection error, and never a fabricated `false` (absent is null). */
+function summarizeHostRead(read: D2BoundedFileRead | null | undefined): D2SeedTimeoutSnapshot["host"] {
+	const unknown = { state: null, frameWitnessEnabled: null };
+	if (read === null || read === undefined) return { readStatus: "missing", ...unknown };
+	if (read.readStatus !== "ok" && read.readStatus !== "partial") return { readStatus: read.readStatus, ...unknown };
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(read.content);
+	} catch {
+		return { readStatus: read.readStatus, ...unknown };
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { readStatus: read.readStatus, ...unknown };
+	const record = parsed as Record<string, unknown>;
+	const witness = record.frameWitness;
+	const witnessRecord = witness !== null && typeof witness === "object" && !Array.isArray(witness) ? (witness as Record<string, unknown>) : null;
+	return {
+		readStatus: read.readStatus,
+		state: typeof record.state === "string" ? record.state : null,
+		frameWitnessEnabled: witnessRecord !== null && typeof witnessRecord.enabled === "boolean" ? witnessRecord.enabled : null,
+	};
+}
+
+const D2_POLICY_UNAVAILABLE: D2SeedTimeoutSnapshot["policy"] = Object.freeze({
+	status: "unavailable",
+	events: 0,
+	settled: false,
+	readyReason: null,
+	waitExpiredBudget: false,
+	waitExpiredCap: false,
+	notReadyReason: null,
+	publishabilityState: null,
+	deadlineState: null,
+	proofStatus: null,
+	committedViewSource: null,
+	committedContentKind: null,
+});
+
+/** Issue #315 round 2: the UI commit policy's own public records — the
+ *  `onDiagnostic` patches `attach_settle_ready` (details.readyReason leads)
+ *  and `attach_wait_expired` (details.phase is budget|cap). Only the string
+ *  facts the component already sanitized are kept, never tokens, screen text
+ *  or raw terminal data; a non-string value becomes null. The policy state is
+ *  read from these records, never from the component's private fields. */
+function summarizePolicyRead(policy: readonly unknown[] | null | undefined): D2SeedTimeoutSnapshot["policy"] {
+	if (!Array.isArray(policy)) return { ...D2_POLICY_UNAVAILABLE };
+	const str = (value: unknown): string | null => (typeof value === "string" ? value : null);
+	const asRecord = (value: unknown): Record<string, unknown> | null =>
+		value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+	let settled = false;
+	let readyReason: string | null = null;
+	let waitExpiredBudget = false;
+	let waitExpiredCap = false;
+	let last: Record<string, unknown> | null = null;
+	for (const event of policy) {
+		const patch = asRecord(event);
+		if (patch === null) continue;
+		const details = asRecord(patch.details) ?? {};
+		if (patch.code === "attach_settle_ready") {
+			settled = true;
+			readyReason = str(details.readyReason) ?? readyReason;
+			last = details;
+		} else if (patch.code === "attach_wait_expired") {
+			if (details.phase === "budget") waitExpiredBudget = true;
+			if (details.phase === "cap") waitExpiredCap = true;
+			last = details;
+		}
+	}
+	const committedView = last === null ? null : asRecord(last.committedView);
+	return {
+		status: "collected",
+		events: policy.length,
+		settled,
+		readyReason,
+		waitExpiredBudget,
+		waitExpiredCap,
+		notReadyReason: str(last?.notReadyReason),
+		publishabilityState: str(last?.publishabilityState),
+		deadlineState: str(last?.deadlineState),
+		proofStatus: str(last?.proofStatus),
+		committedViewSource: str(committedView?.source),
+		committedContentKind: str(committedView?.contentKind),
 	};
 }
 
@@ -3801,8 +3936,12 @@ function readBoundedFilePrefix(path: string): D2BoundedFileRead {
 export interface D2SeedTimeoutCollectInput {
 	childEventsPath: string;
 	runnerScreenLogPath: string;
+	/** Issue #315 round 2: the trial's host.json. */
+	hostJsonPath: string;
 	transport: { txLines: readonly D2TransportRecord[]; rxLines: readonly D2TransportRecord[] };
 	observer: D2ObserverWitness | null;
+	/** Issue #315 round 2: the component's onDiagnostic patches; null = unavailable. */
+	policy: readonly unknown[] | null;
 	seedFrameMatches: (observation: PresentationObservation) => boolean;
 	seedLiteralLine: string;
 }
@@ -3812,11 +3951,16 @@ export interface D2SeedTimeoutCollectInput {
 export function collectD2SeedTimeoutEvidence(input: D2SeedTimeoutCollectInput): D2SeedTimeoutSnapshot {
 	const childEvents = readBoundedFilePrefix(input.childEventsPath);
 	const runnerScreenLog = readBoundedFilePrefix(input.runnerScreenLogPath);
+	// Issue #315 round 2: host.json is read with the same bounded, nonblocking
+	// reader. A caller that omits the path (older harness) reads as missing.
+	const host = typeof input.hostJsonPath === "string" ? readBoundedFilePrefix(input.hostJsonPath) : undefined;
 	return summarizeD2SeedTimeout({
 		childEvents: { readStatus: childEvents.readStatus, content: childEvents.content },
 		runnerScreenLog: { readStatus: runnerScreenLog.readStatus, content: runnerScreenLog.content, bytes: runnerScreenLog.bytes },
+		host,
 		transport: input.transport,
 		observer: input.observer,
+		policy: input.policy,
 		seedFrameMatches: input.seedFrameMatches,
 		seedLiteralLine: input.seedLiteralLine,
 	});
@@ -3942,6 +4086,9 @@ async function runDSingle(iteration: number, trialDir: string, shape: DShape): P
 				collectD2SeedTimeoutEvidence({
 					childEventsPath: host!.eventsPath,
 					runnerScreenLogPath: P.screenLogPath(host!.root, host!.viewId),
+					// Issue #315 round 2: the host's own witness summary at the timeout —
+					// `frameWitness.enabled:false` on a live host is the #324 shape.
+					hostJsonPath: P.hostPath(host!.root, host!.viewId),
 					transport: { txLines: capture.txLines, rxLines: capture.rxLines },
 					observer:
 						side !== null
@@ -3949,6 +4096,9 @@ async function runDSingle(iteration: number, trialDir: string, shape: DShape): P
 						: null,
 					seedFrameMatches,
 					seedLiteralLine,
+					// The UI commit policy's own public records (mountRestartSide wires the
+					// component's onDiagnostic channel to side.diagnostics).
+					policy: side !== null ? side.diagnostics : null,
 				}),
 			(snapshot) => {
 				f0TimeoutEvidence = snapshot;

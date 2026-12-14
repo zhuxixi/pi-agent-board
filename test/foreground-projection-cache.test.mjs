@@ -98,3 +98,18 @@ test("forget drops the entry", () => {
 	const stale = status({ updatedAt: 100 });
 	assert.equal(cache.adopt("v1", stale), false);
 });
+
+test("nextStamp stays above the persisted floor even when the clock is behind it (issue #320)", () => {
+	const cache = createForegroundProjectionCache();
+	const realNow = Date.now;
+	Date.now = () => 1_000;
+	try {
+		const floor = 5_000; // a foregroundStamp persisted before a restart / clock rollback
+		assert.equal(cache.nextStamp("v1", floor), floor + 1);
+		assert.equal(cache.nextStamp("v1", floor), floor + 2, "the in-process counter still wins once it is ahead");
+		assert.equal(cache.nextStamp("v2"), 1_000, "no floor keeps the wall-clock behavior");
+		assert.equal(cache.nextStamp("v3", 900), 1_000, "a floor below the clock does not raise the stamp");
+	} finally {
+		Date.now = realNow;
+	}
+});

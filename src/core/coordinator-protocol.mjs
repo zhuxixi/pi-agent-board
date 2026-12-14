@@ -10,5 +10,10 @@
  * used to strand every foreground state write on extension updates).
  *
  * Version 3 adds mark_holding / clear_holding (issue #145).
+ *
+ * Version 4 changes the sync_foreground decision contract (issue #320): a
+ * projection strictly older than the view's recorded foregroundStamp is
+ * rejected as stale_projection. A long-lived version-3 coordinator would keep
+ * applying every projection wholesale, so it must be replaced, not served.
  */
-export const COORDINATOR_PROTOCOL_VERSION = 3;
+export const COORDINATOR_PROTOCOL_VERSION = 4;

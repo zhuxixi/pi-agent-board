@@ -53,8 +53,18 @@ export function createForegroundProjectionCache() {
 	/** @type {Map<string, number>} */
 	const stamps = new Map();
 
-	function nextStamp(viewId) {
-		const stamp = Math.max(Date.now(), (stamps.get(viewId) ?? 0) + 1);
+	/**
+	 * Issue #320: `floor` is the view's persisted `foregroundStamp` — the last
+	 * stamp the coordinator applied. A restarted process (empty counter) or a
+	 * clock that moved backwards must still allocate ABOVE it: the coordinator
+	 * rejects anything strictly older, so a stamp below the floor would freeze
+	 * the view (every later beat rejected as stale_projection).
+	 * @param {string} viewId
+	 * @param {number} [floor]
+	 */
+	function nextStamp(viewId, floor = 0) {
+		const last = stamps.get(viewId) ?? 0;
+		const stamp = Math.max(Date.now(), last + 1, floor + 1);
 		stamps.set(viewId, stamp);
 		return stamp;
 	}
