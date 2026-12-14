@@ -7,6 +7,35 @@ import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
 import { isMain, readWorkerConfig, reportWorkerError, requireStoreGeneration } from "../src/remote/worker-config.mjs";
 
+export const DEFAULT_PROGRESS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_PROGRESS_MAX_PER_SESSION = 1000;
+export const DEFAULT_PROGRESS_RETENTION_INTERVAL_MS = 60 * 60 * 1000;
+
+/** Periodically expire retained progress, hosted observations, and publication keys. */
+export function startProgressRetention(store, {
+	intervalMs = DEFAULT_PROGRESS_RETENTION_INTERVAL_MS,
+	maxAgeMs = DEFAULT_PROGRESS_MAX_AGE_MS,
+	maxPerSession = DEFAULT_PROGRESS_MAX_PER_SESSION,
+	now = Date.now,
+} = {}) {
+	const sweep = () => {
+		try {
+			store.expireProgress({ now: now(), maxAgeMs, maxPerSession });
+		} catch {
+			// Best-effort retention must never crash a live executor.
+		}
+	};
+	sweep();
+	const timer = setInterval(sweep, intervalMs);
+	timer.unref?.();
+	return {
+		sweep,
+		stop() {
+			clearInterval(timer);
+		},
+	};
+}
+
 async function main() {
 	const { boardRoot: root, executorDatabasePath, executorSocketPath, registry, generation, workerId, piCommand } = readWorkerConfig();
 	const fd = systemdListenerFd(executorSocketPath);
@@ -18,9 +47,11 @@ async function main() {
 	const executorStore = openRequestStore(executorDatabasePath);
 	let receipts;
 	let handoff;
+	let retention;
 	try {
 		requireStoreGeneration(executorStore, generation);
 		receipts = openReceiptStore(executorDatabasePath);
+		retention = startProgressRetention(executorStore);
 		const service = createService({
 			root, defaultCwd: root, piCommand, piArgsPrefix: [],
 			ptyRunnerScript: fileURLToPath(new URL("./pty-runner.mjs", import.meta.url)),
@@ -33,6 +64,7 @@ async function main() {
 			handoff.server.listen({ fd }, resolve);
 		});
 	} catch (error) {
+		retention?.stop();
 		await handoff?.close();
 		receipts?.close();
 		executorStore.close();
@@ -42,6 +74,7 @@ async function main() {
 	const close = async () => {
 		if (closing) return;
 		closing = true;
+		retention?.stop();
 		await handoff.close();
 		receipts.close();
 		executorStore.close();

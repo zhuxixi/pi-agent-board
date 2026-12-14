@@ -406,6 +406,8 @@ export function createExecutorAdapter({
 	function publishArchiveTransition(receipt, queue, state) {
 		const { generation, principalId, requestId, sessionId } = receipt;
 		const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
+		// Session snapshots outlive progress retention; do not re-emit an already-recorded archive transition after published_events ages out.
+		if (snapshot?.archive?.requestId === requestId && (snapshot.archive.state === state || snapshot.archive.state === "archived")) return;
 		const { observations = [], ...durableQueue } = queue;
 		executorStore.commitExecutorQueue({ generation, queue: durableQueue, observations,
 			eventKey: JSON.stringify(["archive", generation, principalId, requestId, sessionId, state]),

@@ -160,7 +160,7 @@ sudo systemctl restart "$api_unit"
 test "$(systemctl show -p MainPID --value "$exec_unit")" = "$exec_pid"
 ```
 
-Expect `pi-board-api:pi-board-api 600`, no inherited inode, and executor-owned per-host control sockets. The API and executor have different `ControlGroup` values. Reattach after the API restart and verify the same host and run IDs, output and eventual settlement. For the full shutdown, start a separate turn and capture the executor cgroup before stopping anything.
+Expect `pi-board-api:pi-board-api 600`, no inherited inode, and executor-owned per-host control sockets. The API and executor have different `ControlGroup` values. Reattach after the API restart and verify the same host and run IDs, output and eventual settlement. Both `pi-agent-board-remote-api.service` and `pi-agent-board-remote-executor.service` configure `Restart=on-failure`: if the executor crashes or disconnects during a recovery pass and leaves admission in `outcome_unknown`, the API stops admitting new writes, drains in-flight `503 outcome_unknown` responses, and exits with status `1` so systemd starts a replacement API that reconciles cleanly on startup once the executor is back. Planned full shutdowns via `systemctl stop` send `SIGTERM` (exit `0`) and do not trigger automatic restarts. For the full shutdown, start a separate turn and capture the executor cgroup before stopping anything.
 
 ```bash
 cg=$(systemctl show -p ControlGroup --value "$exec_unit")

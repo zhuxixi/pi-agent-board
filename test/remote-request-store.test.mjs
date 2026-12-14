@@ -348,3 +348,53 @@ test("progress: bounded replay pages preserve contiguous cursors", (t) => {
 	}
 	assert.deepEqual(applied, committed.map((event) => event.cursor));
 });
+
+test("retention: expireProgress prunes hosted_observations and published_events by age and per-session cap, including migrated databases", (t) => {
+	const db = testDatabase(t);
+	// Simulate an older database schema that predates created_at / session_id columns.
+	const legacy = new DatabaseSync(db.path);
+	legacy.exec(`
+		CREATE TABLE hosted_observations (
+			generation TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			observation_id TEXT NOT NULL,
+			observation TEXT NOT NULL,
+			PRIMARY KEY (generation, session_id, observation_id)
+		);
+		CREATE TABLE published_events (
+			event_key TEXT PRIMARY KEY
+		);
+		INSERT INTO hosted_observations(generation, session_id, observation_id, observation)
+		VALUES ('g1', 's1', 'obs-legacy', '{"observationId":"obs-legacy"}');
+		INSERT INTO published_events(event_key) VALUES ('legacy-key-1'), ('legacy-key-2'), ('legacy-key-3');
+	`);
+	legacy.close();
+
+	const store = db.open();
+	store.setGeneration("g1");
+	for (let i = 1; i <= 4; i++) {
+		store.commitExecutorQueue({
+			generation: "g1",
+			queue: { sessionId: "s1", entries: [] },
+			observations: [{ observationId: `obs-${i}`, kind: "progress" }],
+			eventKey: `pub-s1-${i}`,
+			event: { sessionId: "s1", kind: "observation", payload: { i }, now: i === 1 ? 10 : 8 * DAY_MS + i },
+		});
+	}
+	assert.equal(store.listHostedObservations("g1", "s1").length, 5);
+
+	// Age cutoff removes obs-1 and pub-s1-1; per-session cap (2) trims oldest remaining entries.
+	store.expireProgress({ now: 8 * DAY_MS + 100, maxAgeMs: 7 * DAY_MS, maxPerSession: 2 });
+	assert.deepEqual(
+		store.listHostedObservations("g1", "s1").map((o) => o.observationId),
+		["obs-3", "obs-4"],
+	);
+	const inspect = new DatabaseSync(db.path);
+	t.after(() => inspect.close());
+	const remainingS1Keys = inspect.prepare("SELECT event_key FROM published_events WHERE session_id = 's1' ORDER BY rowid").all().map((r) => r.event_key);
+	assert.deepEqual(remainingS1Keys, ["pub-s1-3", "pub-s1-4"]);
+	const remainingNullKeys = inspect.prepare("SELECT event_key FROM published_events WHERE session_id IS NULL ORDER BY rowid").all().map((r) => r.event_key);
+	assert.deepEqual(remainingNullKeys, ["legacy-key-2", "legacy-key-3"]);
+	// Session snapshot remains intact after retention.
+	assert.deepEqual(store.getSessionSnapshot("s1")?.snapshot, { i: 4 });
+});

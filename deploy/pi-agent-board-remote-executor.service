@@ -18,4 +18,6 @@ WorkingDirectory=/var/lib/pi-board-executor
 ExecStart=/opt/pi-agent-board-remote/bin/node /opt/pi-agent-board-remote/runner/remote-executor.mjs
 KillMode=control-group
 TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=2s
 NoNewPrivileges=yes

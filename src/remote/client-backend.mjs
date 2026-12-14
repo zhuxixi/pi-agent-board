@@ -3,15 +3,40 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import https from "node:https";
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 45_000;
+const DEFAULT_MUTATION_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_MUTATIONS = 64;
+const UNRESOLVED_HTTP_CODES = new Set(["needs_answer", "recovery_required", "stale_worker_generation", "outcome_unknown"]);
+
 /** Dashboard-facing HTTPS client for one authorized worker. */
-export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, workerIdFallback = null }) {
+export function createRemoteBackend({
+	baseUrl,
+	certificate,
+	ca,
+	cacheDir,
+	workerIdFallback = null,
+	requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+	streamIdleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+	mutationTtlMs = DEFAULT_MUTATION_TTL_MS,
+	maxMutations = DEFAULT_MAX_MUTATIONS,
+	now = Date.now,
+}) {
 	if (!baseUrl || !certificate || !cacheDir) throw new TypeError("baseUrl, certificate, and cacheDir are required");
 	const url = new URL(baseUrl);
 	if (url.protocol !== "https:") throw new TypeError("remote backend requires HTTPS");
 	mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
 	const snapshotPath = join(cacheDir, "sessions.json");
 	const mutationPath = join(cacheDir, "mutations.json");
-	const agent = new https.Agent({ cert: certificate.cert ?? certificate, key: certificate.key, ca, rejectUnauthorized: true, minVersion: "TLSv1.3", maxVersion: "TLSv1.3" });
+	const agent = new https.Agent({
+		cert: certificate.cert ?? certificate,
+		key: certificate.key,
+		ca,
+		rejectUnauthorized: true,
+		minVersion: "TLSv1.3",
+		maxVersion: "TLSv1.3",
+		keepAlive: true,
+	});
 	const workerCache = readJson(join(cacheDir, "worker.json"), {});
 	let generation = workerCache.generation ?? null;
 	let workerId = workerCache.workerId || workerIdFallback;
@@ -25,16 +50,47 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 	const sending = new Set();
 	const retryTimers = new Set();
 
+	function pruneMutations() {
+		const cutoff = now() - mutationTtlMs;
+		mutations = mutations.filter((item) => !Number.isFinite(item.createdAt) || item.createdAt >= cutoff);
+		if (mutations.length > maxMutations) mutations = mutations.slice(-maxMutations);
+	}
+	function removeMutation(requestId) {
+		mutations = mutations.filter((item) => item.requestId !== requestId);
+	}
+	pruneMutations();
+
 	function save() {
 		if (closed) return;
+		pruneMutations();
 		writeFileSync(snapshotPath, JSON.stringify(snapshots), { mode: 0o600 });
 		writeFileSync(mutationPath, JSON.stringify(mutations), { mode: 0o600 });
 	}
 	function request(method, path, body, headers = {}) {
 		return new Promise((resolve, reject) => {
-			const req = https.request(new URL(path, url), { method, agent, headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers } }, (res) => {
+			let settled = false;
+			let timer = null;
+			const finish = (fn, value) => {
+				if (settled) return;
+				settled = true;
+				if (timer !== null) clearTimeout(timer);
+				fn(value);
+			};
+			const timeoutError = () => {
+				const error = new Error("remote_request_timeout");
+				error.code = "remote_request_timeout";
+				return error;
+			};
+			const req = https.request(new URL(path, url), {
+				method,
+				agent,
+				timeout: requestTimeoutMs,
+				headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
+			}, (res) => {
 				const chunks = [];
 				res.on("data", (chunk) => chunks.push(chunk));
+				res.on("error", (error) => finish(reject, error));
+				res.on("aborted", () => finish(reject, new Error("remote_response_aborted")));
 				res.on("end", () => {
 					let result;
 					try { result = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { result = {}; }
@@ -42,11 +98,16 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 						const error = new Error(result.code ?? `remote_http_${res.statusCode}`);
 						error.status = res.statusCode;
 						error.code = result.code;
-						reject(error);
-					} else resolve(result);
+						finish(reject, error);
+					} else finish(resolve, result);
 				});
 			});
-			req.on("error", reject);
+			req.on("timeout", () => req.destroy(timeoutError()));
+			req.on("error", (error) => finish(reject, error));
+			if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
+				timer = setTimeout(() => req.destroy(timeoutError()), requestTimeoutMs);
+				timer.unref?.();
+			}
 			if (body !== undefined) req.write(JSON.stringify(body));
 			req.end();
 		});
@@ -69,6 +130,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 			generation = result.generation;
 			writeFileSync(join(cacheDir, "worker.json"), JSON.stringify({ generation, workerId }), { mode: 0o600 });
 			workspacesCache = result.workspaces ?? [];
+			pruneMutations();
 			for (const mutation of [...mutations]) {
 				if (sending.has(mutation.requestId)) continue;
 				if (mutation.generation !== generation) {
@@ -86,7 +148,11 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 					const receipt = await sendMutation(mutation);
 					applyReceipt(mutation, receipt);
 				} catch (error) {
-					mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" || error.status === undefined ? "outcome_unknown" : "rejected";
+					if (isTerminalRejection(error, mutation.payload === null)) {
+						removeMutation(mutation.requestId);
+					} else {
+						mutation.notice = mutationErrorNotice(error);
+					}
 					save();
 				}
 			}
@@ -122,7 +188,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 		let path = `/v1/sessions/${encodeURIComponent(id)}/events`;
 		if (entry?.cursor) path += `?after=${encodeURIComponent(entry.cursor)}`;
 		const req = https.get(new URL(path, url), { agent, headers: entry?.cursor ? { "Last-Event-ID": entry.cursor } : {} });
-		const stream = { req, response: null, buffer: "", closed: false, retryTimer: null, lost: false };
+		const stream = { req, response: null, buffer: "", closed: false, retryTimer: null, idleTimer: null, lost: false };
 		streams.set(id, stream);
 		const lost = () => {
 			if (stream.closed || stream.lost || closed) return;
@@ -133,16 +199,25 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 			closeStream(id);
 			scheduleReconnect(id, stream);
 		};
+		const armIdleTimer = () => {
+			if (stream.idleTimer) clearTimeout(stream.idleTimer);
+			if (!Number.isFinite(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0) return;
+			stream.idleTimer = setTimeout(lost, streamIdleTimeoutMs);
+			stream.idleTimer.unref?.();
+		};
+		armIdleTimer();
 		req.on("socket", (socket) => socket.once("close", lost));
 		req.on("response", (res) => {
 			stream.response = res;
 			res.socket?.once("close", lost);
 			if (res.statusCode !== 200) { lost(); return; }
+			armIdleTimer();
 			res.setEncoding("utf8");
 			res.on("aborted", lost);
 			res.on("end", lost);
 			res.on("close", lost);
 			res.on("data", (chunk) => {
+				armIdleTimer();
 				stream.buffer += chunk;
 				for (let end; (end = stream.buffer.indexOf("\n\n")) >= 0;) {
 					const frame = stream.buffer.slice(0, end); stream.buffer = stream.buffer.slice(end + 2);
@@ -161,12 +236,12 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 		retryTimers.add(stream.retryTimer);
 		stream.retryTimer.unref?.();
 	}
-	function closeStream(id) { const stream = streams.get(id); if (!stream) return; stream.closed = true; clearTimeout(stream.retryTimer); retryTimers.delete(stream.retryTimer); streams.delete(id); stream.response?.destroy(); stream.req.destroy(); }
+	function closeStream(id) { const stream = streams.get(id); if (!stream) return; stream.closed = true; clearTimeout(stream.retryTimer); clearTimeout(stream.idleTimer); retryTimers.delete(stream.retryTimer); streams.delete(id); stream.response?.destroy(); stream.req.destroy(); }
 	function applyReceipt(mutation, receipt) {
 		const outcome = receiptOutcome(receipt.state);
 		mutation.payload = null;
 		if (outcome.pending) mutation.notice = outcome.pending;
-		else mutations = mutations.filter((item) => item.requestId !== mutation.requestId);
+		else removeMutation(mutation.requestId);
 		save();
 		return outcome;
 	}
@@ -177,7 +252,7 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 	}
 	async function mutate(kind, id, payload) {
 		const requestId = randomUUID();
-		const mutation = { requestId, generation, kind, sessionId: id, payload, notice: null };
+		const mutation = { requestId, generation, kind, sessionId: id, payload, notice: null, createdAt: now() };
 		mutations.push(mutation);
 		sending.add(requestId);
 		save();
@@ -185,15 +260,27 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 			const receipt = await sendMutation(mutation);
 			const outcome = applyReceipt(mutation, receipt);
 			if (outcome.error) return { ok: false, error: outcome.error, receipt };
-			if (kind === "create" && receipt.sessionId) return { ok: true, viewId: receipt.sessionId, receipt };
+			if (kind === "create" && receipt.sessionId) {
+				return {
+					ok: true,
+					viewId: receipt.sessionId,
+					...(workerId ? { rowKey: `remote:${workerId}:${receipt.sessionId}` } : {}),
+					receipt,
+				};
+			}
 			if (outcome.pending && kind === "follow_up") return { ok: true, queued: true, receipt };
 			if (outcome.observed && kind !== "archive") return { ok: true, sent: true, receipt };
 			return { ok: true, receipt };
 		} catch (error) {
-			mutation.notice = error.code === "needs_answer" ? "needs_answer" : error.code === "recovery_required" || error.code === "stale_worker_generation" ? "recovery_required" : error.code === "outcome_unknown" || error.status === undefined ? "outcome_unknown" : "rejected";
-			mutation.payload = null;
+			const notice = mutationErrorNotice(error);
+			if (isTerminalRejection(error, false)) {
+				removeMutation(requestId);
+			} else {
+				mutation.notice = notice;
+				mutation.payload = null;
+			}
 			save();
-			return { ok: false, error: mutation.notice };
+			return { ok: false, error: notice };
 		} finally {
 			sending.delete(requestId);
 		}
@@ -230,6 +317,18 @@ export function createRemoteBackend({ baseUrl, certificate, ca, cacheDir, worker
 		unresolvedOperations: () => mutations.map(({ requestId, kind, sessionId, notice, generation }) => ({ requestId, kind, sessionId, notice, generation })),
 		async close() { closed = true; for (const timer of retryTimers) clearTimeout(timer); retryTimers.clear(); for (const id of [...streams.keys()]) closeStream(id); agent.destroy(); if (refreshing) await refreshing.catch(() => {}); },
 	};
+}
+
+function mutationErrorNotice(error) {
+	if (error.code === "needs_answer") return "needs_answer";
+	if (error.code === "recovery_required" || error.code === "stale_worker_generation") return "recovery_required";
+	if (error.code === "outcome_unknown" || error.status === undefined || error.status >= 500) return "outcome_unknown";
+	return "rejected";
+}
+
+function isTerminalRejection(error, isReceiptLookup) {
+	if (isReceiptLookup && (error.status === 404 || error.code === "operation_not_found")) return true;
+	return Number.isInteger(error.status) && error.status >= 400 && error.status < 500 && !UNRESOLVED_HTTP_CODES.has(error.code);
 }
 
 function receiptOutcome(state) {

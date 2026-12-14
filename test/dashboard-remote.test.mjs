@@ -12,7 +12,7 @@ import { createRemoteBackend } from "../src/remote/client-backend.mjs";
 import { groupRowsByFolder } from "../src/core/rows.mjs";
 
 const harness = fileURLToPath(new URL("../test-support/dashboard-remote-harness.ts", import.meta.url));
-async function fakeRemote(t, handler) {
+async function fakeRemote(t, handler, backendOpts = {}) {
 	const dir=mkdtempSync(join(tmpdir(),"remote-client-")); const run=(...args)=>execFileSync("openssl",args,{stdio:["ignore","ignore","pipe"]});
 	run("req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=Test CA","-keyout",join(dir,"ca.key"),"-out",join(dir,"ca.pem"));
 	run("req","-newkey","rsa:2048","-nodes","-subj","/CN=localhost","-keyout",join(dir,"server.key"),"-out",join(dir,"server.csr"));
@@ -21,7 +21,7 @@ async function fakeRemote(t, handler) {
 	run("req","-newkey","rsa:2048","-nodes","-subj","/CN=client","-keyout",join(dir,"client.key"),"-out",join(dir,"client.csr"));
 	writeFileSync(join(dir,"cext"),"extendedKeyUsage=clientAuth\n");run("x509","-req","-in",join(dir,"client.csr"),"-CA",join(dir,"ca.pem"),"-CAkey",join(dir,"ca.key"),"-CAcreateserial","-days","1","-extfile",join(dir,"cext"),"-out",join(dir,"client.pem"));
 	const server=https.createServer({key:readFileSync(join(dir,"server.key")),cert:readFileSync(join(dir,"server.pem")),ca:readFileSync(join(dir,"ca.pem")),requestCert:true,rejectUnauthorized:true},handler); await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-	const cacheDir=join(dir,"cache"),port=server.address().port;const backend=createRemoteBackend({baseUrl:`https://127.0.0.1:${port}`,certificate:{cert:readFileSync(join(dir,"client.pem")),key:readFileSync(join(dir,"client.key"))},ca:readFileSync(join(dir,"ca.pem")),cacheDir});
+	const cacheDir=join(dir,"cache"),port=server.address().port;const backend=createRemoteBackend({baseUrl:`https://127.0.0.1:${port}`,certificate:{cert:readFileSync(join(dir,"client.pem")),key:readFileSync(join(dir,"client.key"))},ca:readFileSync(join(dir,"ca.pem")),cacheDir,...backendOpts});
 	t.after(async()=>{await backend.close();await new Promise(resolve=>server.close(resolve));rmSync(dir,{recursive:true,force:true});});return{backend,cacheDir,server,connection:{baseUrl:`https://127.0.0.1:${port}`,certificate:{cert:readFileSync(join(dir,"client.pem"),"utf8"),key:readFileSync(join(dir,"client.key"),"utf8")},ca:readFileSync(join(dir,"ca.pem"),"utf8")}};
 }
 test("remote workspace grouping",()=>{const rows=["a","b","c"].map(id=>({meta:{id,name:id,cwd:"/work",repoCwd:"/work",remote:{workerId:"worker",workspaceId:"pilot"},createdAt:1},state:{semanticState:"working",summary:`preview ${id}`},alive:true,hostAlive:true}));const groups=groupRowsByFolder(rows,Date.now());assert.equal(groups.reduce((sum,g)=>sum+g.rowCount,0),3);assert.equal(groups.flatMap(g=>g.folders).length,1);});
@@ -159,4 +159,157 @@ test("production receipt states reconcile queued and lost acknowledgements", asy
 	assert.equal((await f.backend.reply("s1", "interrupted")).error, "interrupted");
 	assert.deepEqual(f.backend.unresolvedOperations().map(({ notice }) => notice), ["queued"]);
 	assert.doesNotMatch(readFileSync(join(f.cacheDir, "mutations.json"), "utf8"), /lost ack/);
+});
+
+test("request timeout settles stalled refresh, marks snapshots stale, and recovers on next poll", async (t) => {
+	let stallWorkspaces = false;
+	const stalledResponses = [];
+	const f = await fakeRemote(t, (req, res) => {
+		if (req.url === "/v1/workspaces") {
+			if (stallWorkspaces) {
+				stalledResponses.push(res);
+				return;
+			}
+			return json(res, { workerId: "w", generation: "g1", workspaces: [{ workspaceId: "ws" }] });
+		}
+		if (req.url === "/v1/sessions?includeArchived=true") {
+			return json(res, { sessions: [{ sessionId: "s1", workspaceId: "ws", name: "S", state: "working" }] });
+		}
+		if (req.url.startsWith("/v1/sessions/s1/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write('event: snapshot\ndata: {"cursor":"c1","snapshot":{"sessionId":"s1","workspaceId":"ws","state":"working"}}\n\n');
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	}, { requestTimeoutMs: 80 });
+	t.after(() => { for (const res of stalledResponses) res.destroy(); });
+	await f.backend.refresh();
+	await waitFor(() => readCache(f.cacheDir).s1?.cursor === "c1");
+	assert.equal(f.backend.isConnected(), true);
+	assert.equal(f.backend.rows().find((row) => row.meta.id === "s1")?.stale, false);
+
+	stallWorkspaces = true;
+	await f.backend.refresh();
+	assert.equal(f.backend.isConnected(), false);
+	assert.equal(f.backend.rows().find((row) => row.meta.id === "s1")?.stale, true);
+
+	stallWorkspaces = false;
+	await f.backend.refresh();
+	assert.equal(f.backend.isConnected(), true);
+});
+
+test("SSE idle heartbeat timeout marks session stale and reconnects, while heartbeats keep it fresh", async (t) => {
+	let eventCount = 0;
+	let streamResponse = null;
+	const eventUrls = [];
+	const f = await fakeRemote(t, (req, res) => {
+		if (req.url === "/v1/workspaces") return json(res, { workerId: "w", generation: "g1", workspaces: [{ workspaceId: "ws" }] });
+		if (req.url === "/v1/sessions?includeArchived=true") return json(res, { sessions: [{ sessionId: "s1", workspaceId: "ws", name: "S", state: "working" }] });
+		if (req.url.startsWith("/v1/sessions/s1/events")) {
+			eventCount++;
+			eventUrls.push(req.url);
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			streamResponse = res;
+			const cursor = eventCount === 1 ? "c1" : "c2";
+			res.write(`event: snapshot\ndata: {"cursor":"${cursor}","snapshot":{"sessionId":"s1","workspaceId":"ws","state":"working"}}\n\n`);
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	}, { streamIdleTimeoutMs: 140 });
+	await f.backend.refresh();
+	await waitFor(() => readCache(f.cacheDir).s1?.cursor === "c1");
+	// Heartbeats sent before the idle deadline keep the stream fresh without resetting it.
+	await sleep(70);
+	streamResponse.write(": heartbeat\n\n");
+	await sleep(70);
+	assert.equal(eventCount, 1);
+	assert.equal(readCache(f.cacheDir).s1?.stale, false);
+
+	// Going silent past streamIdleTimeoutMs marks the snapshot stale and triggers reconnect.
+	await waitFor(() => readCache(f.cacheDir).s1?.stale === true);
+	await waitFor(() => eventCount >= 2);
+	assert.ok(eventUrls.some((path) => path.includes("after=c1")));
+	await waitFor(() => readCache(f.cacheDir).s1?.cursor === "c2" && readCache(f.cacheDir).s1?.stale === false);
+});
+
+test("terminal 4xx and 404 operation_not_found evict mutations instead of polling forever, and cap/TTL bound mutations", async (t) => {
+	let nowMs = 1_000;
+	let operationLookups = 0;
+	let mode = "busy";
+	const f = await fakeRemote(t, (req, res) => {
+		if (req.url === "/v1/workspaces") return json(res, { workerId: "w", generation: "g1", workspaces: [{ workspaceId: "ws" }] });
+		if (req.url === "/v1/sessions?includeArchived=true") return json(res, { sessions: [] });
+		if (req.url.startsWith("/v1/operations/")) {
+			operationLookups++;
+			res.writeHead(404, { "content-type": "application/json" });
+			res.end(JSON.stringify({ code: "operation_not_found" }));
+			return;
+		}
+		if (req.method === "POST") {
+			req.resume();
+			req.on("end", () => {
+				if (mode === "busy") {
+					res.writeHead(409, { "content-type": "application/json" });
+					res.end(JSON.stringify({ code: "workspace_busy" }));
+				} else if (mode === "needs_answer") {
+					res.writeHead(409, { "content-type": "application/json" });
+					res.end(JSON.stringify({ code: "needs_answer" }));
+				} else if (mode === "queued") {
+					json(res, { requestId: req.headers["idempotency-key"], state: "queued" });
+				} else {
+					req.socket.destroy();
+				}
+			});
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	}, { now: () => nowMs, maxMutations: 2, mutationTtlMs: 5_000 });
+	await f.backend.refresh();
+
+	// 1. Terminal 4xx (workspace_busy) is evicted immediately; never polls GET /v1/operations.
+	mode = "busy";
+	const busy = await f.backend.dispatch("start", { workspaceId: "ws" });
+	assert.equal(busy.ok, false);
+	assert.equal(busy.error, "rejected");
+	assert.deepEqual(f.backend.unresolvedOperations(), []);
+	await f.backend.refresh();
+	assert.equal(operationLookups, 0);
+
+	// 2. Pre-admission 409 (needs_answer) is evicted once GET /v1/operations confirms 404 operation_not_found.
+	mode = "needs_answer";
+	const blocked = await f.backend.reply("s1", "hello");
+	assert.equal(blocked.error, "needs_answer");
+	assert.equal(f.backend.unresolvedOperations().length, 1);
+	await f.backend.refresh();
+	assert.equal(operationLookups, 1);
+	assert.deepEqual(f.backend.unresolvedOperations(), []);
+	await f.backend.refresh();
+	assert.equal(operationLookups, 1, "evicted 404 mutation must not be polled again");
+
+	// 3. Cap (maxMutations=2) and TTL (mutationTtlMs=5000) bound unresolved entries.
+	mode = "queued";
+	await f.backend.reply("s1", "first");
+	nowMs += 1_000;
+	await f.backend.reply("s1", "second");
+	nowMs += 1_000;
+	await f.backend.reply("s1", "third");
+	assert.equal(f.backend.unresolvedOperations().length, 2, "mutations list is capped at maxMutations");
+	nowMs += 6_000;
+	// Next save/refresh prunes expired mutations.
+	await f.backend.refresh();
+	assert.deepEqual(f.backend.unresolvedOperations(), []);
+});
+
+test("remote dispatch returns rowKey and dashboard selects it, guards missing workspace, and counts local skipped accurately", () => {
+	const probe = fileURLToPath(new URL("../test-support/dashboard-remote-ux-probe.ts", import.meta.url));
+	const out = execFileSync(process.execPath, ["--experimental-transform-types", probe], { encoding: "utf8", timeout: 30_000 });
+	const result = JSON.parse(out);
+	assert.equal(result.localDispatchesWhenMissingWorkspace, 0, "remote mode must not silently fall back to local dispatch");
+	assert.equal(result.missingWorkspaceWarning, "Select a workspace");
+	assert.equal(result.selectedAfterRemoteDispatch, "remote:worker-a:sess-1");
+	assert.match(result.mixedDoneConfirmPrompt, /1 will be skipped\./, "remote rows are not double-counted in local skipped total");
+	assert.doesNotMatch(result.mixedDoneConfirmPrompt, /2 will be skipped\./);
 });

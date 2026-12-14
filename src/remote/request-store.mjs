@@ -69,6 +69,7 @@ export function openRequestStore(dbPath) {
 			session_id TEXT NOT NULL,
 			observation_id TEXT NOT NULL,
 			observation TEXT NOT NULL,
+			created_at INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (generation, session_id, observation_id)
 		);
 		CREATE TABLE IF NOT EXISTS checkout_reservations (
@@ -88,11 +89,21 @@ export function openRequestStore(dbPath) {
 			workspace_ids TEXT NOT NULL
 		);
 		CREATE TABLE IF NOT EXISTS published_events (
-			event_key TEXT PRIMARY KEY
+			event_key TEXT PRIMARY KEY,
+			session_id TEXT,
+			created_at INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE INDEX IF NOT EXISTS checkout_reservations_workspace ON checkout_reservations(workspace_id);
 		CREATE INDEX IF NOT EXISTS operations_request_id ON operations(request_id);
 		CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
+	`);
+	ensureColumn(db, "hosted_observations", "created_at", "INTEGER NOT NULL DEFAULT 0");
+	ensureColumn(db, "published_events", "session_id", "TEXT");
+	ensureColumn(db, "published_events", "created_at", "INTEGER NOT NULL DEFAULT 0");
+	db.exec(`
+		CREATE INDEX IF NOT EXISTS hosted_observations_created_at ON hosted_observations(created_at);
+		CREATE INDEX IF NOT EXISTS published_events_created_at ON published_events(created_at);
+		CREATE INDEX IF NOT EXISTS published_events_session_id ON published_events(session_id);
 	`);
 	// Upgrade databases created before snapshots were separated from history.
 	db.exec(`
@@ -371,7 +382,8 @@ export function openRequestStore(dbPath) {
 	// Retain publication keys independently of replay history so recovery stays idempotent.
 	function appendSessionEventOnce(eventKey, event) {
 		return transaction(db, () => {
-			const { changes } = db.prepare("INSERT OR IGNORE INTO published_events(event_key) VALUES (?)").run(eventKey);
+			const createdAt = Number.isFinite(event?.now) ? event.now : 0;
+			const { changes } = db.prepare("INSERT OR IGNORE INTO published_events(event_key, session_id, created_at) VALUES (?, ?, ?)").run(eventKey, event?.sessionId ?? null, createdAt);
 			if (changes === 1) writeSessionEvent(event);
 		});
 	}
@@ -397,14 +409,15 @@ export function openRequestStore(dbPath) {
 	// Commit queue state, raw keyed evidence, and its public cursor before ACK.
 	function commitExecutorQueue({ generation, queue, observations, event, eventKey }) {
 		return transaction(db, () => {
+			const createdAt = Number.isFinite(event?.now) ? event.now : 0;
 			if (eventKey !== undefined) {
-				const { changes } = db.prepare("INSERT OR IGNORE INTO published_events(event_key) VALUES (?)").run(eventKey);
+				const { changes } = db.prepare("INSERT OR IGNORE INTO published_events(event_key, session_id, created_at) VALUES (?, ?, ?)").run(eventKey, event?.sessionId ?? queue.sessionId ?? null, createdAt);
 				if (changes === 0) return;
 			}
 			const insert = db.prepare(`INSERT OR IGNORE INTO hosted_observations
-				(generation, session_id, observation_id, observation) VALUES (?, ?, ?, ?)`);
+				(generation, session_id, observation_id, observation, created_at) VALUES (?, ?, ?, ?, ?)`);
 			for (const observation of observations) {
-				insert.run(generation, queue.sessionId, observation.observationId, encodeJson(observation));
+				insert.run(generation, queue.sessionId, observation.observationId, encodeJson(observation), createdAt);
 			}
 			db.prepare(`INSERT INTO executor_queues(session_id, generation, queue) VALUES (?, ?, ?)
 				ON CONFLICT(session_id) DO UPDATE SET generation = excluded.generation, queue = excluded.queue`)
@@ -478,9 +491,9 @@ export function openRequestStore(dbPath) {
 	function expireProgress({ now, maxAgeMs, maxPerSession }) {
 		transaction(db, () => {
 			const cutoff = now - maxAgeMs;
-			db.prepare("DELETE FROM events WHERE created_at < ?").run(cutoff);
-
 			const keep = Math.max(1, Math.trunc(maxPerSession));
+
+			db.prepare("DELETE FROM events WHERE created_at < ?").run(cutoff);
 			const sessions = db.prepare("SELECT session_id AS sessionId, COUNT(*) AS count FROM events GROUP BY session_id").all();
 			for (const session of sessions) {
 				const excess = session.count - keep;
@@ -492,6 +505,52 @@ export function openRequestStore(dbPath) {
 						ORDER BY seq LIMIT ?
 					)
 				`).run(session.sessionId, excess);
+			}
+
+			db.prepare("DELETE FROM hosted_observations WHERE created_at > 0 AND created_at < ?").run(cutoff);
+			const observationGroups = db.prepare(`
+				SELECT generation, session_id AS sessionId, COUNT(*) AS count
+				FROM hosted_observations
+				GROUP BY generation, session_id
+			`).all();
+			for (const group of observationGroups) {
+				const excess = group.count - keep;
+				if (excess <= 0) continue;
+				db.prepare(`
+					DELETE FROM hosted_observations WHERE rowid IN (
+						SELECT rowid FROM hosted_observations
+						WHERE generation = ? AND session_id = ?
+						ORDER BY rowid LIMIT ?
+					)
+				`).run(group.generation, group.sessionId, excess);
+			}
+
+			db.prepare("DELETE FROM published_events WHERE created_at > 0 AND created_at < ?").run(cutoff);
+			const publishedGroups = db.prepare(`
+				SELECT session_id AS sessionId, COUNT(*) AS count
+				FROM published_events
+				GROUP BY session_id
+			`).all();
+			for (const group of publishedGroups) {
+				const excess = group.count - keep;
+				if (excess <= 0) continue;
+				if (group.sessionId === null) {
+					db.prepare(`
+						DELETE FROM published_events WHERE rowid IN (
+							SELECT rowid FROM published_events
+							WHERE session_id IS NULL
+							ORDER BY rowid LIMIT ?
+						)
+					`).run(excess);
+				} else {
+					db.prepare(`
+						DELETE FROM published_events WHERE rowid IN (
+							SELECT rowid FROM published_events
+							WHERE session_id = ?
+							ORDER BY rowid LIMIT ?
+						)
+					`).run(group.sessionId, excess);
+				}
 			}
 		});
 	}
@@ -533,6 +592,14 @@ export function openRequestStore(dbPath) {
 			db.close();
 		},
 	};
+}
+
+/** Add a column when upgrading an existing SQLite database in place. */
+function ensureColumn(db, table, column, definition) {
+	const columns = db.prepare(`PRAGMA table_info(${table})`).all();
+	if (!columns.some((col) => col.name === column)) {
+		db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+	}
 }
 
 /** Run a write unit while holding SQLite's reserved write lock. */
