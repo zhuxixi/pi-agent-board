@@ -1,0 +1,21 @@
+[Unit]
+Description=Pi Agent Board remote mTLS API
+Requires=pi-agent-board-remote-executor.socket
+After=network.target pi-agent-board-remote-executor.socket
+
+[Service]
+Type=exec
+User=pi-board-api
+Group=pi-board-api
+StateDirectory=pi-board-api
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/pi-agent-board-remote/worker.env
+ExecStart=/opt/pi-agent-board-remote/bin/node /opt/pi-agent-board-remote/runner/remote-api.mjs
+KillMode=control-group
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

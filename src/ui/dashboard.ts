@@ -23,6 +23,7 @@ import {
 	existingCwdCandidates,
 	modelRefAvailable,
 	nextCwdPickerState,
+	nextLaunchFieldIndex,
 	resolveDirectoryValue,
 	resolveLaunchContext,
 	supportedThinkingLevels,
@@ -61,7 +62,7 @@ interface ThemeLike {
 	strikethrough(text: string): string;
 }
 
-export type DashboardResult = { action: "exit" } | { action: "attach"; viewId: string; stopFirst: boolean };
+export type DashboardResult = { action: "exit" } | { action: "attach"; viewId: string; stopFirst: boolean; remote?: boolean; rowKey?: string };
 
 type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 type LaunchModel = {
@@ -72,7 +73,7 @@ type LaunchModel = {
 	thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
 };
 type LaunchChoice = { model: LaunchModel; thinkingLevel?: ThinkingLevel };
-type LaunchPicker = "cwd" | "model" | "thinking" | null;
+type LaunchPicker = "cwd" | "model" | "thinking" | "workspace" | null;
 
 type Mode = "list" | "select" | "dispatch" | "filter" | "peek" | "reply" | "rename" | "confirm" | "help" | "ptyHelp" | "session" | "evidence" | "launch";
 
@@ -117,10 +118,19 @@ interface LaunchState {
 	thinking: ThinkingLevel;
 	thinkingOptions: ThinkingLevel[];
 	thinkingIndex: number;
+	workspaces: Array<{ workspaceId: string; displayName?: string }>;
+	workspaceIndex: number;
 }
 
 export interface DashboardDeps {
 	service: Service;
+	remoteBackend?: Pick<Service, "rows" | "dispatch" | "reply" | "archive"> & {
+		stop: (id: string, expectedRunId?: string) => ReturnType<Service["stop"]>;
+		workspaces?: () => Promise<unknown[]>;
+		attachTarget?: (id: string) => Promise<unknown>;
+		transcript?: (id: string) => Promise<ReturnType<typeof loadSessionView> & { truncated?: boolean }>;
+		unresolvedOperations?: () => Array<{ requestId: string; notice?: string; sessionId?: string | null }>;
+	};
 	root: string;
 	defaultCwd: string;
 	availableModels: LaunchModel[];
@@ -149,6 +159,7 @@ export class DashboardComponent implements Component {
 	private peekId: string | null = null;
 	private scrollTop = 0;
 	private sessionScrollTop = 0;
+	private remoteTranscript: { key: string; view: (ReturnType<typeof loadSessionView> & { truncated?: boolean }) | null } | null = null;
 	private evidenceScrollTop = 0;
 	private prewarmedId: string | null = null;
 	/** In-flight prewarm (issue #301): prewarmHost is async now, so same-tick
@@ -214,13 +225,13 @@ export class DashboardComponent implements Component {
 
 	refresh(): void {
 		const previousSelected = this.selectedId;
-		const all = this.deps.service.rows();
+		const all = [...this.deps.service.rows(), ...(this.deps.remoteBackend?.rows() ?? [])];
 		this.rows = this.filterQuery ? filterRows(all, this.filterQuery) : all;
 		const groups = groupRowsByFolder(this.rows, Date.now());
 		this.listTargets = groups.flatMap((group): ListTarget[] => [
 			{ kind: "section", state: group.state },
 			...(this.isSectionFolded(group.state) ? [] : group.folders.flatMap((folder) =>
-				folder.rows.map((row): ListTarget => ({ kind: "row", state: group.state, id: row.id })))),
+				folder.rows.map((row): ListTarget => ({ kind: "row", state: group.state, id: row.rowKey })))),
 		]);
 		this.orderedIds = this.listTargets.flatMap((target) => target.kind === "row" ? [target.id] : []);
 		const visibleIds = new Set(this.orderedIds);
@@ -229,7 +240,7 @@ export class DashboardComponent implements Component {
 			this.selectedSection = null;
 		} else if (this.selectedId) {
 			// A row can move into a folded section while the board is polling.
-			const row = this.rows.find((row) => row.meta.id === this.selectedId);
+			const row = this.rows.find((row) => rowKey(row) === this.selectedId);
 			this.selectedSection = row ? rowState(row) : null;
 			this.selectedId = null;
 		}
@@ -277,7 +288,11 @@ export class DashboardComponent implements Component {
 
 	private selectedRow(): Row | null {
 		const id = this.mode === "peek" || this.mode === "reply" ? this.peekId : this.selectedId;
-		return id ? (this.rows.find((r) => r.meta.id === id) ?? this.deps.service.row(id)) : null;
+		return id ? (this.rows.find((r) => rowKey(r) === id) ?? this.deps.service.row(id)) : null;
+	}
+
+	private serviceFor(row: Row): Service {
+		return (row.meta.remote && this.deps.remoteBackend ? this.deps.remoteBackend : this.deps.service) as Service;
 	}
 
 	private selectionCount(): number {
@@ -330,7 +345,7 @@ export class DashboardComponent implements Component {
 	}
 
 	private selectedBatchRows(): Row[] {
-		return [...this.selectedIds].map((id) => this.deps.service.row(id)).filter((row): row is Row => Boolean(row));
+		return [...this.selectedIds].map((id) => this.rows.find((row) => rowKey(row) === id) ?? this.deps.service.row(id)).filter((row): row is Row => Boolean(row));
 	}
 
 	private moveSelection(delta: number): void {
@@ -387,7 +402,7 @@ export class DashboardComponent implements Component {
 		// yet. Claim the id first so two debounce ticks cannot double-launch.
 		if (this.prewarmingId === id) return;
 		const row = this.selectedRow();
-		if (!row) return;
+		if (!row || row.meta.remote) return;
 		// hostActive claims (starting/alive/stopping) already have a launch — mark
 		// them prewarmed without another service call; a pending claim is not a
 		// failure to retry on every debounce tick (issue #70 A14).
@@ -570,7 +585,7 @@ export class DashboardComponent implements Component {
 		const page = Math.max(1, termRows - 8);
 		if (matchesKey(data, Key.left) || matchesKey(data, Key.escape) || data === "<") {
 			const row = this.selectedRow();
-			if (row) void this.deps.service.markVisited?.(row.meta.id)?.catch(() => {});
+			if (row && !row.meta.remote) void this.deps.service.markVisited?.(row.meta.id)?.catch(() => {});
 			this.mode = "list";
 			return;
 		}
@@ -660,11 +675,11 @@ export class DashboardComponent implements Component {
 			return;
 		}
 		if (matchesKey(data, Key.up)) {
-			launch.fieldIndex = launch.fieldIndex === 0 ? 4 : launch.fieldIndex - 1;
+			launch.fieldIndex = nextLaunchFieldIndex(launch.fieldIndex, -1, this.launchFieldCount());
 			return;
 		}
 		if (matchesKey(data, Key.down)) {
-			launch.fieldIndex = launch.fieldIndex === 4 ? 0 : launch.fieldIndex + 1;
+			launch.fieldIndex = nextLaunchFieldIndex(launch.fieldIndex, 1, this.launchFieldCount());
 			return;
 		}
 		if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
@@ -683,6 +698,11 @@ export class DashboardComponent implements Component {
 		}
 	}
 
+	private launchFieldCount(): number {
+		// Field 5 (workspace) is rendered only when a remote backend is present.
+		return this.deps.remoteBackend ? 6 : 5;
+	}
+
 	private handleLaunchPickerKey(data: string, launch: LaunchState): void {
 		if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
 			launch.picker = null;
@@ -691,16 +711,22 @@ export class DashboardComponent implements Component {
 		if (matchesKey(data, Key.up)) {
 			if (launch.picker === "cwd") launch.cwdSuggestionIndex = Math.max(0, launch.cwdSuggestionIndex - 1);
 			else if (launch.picker === "model") launch.modelIndex = Math.max(0, launch.modelIndex - 1);
+			else if (launch.picker === "workspace") launch.workspaceIndex = Math.max(0, launch.workspaceIndex - 1);
 			else launch.thinkingIndex = Math.max(0, launch.thinkingIndex - 1);
 			return;
 		}
 		if (matchesKey(data, Key.down)) {
 			if (launch.picker === "cwd") launch.cwdSuggestionIndex = Math.min(Math.max(0, launch.cwdSuggestions.length - 1), launch.cwdSuggestionIndex + 1);
 			else if (launch.picker === "model") launch.modelIndex = Math.min(Math.max(0, launch.modelFiltered.length - 1), launch.modelIndex + 1);
+			else if (launch.picker === "workspace") launch.workspaceIndex = Math.min(Math.max(0, launch.workspaces.length - 1), launch.workspaceIndex + 1);
 			else launch.thinkingIndex = Math.min(Math.max(0, launch.thinkingOptions.length - 1), launch.thinkingIndex + 1);
 			return;
 		}
 		if (matchesKey(data, Key.enter)) {
+			if (launch.picker === "workspace") {
+				launch.picker = null;
+				return;
+			}
 			if (launch.picker === "cwd") {
 				const selected = launch.cwdSuggestions[launch.cwdSuggestionIndex] ?? resolveDirectoryValue(launch.cwdQuery, launch.cwd);
 				if (!selected) {
@@ -793,6 +819,10 @@ export class DashboardComponent implements Component {
 			this.launch.action = this.launch.action === "attach" ? "background" : "attach";
 			return;
 		}
+		if (this.launch.fieldIndex === 5 && this.deps.remoteBackend?.workspaces) {
+			this.openLaunchPicker("workspace");
+			return;
+		}
 	}
 
 	private openLaunchDialog(): void {
@@ -806,6 +836,11 @@ export class DashboardComponent implements Component {
 		}
 		this.launch = this.buildLaunchState(defaults.cwd, defaults.model, defaults.thinking);
 		this.mode = "launch";
+		if (this.deps.remoteBackend?.workspaces) void this.deps.remoteBackend.workspaces().then((items) => {
+			if (!this.launch) return;
+			this.launch.workspaces = items as LaunchState["workspaces"];
+			this.tui.requestRender();
+		}).catch(() => {});
 		this.inputNotice = null;
 	}
 
@@ -864,6 +899,8 @@ export class DashboardComponent implements Component {
 			thinking,
 			thinkingOptions,
 			thinkingIndex,
+			workspaces: [],
+			workspaceIndex: 0,
 		};
 	}
 
@@ -989,6 +1026,7 @@ export class DashboardComponent implements Component {
 		const launchCwd = launchOpts?.cwd ?? this.deps.defaultCwd;
 		const launchModel = launchOpts?.model ?? (this.launch?.model ? canonicalModelRef(this.launch.model) : null);
 		const launchThinking = launchOpts?.thinkingLevel ?? this.launch?.thinking ?? this.deps.currentThinkingLevel;
+		const workspaceId = this.launch?.workspaces[this.launch.workspaceIndex]?.workspaceId;
 		// Clear synchronously, BEFORE the async dispatch: closes the double-submit
 		// window — a second Enter during the coordinator round-trip (mark_queued
 		// lands before the runner spawns, issue #91) must not re-dispatch.
@@ -1000,10 +1038,11 @@ export class DashboardComponent implements Component {
 		// dispatch is async (mark_queued routes through the view-state coordinator
 		// before the runner spawns, issue #91); notices/attach land when it settles.
 		void Promise.resolve(
-			this.deps.service.dispatch(text, {
+			(workspaceId && this.deps.remoteBackend ? this.deps.remoteBackend : this.deps.service).dispatch(text, {
 				cwd: launchCwd,
 				model: launchModel,
 				thinkingLevel: launchThinking,
+				...(workspaceId ? { workspaceId } : {}),
 			}),
 		).then((res) => {
 			if (!res.ok) {
@@ -1052,7 +1091,7 @@ export class DashboardComponent implements Component {
 		}
 		// reply() is async since issue #70 A13 (ack-gated host delivery); the
 		// result (sent vs queued) only shapes the notice.
-		const res = await this.deps.service.reply(row.meta.id, text);
+		const res = await this.serviceFor(row).reply(row.meta.id, text);
 		const notice = replyNotice(res);
 		this.notice(notice.text, notice.level);
 		this.setInput("");
@@ -1089,9 +1128,16 @@ export class DashboardComponent implements Component {
 	private stopSelected(): void {
 		const row = this.selectedRow();
 		if (!row) return;
-		if (!row.alive && !row.hostAlive) return this.notice("No active run or host to stop", "warn");
-		const res = this.deps.service.stop(row.meta.id);
-		this.notice(res.ok ? "Stopping…" : (res.error ?? "Stop failed"), res.ok ? "info" : "warn");
+		const remote = row.meta.remote && this.deps.remoteBackend;
+		const runId = row.state?.currentRunId;
+		if (remote ? !row.alive || !runId : !row.alive && !row.hostAlive) {
+			return this.notice("No active run or host to stop", "warn");
+		}
+		const stopped = remote ? remote.stop(row.meta.id, runId ?? undefined) : this.deps.service.stop(row.meta.id);
+		void Promise.resolve(stopped).then((res) => {
+			this.notice(res.ok ? "Stopping…" : (res.error ?? "Stop failed"), res.ok ? "info" : "warn");
+			this.refresh();
+		}).catch(() => this.notice("Stop failed", "error"));
 	}
 
 	private confirmDone(): void {
@@ -1152,7 +1198,10 @@ export class DashboardComponent implements Component {
 	private confirmDoneSelection(): void {
 		const rows = this.selectedBatchRows();
 		if (rows.length === 0) return this.notice("Select one or more sessions first", "warn");
-		const doneIds = rows.filter((row) => !isAgentBusy(row) && row.state?.semanticState !== "completed").map((row) => row.meta.id);
+		const localRows = rows.filter((row) => !row.meta.remote);
+		if (localRows.length !== rows.length) this.notice("Remote sessions are excluded from local bulk actions", "warn");
+		if (localRows.length === 0) return;
+		const doneIds = localRows.filter((row) => !isAgentBusy(row) && row.state?.semanticState !== "completed").map((row) => row.meta.id);
 		const skipped = rows.length - doneIds.length;
 		if (doneIds.length === 0) return this.notice("No inactive sessions in the selection can be moved to Done", "warn");
 		this.pending = {
@@ -1176,7 +1225,7 @@ export class DashboardComponent implements Component {
 					// a demoted row in the active-filter case.
 					const moved = this.selectedId !== cursorBefore;
 					if (!res.ok) this.notice("Mark done failed", "error");
-					else this.notice(`Moved ${res.completed} to Done${res.skipped ? ` · skipped ${res.skipped}` : ""}`, "info");
+					else this.notice(`Moved ${res.completed} to Done${res.skipped ? ` · skipped ${res.skipped}` : ""}${localRows.length !== rows.length ? ` · excluded ${rows.length - localRows.length} remote` : ""}`, "info");
 					this.refresh();
 					// A batch that completed nothing moved nothing — keep the cursor.
 					if (res.ok && res.completed > 0 && !moved) this.applyPositionAnchor(anchor);
@@ -1202,7 +1251,7 @@ export class DashboardComponent implements Component {
 			this.deleteArm = null;
 			// archive is async (routes through the view-state coordinator, issue #91);
 			// the notice + refresh land when the command settles.
-			void Promise.resolve(this.deps.service.archive(row.meta.id)).then((res) => {
+			void Promise.resolve(this.serviceFor(row).archive(row.meta.id)).then((res) => {
 				if (!res.ok) this.notice(res.error ?? "Delete failed", "error");
 				else this.notice(`Deleted "${row.meta.name}"`, "info");
 				this.refresh();
@@ -1224,7 +1273,7 @@ export class DashboardComponent implements Component {
 			onYes: () => {
 				// archive is async (routes through the view-state coordinator, issue #91);
 				// the notice + refresh land when the command settles.
-				void Promise.resolve(this.deps.service.archive(row.meta.id)).then((res) => {
+				void Promise.resolve(this.serviceFor(row).archive(row.meta.id)).then((res) => {
 					if (!res.ok) this.notice(res.error ?? "Delete failed", "error");
 					else this.notice(`Deleted "${row.meta.name}"`, "info");
 					this.refresh();
@@ -1258,12 +1307,15 @@ export class DashboardComponent implements Component {
 		const rows = this.selectedBatchRows();
 		if (rows.length === 0) return this.notice("Select one or more Done sessions first", "warn");
 		if (rows.some((row) => rowState(row) !== "completed")) return this.notice("Only Done sessions can be batch deleted", "warn");
+		const localRows = rows.filter((row) => !row.meta.remote);
+		if (localRows.length !== rows.length) this.notice("Remote sessions are excluded from local bulk actions", "warn");
+		if (localRows.length === 0) return;
 		this.pending = {
-			prompt: `Delete ${rows.length} done session${rows.length === 1 ? "" : "s"}? Session files are preserved. (y/N)`,
+			prompt: `Delete ${localRows.length} done session${localRows.length === 1 ? "" : "s"}?${localRows.length !== rows.length ? ` ${rows.length - localRows.length} remote will be excluded.` : ""} Session files are preserved. (y/N)`,
 			returnMode: "select",
 			onYes: () => {
 				// archiveMany is async (coordinator-routed, issue #91).
-				void Promise.resolve(this.deps.service.archiveMany?.(rows.map((row) => row.meta.id)) ?? { ok: true, archived: 0, skipped: rows.length }).then((res) => {
+				void Promise.resolve(this.deps.service.archiveMany?.(localRows.map((row) => row.meta.id)) ?? { ok: true, archived: 0, skipped: localRows.length }).then((res) => {
 					if (!res.ok) this.notice("Delete failed", "error");
 					else this.notice(`Deleted ${res.archived}${res.skipped ? ` · skipped ${res.skipped}` : ""}`, "info");
 					this.exitSelectionMode(true);
@@ -1281,6 +1333,8 @@ export class DashboardComponent implements Component {
 	}
 
 	private startReply(): void {
+		const row = this.selectedRow();
+		if (row?.meta.remote && row.meta.archived) return this.notice("Archived session is read-only", "info");
 		this.peekId = this.peekId ?? this.selectedId;
 		this.setInput("");
 		this.mode = "reply";
@@ -1288,10 +1342,25 @@ export class DashboardComponent implements Component {
 	}
 
 	private openSessionView(): void {
-		if (!this.selectedId) return;
-		void this.deps.service.markVisited?.(this.selectedId)?.catch(() => {});
+		const row = this.selectedRow();
+		if (!row) return;
+		this.selectedId = rowKey(row);
 		this.sessionScrollTop = 0;
 		this.mode = "session";
+		this.remoteTranscript = null;
+		if (!row.meta.remote) {
+			void this.deps.service.markVisited?.(row.meta.id)?.catch(() => {});
+			return;
+		}
+		const backend = this.deps.remoteBackend;
+		if (!backend?.transcript) return;
+		const current: NonNullable<DashboardComponent["remoteTranscript"]> = { key: rowKey(row), view: null };
+		this.remoteTranscript = current;
+		void backend.transcript(row.meta.id).then((view) => { current.view = view; }, () => {
+			current.view = { header: null, items: [], error: "Remote transcript unavailable." };
+		}).finally(() => {
+			if (!this.disposed && this.mode === "session" && this.remoteTranscript === current) this.tui.requestRender();
+		});
 	}
 
 	private openEvidenceView(): void {
@@ -1339,6 +1408,8 @@ export class DashboardComponent implements Component {
 	}
 
 	private requestAttach(row: Row): void {
+		if (row.meta.remote && row.meta.archived) return this.openSessionView();
+		const remote = row.meta.remote ? { remote: true, rowKey: rowKey(row) } : {};
 		// hostActive rows (starting/alive/stopping) attach directly — the async
 		// resolver owns the starting/stopping wait, so no interrupt confirm even
 		// when the row is busy (issue #70 A14).
@@ -1346,12 +1417,12 @@ export class DashboardComponent implements Component {
 		if (plan.plan === "confirm-stop-first") {
 			this.pending = {
 				prompt: `"${row.meta.name}" is running. Interrupt and attach? (y/N)`,
-				onYes: () => this.done({ action: "attach", viewId: row.meta.id, stopFirst: true }),
+				onYes: () => this.done({ action: "attach", viewId: row.meta.id, stopFirst: true, ...remote }),
 			};
 			this.mode = "confirm";
 			return;
 		}
-		this.done({ action: "attach", viewId: row.meta.id, stopFirst: false });
+		this.done({ action: "attach", viewId: row.meta.id, stopFirst: false, ...remote });
 	}
 
 	// ---- rendering ----------------------------------------------------------
@@ -1492,6 +1563,8 @@ export class DashboardComponent implements Component {
 		}
 		const notice = this.currentInputNotice();
 		if (notice) lines.push(clip(t.fg(notice.color, `ⓘ ${notice.text}`), width));
+		const unresolved = this.deps.remoteBackend?.unresolvedOperations?.() ?? [];
+		if (unresolved.length) lines.push(clip(t.fg("warning", `Remote operations unresolved: ${unresolved.map((item) => item.notice ?? "outcome_unknown").join(", ")}`), width));
 		lines.push(t.fg(modeColor, "─".repeat(width)));
 		return lines;
 	}
@@ -1594,7 +1667,7 @@ export class DashboardComponent implements Component {
 			for (const folder of g.folders) {
 				if (showFolderHeaders) out.push(this.renderFolderHeader(g.state, folder, width));
 				for (const rv of folder.rows) {
-					if (rv.id === this.selectedId) this.selectedBodyLine = out.length;
+					if (rv.rowKey === this.selectedId) this.selectedBodyLine = out.length;
 					out.push(this.renderRow(rv, width, { showFolder: !showFolderHeaders, indent: showFolderHeaders ? 4 : 2 }));
 				}
 			}
@@ -1616,7 +1689,7 @@ export class DashboardComponent implements Component {
 	private renderFolderHeader(state: keyof typeof GROUP_LABELS, folder: ReturnType<typeof groupRowsByFolder>[number]["folders"][number], width: number): string {
 		const t = this.theme;
 		const count = folder.rows.length;
-		const selectedInside = folder.rows.some((row) => row.id === this.selectedId);
+		const selectedInside = folder.rows.some((row) => row.rowKey === this.selectedId);
 		const rail = selectedInside ? stageFg(state, "▌") : t.fg("dim", " ");
 		const name = t.fg(selectedInside ? "text" : "muted", `▾ ${folder.name}`);
 		const countText = t.fg("dim", ` ${count}`);
@@ -1627,14 +1700,14 @@ export class DashboardComponent implements Component {
 
 	private renderRow(rv: ReturnType<typeof import("../core/rows.mjs")["rowView"]>, width: number, opts: { showFolder?: boolean; indent?: number } = {}): string {
 		const t = this.theme;
-		const selected = rv.id === this.selectedId;
+		const selected = rv.rowKey === this.selectedId;
 		const indent = opts.indent ?? 0;
 		const contentWidth = Math.max(20, width - indent);
 		const glyph = stateGlyph(rv.state, rv.alive, rv.hostAlive, rv.unread);
 		const marker = stageFg(rv.state, selected ? `›${glyph}` : ` ${glyph}`);
-		const statusBadges = `${rv.reviewReady ? "✓ " : ""}${rv.diagnosticStalled ? "⏳ " : ""}${rv.staleHost ? "⌁ " : ""}${rv.evidenceErrorCount || rv.diagnosticErrorCount ? "! " : ""}${rv.followUpCount ? `q${rv.followUpCount} ` : ""}${rv.steeringState && rv.steeringState !== "none" ? "π " : ""}`;
+		const statusBadges = `${rv.reviewReady ? "✓ " : ""}${rv.diagnosticStalled ? "⏳ " : ""}${rv.connectivityStale ? "◌ stale " : ""}${rv.staleHost ? "⌁ " : ""}${rv.evidenceErrorCount || rv.diagnosticErrorCount ? "! " : ""}${rv.followUpCount ? `q${rv.followUpCount} ` : ""}${rv.steeringState && rv.steeringState !== "none" ? "π " : ""}`;
 		const refsBadge = rv.refsBadge ? (rv.refsLowConfidence ? t.fg("dim", rv.refsBadge) : rv.refsBadge) : "";
-		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.id) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.worktree ? "⌥ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
+		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.rowKey) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.worktree ? "⌥ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
 		const ageRaw = ` ${rv.age}`;
 		const nameW = clamp(Math.floor(contentWidth * 0.34), 18, 30);
 		const folderW = opts.showFolder !== false ? (contentWidth >= 72 ? clamp(Math.floor(contentWidth * 0.16), 10, 22) : contentWidth >= 56 ? 10 : 0) : 0;
@@ -1742,16 +1815,20 @@ export class DashboardComponent implements Component {
 		if (!row) return [t.fg("muted", "  (no session)")];
 		const st = rowState(row);
 		const out: string[] = [];
-		const session = loadSessionView(row.meta.sessionFile);
-		out.push(`${stageFg(st, stateGlyph(st, row.alive, row.hostAlive))} ${t.fg("accent", t.bold(row.meta.name))} ${t.fg("muted", `[session view${row.alive ? " · live" : ""}${row.hostAlive ? " · hosted" : ""}]`)}`);
+		const archived = row.meta.remote && row.meta.archived;
+		const remoteTranscript = this.remoteTranscript?.key === rowKey(row) ? this.remoteTranscript : null;
+		const session = row.meta.remote ? remoteTranscript?.view : loadSessionView(row.meta.sessionFile);
+		out.push(`${stageFg(st, stateGlyph(st, row.alive, row.hostAlive))} ${t.fg("accent", t.bold(row.meta.name))} ${t.fg("muted", `[${archived ? "archived session" : "session view"}${row.alive ? " · live" : ""}${row.hostAlive ? " · hosted" : ""}]`)}`);
 		out.push(t.fg("dim", `  ${row.meta.repoCwd}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
-		if (session.header?.cwd && session.header.cwd !== row.meta.repoCwd) {
+		if (session?.header?.cwd && session.header.cwd !== row.meta.repoCwd) {
 			out.push(t.fg("dim", `  session cwd: ${session.header.cwd}`));
 		}
 		out.push("");
 
 		const body: string[] = [];
-		if (session.error) {
+		if (!session) {
+			body.push(t.fg("muted", remoteTranscript ? "  Loading remote transcript…" : "  Remote transcript unavailable."));
+		} else if (session.error) {
 			body.push(t.fg("error", `  ${session.error}`));
 		} else if (session.items.length === 0) {
 			body.push(t.fg("muted", "  Session transcript empty yet."));
@@ -1763,11 +1840,12 @@ export class DashboardComponent implements Component {
 			}
 			if (body[body.length - 1] === "") body.pop();
 		}
+		if (remoteTranscript?.view?.truncated) out.push(t.fg("dim", "  Showing a bounded transcript tail."));
 
 		const capacity = Math.max(3, (this.tui.terminal?.rows ?? 24) - out.length - 3);
 		out.push(...this.windowSession(body, capacity));
 		out.push(t.fg("dim", "─".repeat(width)));
-		out.push(clip(t.fg("dim", "←/< back · ↑↓/j/k scroll · pgup/pgdn page · enter attach · d done · r reply · space peek"), width));
+		out.push(clip(t.fg("dim", `←/< back · ↑↓/j/k scroll · pgup/pgdn page${archived ? "" : " · enter attach · d done · r reply · space peek"}`), width));
 		return out;
 	}
 
@@ -1801,8 +1879,12 @@ export class DashboardComponent implements Component {
 		lines.push(this.renderLaunchField(inner, 2, `model    ${launch.model ? formatLaunchModel(launch.model) : "default"}`, launch.picker === null && launch.fieldIndex === 2));
 		lines.push(this.renderLaunchField(inner, 3, `thinking ${launch.thinking}`, launch.picker === null && launch.fieldIndex === 3));
 		lines.push(this.renderLaunchField(inner, 4, `action   ${launch.action === "attach" ? "start & attach" : "start in background"}`, launch.picker === null && launch.fieldIndex === 4));
+		if (this.deps.remoteBackend) lines.push(this.renderLaunchField(inner, 5, `workspace ${launch.workspaces[launch.workspaceIndex]?.displayName ?? launch.workspaces[launch.workspaceIndex]?.workspaceId ?? "select workspace"}`, launch.picker === null && launch.fieldIndex === 5));
 		lines.push("");
-		if (launch.picker === "cwd") {
+		if (launch.picker === "workspace") {
+			lines.push(t.fg("warning", "workspace›"));
+			lines.push(...this.renderLaunchSuggestions(inner, launch.workspaces, launch.workspaceIndex, (item) => item.displayName ?? item.workspaceId));
+		} else if (launch.picker === "cwd") {
 			lines.push(t.fg("warning", `cwd› ${singleLineInput(launch.cwdQuery)}${cursor()}`));
 			if (launch.cwdPickerMode === "favorites") {
 				const counts = new Map(launch.cwdRanked.map((entry) => [entry.path, entry.count]));
@@ -2255,6 +2337,8 @@ function displayPath(path: string): string {
 function clamp(n: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, n));
 }
+
+function rowKey(row: Row): string { return row.meta.remote ? `remote:${row.meta.remote.workerId}:${row.meta.id}` : row.meta.id; }
 
 function editorTheme(theme: ThemeLike): EditorTheme {
 	return {

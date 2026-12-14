@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os, { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
-import { browseTabCompletion, existingCwdCandidates, filterCwdCandidates, listDirectorySuggestions, modelRefAvailable, nextCwdPickerState, sameResolvedDir } from "../src/core/launch-options.mjs";
+import { browseTabCompletion, existingCwdCandidates, filterCwdCandidates, listDirectorySuggestions, modelRefAvailable, nextCwdPickerState, nextLaunchFieldIndex, sameResolvedDir } from "../src/core/launch-options.mjs";
 
 const ranked = [
 	{ path: "/home/elling", count: 107 },
@@ -127,6 +127,27 @@ test("browseTabCompletion: empty suggestions -> null; out-of-range index clamps"
 	assert.equal(browseTabCompletion("x", null, 0), null);
 	const res = browseTabCompletion("x", ["/a"], 7);
 	assert.equal(res.usedIndex, 0);
+});
+
+test("nextLaunchFieldIndex wraps over the fields that are rendered (issue #314)", () => {
+	// Local mode renders fields 0-4: Start, cwd, model, thinking, action.
+	for (const [from, delta, expected] of [
+		[0, 1, 1],
+		[4, 1, 0],
+		[0, -1, 4],
+		[4, -1, 3],
+	]) {
+		assert.equal(nextLaunchFieldIndex(from, delta, 5), expected, `count 5: ${from} ${delta > 0 ? "down" : "up"}`);
+	}
+	// Remote mode also renders field 5 (workspace).
+	for (const [from, delta, expected] of [
+		[4, 1, 5],
+		[5, 1, 0],
+		[0, -1, 5],
+		[5, -1, 4],
+	]) {
+		assert.equal(nextLaunchFieldIndex(from, delta, 6), expected, `count 6: ${from} ${delta > 0 ? "down" : "up"}`);
+	}
 });
 
 test("nextCwdPickerState searches matches below the 8th ranked entry (issue #262)", () => {

@@ -33,6 +33,20 @@ import { SettingsManager } from "@earendil-works/pi-coding-agent";
 
 export const THINKING_LEVELS = /** @type {const} */ (["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
+/**
+ * Wrap launch-dialog focus across the fields that are actually rendered:
+ * index 0 is the Start button, 1-4 are cwd/model/thinking/action, and index 5
+ * is the workspace field that only remote mode renders.
+ * @param {number} fieldIndex
+ * @param {number} delta
+ * @param {number} fieldCount
+ * @returns {number}
+ */
+export function nextLaunchFieldIndex(fieldIndex, delta, fieldCount) {
+	const count = Math.max(1, fieldCount);
+	return ((fieldIndex + delta) % count + count) % count;
+}
+
 /** @param {unknown} value @returns {value is ThinkingLevel} */
 export function isThinkingLevel(value) {
 	return typeof value === "string" && THINKING_LEVELS.includes(/** @type {ThinkingLevel} */ (value));

@@ -113,6 +113,14 @@ export function hostEndpointPathFor(platform, root, viewId, instanceId) {
 	// failing every agent-board session. Mirrors the win32 length capping (issue #276).
 	return path.join(viewDir(root, viewId), `control.${hash}.sock`);
 }
+/** Dedicated worker-control endpoint, separate from the terminal transport. */
+export function hostedControlEndpoint(root, viewId, instanceId) {
+	const hash = createHash("sha256").update(`${root}\0${viewId}\0${instanceId}`).digest("hex").slice(0, 16);
+	if (process.platform === "win32") return `\\\\.\\pipe\\pi-agent-board-remote-${hash}`;
+	// Keep UUID-length view IDs out of the Unix socket path.
+	return path.join(root, "remote-control", `${hash}.sock`);
+}
+
 /** @param {string} root @param {string} viewId */
 export const screenLogPath = (root, viewId) => path.join(viewDir(root, viewId), "screen.log");
 /**

@@ -95,6 +95,7 @@ export const GROUP_LABELS = {
  * @property {boolean} writeCapable      Whether this session may mutate files (default true).
  * @property {boolean} archived          Soft-deleted from the dashboard (data preserved).
  * @property {"agent-board"} source
+ * @property {{workspaceId:string, workerId:string}} [remote] Executor ownership for a reserved view.
  */
 
 /**

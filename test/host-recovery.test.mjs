@@ -179,6 +179,31 @@ test("recoverHost escalates an owned runner once, then claims a replacement only
 	}
 });
 
+test("recoverHost refuses a remote-owned row without probing or signalling", async () => {
+	const root = freshRoot();
+	const signals = [];
+	let probes = 0;
+	try {
+		createView(root, { id: "v1", name: "remote", cwd: "/r", remote: { workspaceId: "ws", workerId: "worker" } });
+		const svc = service(root, {
+			observeProcess: () => {
+				probes += 1;
+				return "owned";
+			},
+			signalOwnedProcess: (identity, signal) => signals.push({ pid: identity.pid, signal }),
+		});
+
+		const res = await svc.recoverHost("v1", "i1");
+
+		assert.deepEqual(res, { ok: false, error: "Remote session is owned by its executor" });
+		assert.equal(probes, 0, "the refusal returns before probing any process");
+		assert.deepEqual(signals, [], "a remote row is never signalled");
+		assert.equal(readHost(root, "v1"), null, "no replacement host is claimed");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("recoverHost refuses to signal an unknown identity and stays pending", async () => {
 	const root = freshRoot();
 	const signals = [];

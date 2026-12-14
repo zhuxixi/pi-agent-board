@@ -528,6 +528,7 @@ async function finalizeSteeringIfNeeded(config, status, evidence) {
 /** @param {import("../src/core/types.mjs").RunConfig} config @param {import("../src/core/types.mjs").RunStatus} status */
 async function drainQueuedFollowUp(config, status) {
 	if (status.semanticState !== "idle" && status.semanticState !== "completed") return;
+	if (readMeta(config.root, config.viewId)?.remote) return;
 	// A manual verdict racing the exit chain must never be followed up: the
 	// user just closed this row, so don't launch a new run over it. The
 	// in-memory status may be stale (fresh-read guards skip classification), so

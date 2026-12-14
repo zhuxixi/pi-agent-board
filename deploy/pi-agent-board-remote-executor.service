@@ -1,0 +1,21 @@
+[Unit]
+Description=Pi Agent Board remote PTY executor
+Requires=pi-agent-board-remote-executor.socket
+After=pi-agent-board-remote-executor.socket
+
+[Service]
+Type=exec
+User=pi-board-executor
+Group=pi-board-executor
+StateDirectory=pi-board-executor
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/pi-agent-board-remote/worker.env
+Environment=PI_CODING_AGENT_DIR=/var/lib/pi-board-executor/pi
+Environment=HOME=/var/lib/pi-board-executor
+Environment=PATH=/opt/pi-agent-board-remote/bin:/usr/bin:/bin
+WorkingDirectory=/var/lib/pi-board-executor
+ExecStart=/opt/pi-agent-board-remote/bin/node /opt/pi-agent-board-remote/runner/remote-executor.mjs
+KillMode=control-group
+TimeoutStopSec=15s
+NoNewPrivileges=yes
