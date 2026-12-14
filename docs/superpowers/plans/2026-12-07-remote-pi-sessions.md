@@ -80,7 +80,7 @@ test("A01: mutation identity, fingerprint stability, and generation guard", () =
 });
 
 test("A01: terminal control sequences are stripped", () => {
-	assert.equal(sanitizeTerminalText("ok[2J[?1049h[31mred[0m\n"), "okred\n");
+	assert.equal(sanitizeTerminalText("ok\x1b[2J\x1b[?1049h\x1b[31mred\x1b[0m\n"), "okred\n");
 });
 ```
 
