@@ -11,6 +11,7 @@ import { createRemoteApi } from "../src/remote/http-api.mjs";
 import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
 import { isMain, readWorkerConfig, reportWorkerError, requireStoreGeneration } from "../src/remote/worker-config.mjs";
+import { HOST_UNIFIED_DEFAULT_MAX_WRITERS, PILOT_MAX_WRITERS } from "../src/remote/workspace-registry.mjs";
 
 /** The injectable composition also supports a local adapter for legacy test fixtures. */
 export function runRemoteApi({
@@ -19,14 +20,16 @@ export function runRemoteApi({
 	receipts: injectedReceipts, service: injectedService,
 	executor: injectedExecutor, authorizer: injectedAuthorizer, afterApiCommit, recoveryIntervalMs,
 	onUnresolvedRecovery,
+	mode = "isolated-worker", allowedRoots = [], maxWritersLimit,
 } = {}) {
 	if (typeof root !== "string" || !root || !workerId || !registry || !tls
 		|| (!executorStore && !(injectedExecutor && injectedStore && generation))) {
 		throw new TypeError("root, workerId, registry, tls, and the existing executorStore or a remote executor with an API store and generation are required");
 	}
 	root = resolve(root);
+	const resolvedMaxWritersLimit = maxWritersLimit ?? (mode === "host-unified" ? HOST_UNIFIED_DEFAULT_MAX_WRITERS : PILOT_MAX_WRITERS);
 	if (!injectedStore || (executorStore && !injectedReceipts)) mkdirSync(root, { recursive: true });
-	const store = injectedStore ?? openRequestStore(join(root, "remote-api.sqlite"));
+	const store = injectedStore ?? openRequestStore(join(root, "remote-api.sqlite"), { mode, maxWritersLimit: resolvedMaxWritersLimit });
 	let receipts = injectedReceipts;
 	try {
 		if (executorStore && !receipts) receipts = openReceiptStore(join(root, "remote-executor.sqlite"));
@@ -35,9 +38,10 @@ export function runRemoteApi({
 		if (executorStore) requireStoreGeneration(executorStore, activeGeneration);
 		const authorizer = injectedAuthorizer ?? createAuthorizer({ store });
 		const executor = injectedExecutor ?? createExecutorAdapter({
-			root, service: injectedService ?? createService({ root }), receipts, registry, workerId, now: clock, executorStore, generation: activeGeneration,
+			root, service: injectedService ?? createService({ root }), receipts, registry, workerId, now: clock,
+			executorStore, generation: activeGeneration, mode, allowedRoots, maxWritersLimit: resolvedMaxWritersLimit,
 		});
-		const admission = createAdmissionService({ store, executor, now: clock, afterApiCommit });
+		const admission = createAdmissionService({ store, executor, now: clock, afterApiCommit, mode });
 		const coordinator = recoveryIntervalMs === undefined ? null : coordinateAdmission(admission, recoveryIntervalMs, onUnresolvedRecovery);
 		const recover = coordinator?.recover ?? admission.recover;
 		const composedStore = {
@@ -46,7 +50,7 @@ export function runRemoteApi({
 			readEventsAfter: executor.readEventsAfter.bind(executor),
 		};
 		const api = createRemoteApi({ store: composedStore, executor, admission: coordinator?.admission ?? admission,
-			recover, registry, authorizer, tls, clock, workerId, root });
+			recover, registry, authorizer, tls, clock, workerId, root, mode, maxWritersLimit: resolvedMaxWritersLimit });
 		coordinator?.start(api.recoveryReady);
 		return {
 			...api, executor, executorAdapter: executor, admission: coordinator?.admission ?? admission,
@@ -118,11 +122,14 @@ function coordinateAdmission(admission, intervalMs, onUnresolvedRecovery) {
 }
 
 async function main() {
-	const { boardRoot, registry, tls: tlsPaths, api, executorSocketPath, apiDatabasePath, generation, workerId, grants, recoveryIntervalMs } = readWorkerConfig();
+	const {
+		mode, allowedRoots, maxWritersLimit, boardRoot, registry, tls: tlsPaths,
+		api, executorSocketPath, apiDatabasePath, generation, workerId, grants, recoveryIntervalMs,
+	} = readWorkerConfig();
 	const executor = createExecutorClient({ path: executorSocketPath, generation, workerId });
 	await executor.checkGeneration();
 	const tls = { ca: readFileSync(tlsPaths.caPath), cert: readFileSync(tlsPaths.certPath), key: readFileSync(tlsPaths.keyPath) };
-	const store = openRequestStore(apiDatabasePath);
+	const store = openRequestStore(apiDatabasePath, { mode, maxWritersLimit });
 	let worker;
 	let shuttingDown = null;
 	const close = () => (shuttingDown ??= (async () => {
@@ -148,6 +155,7 @@ async function main() {
 		}
 		worker = runRemoteApi({
 			root: boardRoot, workerId, registry, tls, generation, store, executor, authorizer, recoveryIntervalMs, onUnresolvedRecovery,
+			mode, allowedRoots, maxWritersLimit,
 		});
 		await worker.recoveryReady;
 		await new Promise((resolve, reject) => {

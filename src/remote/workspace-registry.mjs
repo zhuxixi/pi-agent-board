@@ -8,26 +8,34 @@ import { ApiProblem } from "./protocol.mjs";
 const exec = promisify(execFile);
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 export const PILOT_MAX_WRITERS = 3;
+export const HOST_UNIFIED_DEFAULT_MAX_WRITERS = 16;
+export const HOST_UNIFIED_MAX_WRITERS_CAP = 64;
 
 /** Build the immutable workspace map used by the executor. */
-export function createWorkspaceRegistry(workspaces) {
+export function createWorkspaceRegistry(workspaces, { maxWritersLimit = PILOT_MAX_WRITERS } = {}) {
 	if (!Array.isArray(workspaces)) throw new TypeError("workspaces must be an array");
+	if (!Number.isInteger(maxWritersLimit) || maxWritersLimit < 1 || maxWritersLimit > HOST_UNIFIED_MAX_WRITERS_CAP) {
+		throw new TypeError("maxWritersLimit must be a bounded positive integer");
+	}
 	const registry = Object.create(null);
 	for (const workspace of workspaces) {
 		if (!workspace || typeof workspace.id !== "string" || Object.hasOwn(registry, workspace.id)) throw new TypeError("workspace IDs must be unique strings");
-		resolveWorkspace({ [workspace.id]: workspace }, workspace.id);
+		resolveWorkspace({ [workspace.id]: workspace }, workspace.id, { maxWritersLimit });
 		registry[workspace.id] = { ...workspace };
 	}
 	return Object.freeze(registry);
 }
 
-export function resolveWorkspace(registry, workspaceId) {
+export function resolveWorkspace(registry, workspaceId, { maxWritersLimit = PILOT_MAX_WRITERS } = {}) {
 	const workspace = registry && Object.hasOwn(registry, workspaceId) ? registry[workspaceId] : null;
 	if (!workspace) throw new ApiProblem(404, "workspace_not_found", "workspace_not_found: workspace is not registered");
-	const { baseCheckout, defaultBranch, maxWriters = PILOT_MAX_WRITERS } = workspace;
+	if (!Number.isInteger(maxWritersLimit) || maxWritersLimit < 1 || maxWritersLimit > HOST_UNIFIED_MAX_WRITERS_CAP) {
+		throw new ApiProblem(500, "invalid_workspace", "invalid_workspace: invalid writer limit");
+	}
+	const { baseCheckout, defaultBranch, maxWriters = maxWritersLimit } = workspace;
 	if (typeof baseCheckout !== "string" || !isAbsolute(baseCheckout)
 		|| typeof defaultBranch !== "string" || !defaultBranch
-		|| !Number.isInteger(maxWriters) || maxWriters < 1 || maxWriters > PILOT_MAX_WRITERS) {
+		|| !Number.isInteger(maxWriters) || maxWriters < 1 || maxWriters > maxWritersLimit) {
 		throw new ApiProblem(500, "invalid_workspace", "invalid_workspace: invalid checkout, branch, or writer limit");
 	}
 	return { baseCheckout: resolve(baseCheckout), defaultBranch, maxWriters };
@@ -41,8 +49,8 @@ export function worktreePathFor(workspaceId, sessionId) {
 	return join("remote-worktrees", workspaceId, sessionId);
 }
 
-export function planWorktree({ root, registry, workspaceId, sessionId }) {
-	const { baseCheckout, defaultBranch, maxWriters } = resolveWorkspace(registry, workspaceId);
+export function planWorktree({ root, registry, workspaceId, sessionId, maxWritersLimit = PILOT_MAX_WRITERS }) {
+	const { baseCheckout, defaultBranch, maxWriters } = resolveWorkspace(registry, workspaceId, { maxWritersLimit });
 	const worktreePath = resolve(root, worktreePathFor(workspaceId, sessionId));
 	return {
 		baseCheckout,

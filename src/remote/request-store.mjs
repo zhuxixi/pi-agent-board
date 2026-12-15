@@ -2,7 +2,7 @@ import { isAbsolute, normalize, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { ApiProblem, requestFingerprint } from "./protocol.mjs";
-import { PILOT_MAX_WRITERS, worktreePathFor } from "./workspace-registry.mjs";
+import { HOST_UNIFIED_MAX_WRITERS_CAP, PILOT_MAX_WRITERS, worktreePathFor } from "./workspace-registry.mjs";
 
 /**
  * Open the worker-local request ledger and session progress log.
@@ -14,8 +14,15 @@ import { PILOT_MAX_WRITERS, worktreePathFor } from "./workspace-registry.mjs";
  * event does not lose the current snapshot or reuse a cursor.
  *
  * @param {string} dbPath SQLite database filename.
+ * @param {{ mode?: "isolated-worker"|"host-unified", maxWritersLimit?: number }} [options]
  */
-export function openRequestStore(dbPath) {
+export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersLimit = PILOT_MAX_WRITERS } = {}) {
+	if (!Number.isInteger(maxWritersLimit) || maxWritersLimit < 1 || maxWritersLimit > HOST_UNIFIED_MAX_WRITERS_CAP) {
+		throw new TypeError("maxWritersLimit must be a bounded positive integer");
+	}
+	if (mode !== "isolated-worker" && mode !== "host-unified") {
+		throw new TypeError("mode must be isolated-worker or host-unified");
+	}
 	const db = new DatabaseSync(dbPath);
 	db.exec("PRAGMA busy_timeout = 5000");
 	db.exec(`
@@ -93,6 +100,19 @@ export function openRequestStore(dbPath) {
 			session_id TEXT,
 			created_at INTEGER NOT NULL DEFAULT 0
 		);
+		CREATE TABLE IF NOT EXISTS host_operations (
+			generation TEXT NOT NULL,
+			principal_id TEXT NOT NULL,
+			request_id TEXT NOT NULL,
+			session_id TEXT,
+			kind TEXT NOT NULL,
+			state TEXT NOT NULL,
+			code TEXT,
+			observation TEXT NOT NULL,
+			created_at INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (generation, principal_id, request_id)
+		);
 		CREATE INDEX IF NOT EXISTS checkout_reservations_workspace ON checkout_reservations(workspace_id);
 		CREATE INDEX IF NOT EXISTS operations_request_id ON operations(request_id);
 		CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
@@ -100,10 +120,13 @@ export function openRequestStore(dbPath) {
 	ensureColumn(db, "hosted_observations", "created_at", "INTEGER NOT NULL DEFAULT 0");
 	ensureColumn(db, "published_events", "session_id", "TEXT");
 	ensureColumn(db, "published_events", "created_at", "INTEGER NOT NULL DEFAULT 0");
+	ensureColumn(db, "certificate_grants", "host_access", "INTEGER NOT NULL DEFAULT 0");
 	db.exec(`
 		CREATE INDEX IF NOT EXISTS hosted_observations_created_at ON hosted_observations(created_at);
 		CREATE INDEX IF NOT EXISTS published_events_created_at ON published_events(created_at);
 		CREATE INDEX IF NOT EXISTS published_events_session_id ON published_events(session_id);
+		CREATE INDEX IF NOT EXISTS host_operations_session ON host_operations(generation, session_id);
+		CREATE INDEX IF NOT EXISTS host_operations_created_at ON host_operations(created_at);
 	`);
 	// Upgrade databases created before snapshots were separated from history.
 	db.exec(`
@@ -180,13 +203,14 @@ export function openRequestStore(dbPath) {
 		return getOperation(input);
 	}
 
-	function putGrant({ certificateFingerprint, principalId, workspaceIds }) {
+	function putGrant({ certificateFingerprint, principalId, workspaceIds, hostAccess = false }) {
 		db.prepare(`
-			INSERT INTO certificate_grants(fingerprint, principal_id, workspace_ids) VALUES (?, ?, ?)
+			INSERT INTO certificate_grants(fingerprint, principal_id, workspace_ids, host_access) VALUES (?, ?, ?, ?)
 			ON CONFLICT(fingerprint) DO UPDATE SET
 				principal_id = excluded.principal_id,
-				workspace_ids = excluded.workspace_ids
-		`).run(certificateFingerprint, principalId, encodeJson(workspaceIds));
+				workspace_ids = excluded.workspace_ids,
+				host_access = excluded.host_access
+		`).run(certificateFingerprint, principalId, encodeJson(workspaceIds), hostAccess === true ? 1 : 0);
 		return getGrant(certificateFingerprint);
 	}
 
@@ -291,11 +315,11 @@ export function openRequestStore(dbPath) {
 	}
 
 	function reserveCheckout(input) {
-		const { workspaceId, worktreePath, maxWriters = PILOT_MAX_WRITERS } = input.reservation ?? {};
+		const { workspaceId, worktreePath, maxWriters = maxWritersLimit } = input.reservation ?? {};
 		if (input.kind !== "create" || input.target !== workspaceId || typeof input.runId !== "string" || !input.runId
 			|| typeof worktreePath !== "string" || !isAbsolute(worktreePath) || normalize(worktreePath) !== worktreePath
 			|| !worktreePath.endsWith(`${sep}${worktreePathFor(workspaceId, input.sessionId)}`)
-			|| !Number.isInteger(maxWriters) || maxWriters < 1 || maxWriters > PILOT_MAX_WRITERS) {
+			|| !Number.isInteger(maxWriters) || maxWriters < 1 || maxWriters > maxWritersLimit) {
 			throw new ApiProblem(400, "invalid_reservation", "invalid_reservation: invalid checkout reservation for create");
 		}
 		if (getSessionArchive(input.sessionId)
@@ -318,14 +342,64 @@ export function openRequestStore(dbPath) {
 		return row ? operationReceipt(row) : null;
 	}
 
-	function getScopedOperation({ generation, principalId, requestId, workspaceIds, sessionIds }) {
-		const row = db.prepare(`
-			SELECT *, rowid AS admission_seq FROM operations
-			WHERE generation = ? AND principal_id = ? AND request_id = ?
-			AND ((kind = 'create' AND target IN (SELECT value FROM json_each(?)))
-				OR (kind <> 'create' AND session_id IN (SELECT value FROM json_each(?))))
-		`).get(generation, principalId, requestId, encodeJson(workspaceIds), encodeJson(sessionIds));
+	function getScopedOperation({ generation, principalId, requestId, workspaceIds, sessionIds, allowAnyCreateTarget = false }) {
+		const row = allowAnyCreateTarget
+			? db.prepare(`
+				SELECT *, rowid AS admission_seq FROM operations
+				WHERE generation = ? AND principal_id = ? AND request_id = ?
+				AND (kind = 'create' OR session_id IN (SELECT value FROM json_each(?)))
+			`).get(generation, principalId, requestId, encodeJson(sessionIds))
+			: db.prepare(`
+				SELECT *, rowid AS admission_seq FROM operations
+				WHERE generation = ? AND principal_id = ? AND request_id = ?
+				AND ((kind = 'create' AND target IN (SELECT value FROM json_each(?)))
+					OR (kind <> 'create' AND session_id IN (SELECT value FROM json_each(?))))
+			`).get(generation, principalId, requestId, encodeJson(workspaceIds), encodeJson(sessionIds));
 		return row ? operationReceipt(row) : null;
+	}
+
+	function getHostOperation({ generation, principalId, requestId }) {
+		const row = db.prepare(`
+			SELECT * FROM host_operations
+			WHERE generation = ? AND principal_id = ? AND request_id = ?
+		`).get(generation, principalId, requestId);
+		return row ? hostOperationRecord(row) : null;
+	}
+
+	function putHostOperation(entry) {
+		return transaction(db, () => {
+			db.prepare(`
+				INSERT INTO host_operations(
+					generation, principal_id, request_id, session_id, kind, state, code, observation, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(generation, principal_id, request_id) DO UPDATE SET
+					session_id = excluded.session_id,
+					state = excluded.state,
+					code = excluded.code,
+					observation = excluded.observation,
+					updated_at = excluded.updated_at
+			`).run(
+				entry.generation,
+				entry.principalId,
+				entry.requestId,
+				entry.sessionId ?? null,
+				entry.kind,
+				entry.state,
+				entry.code ?? null,
+				encodeJson(entry.observation ?? null),
+				entry.createdAt ?? entry.now ?? 0,
+				entry.updatedAt ?? entry.now ?? 0,
+			);
+			return getHostOperation(entry);
+		});
+	}
+
+	function listHostOperationsBySession(generation, sessionId) {
+		return db.prepare(`
+			SELECT * FROM host_operations
+			WHERE generation = ? AND session_id = ?
+			ORDER BY rowid
+		`).all(generation, sessionId).map(hostOperationRecord);
 	}
 
 	function listTerminalArchiveSessionIds(generation) {
@@ -552,6 +626,34 @@ export function openRequestStore(dbPath) {
 					`).run(group.sessionId, excess);
 				}
 			}
+
+			db.prepare("DELETE FROM host_operations WHERE created_at > 0 AND created_at < ?").run(cutoff);
+			const hostOpGroups = db.prepare(`
+				SELECT generation, session_id AS sessionId, COUNT(*) AS count
+				FROM host_operations
+				GROUP BY generation, session_id
+			`).all();
+			for (const group of hostOpGroups) {
+				const excess = group.count - keep;
+				if (excess <= 0) continue;
+				if (group.sessionId === null) {
+					db.prepare(`
+						DELETE FROM host_operations WHERE rowid IN (
+							SELECT rowid FROM host_operations
+							WHERE generation = ? AND session_id IS NULL
+							ORDER BY rowid LIMIT ?
+						)
+					`).run(group.generation, excess);
+				} else {
+					db.prepare(`
+						DELETE FROM host_operations WHERE rowid IN (
+							SELECT rowid FROM host_operations
+							WHERE generation = ? AND session_id = ?
+							ORDER BY rowid LIMIT ?
+						)
+					`).run(group.generation, group.sessionId, excess);
+				}
+			}
 		});
 	}
 
@@ -574,6 +676,9 @@ export function openRequestStore(dbPath) {
 		deleteGrant,
 		getOperation,
 		getScopedOperation,
+		getHostOperation,
+		putHostOperation,
+		listHostOperationsBySession,
 		listTerminalArchiveSessionIds,
 		setOperationState,
 		listUnsettledOperations,
@@ -641,6 +746,22 @@ function grantMetadata(row) {
 		certificateFingerprint: row.fingerprint,
 		principalId: row.principal_id,
 		workspaceIds: decodeJson(row.workspace_ids),
+		hostAccess: row.host_access === 1,
+	};
+}
+
+function hostOperationRecord(row) {
+	return {
+		generation: row.generation,
+		principalId: row.principal_id,
+		requestId: row.request_id,
+		sessionId: row.session_id,
+		kind: row.kind,
+		state: row.state,
+		...(row.code !== null ? { code: row.code } : {}),
+		observation: decodeJson(row.observation),
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
 	};
 }
 

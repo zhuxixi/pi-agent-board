@@ -1,7 +1,8 @@
 import { ApiProblem, requestFingerprint } from "./protocol.mjs";
 
 /** API-owned operation admission, receipt reconciliation, and reservation release. */
-export function createAdmissionService({ store, executor, now = Date.now, afterApiCommit }) {
+export function createAdmissionService({ store, executor, now = Date.now, afterApiCommit, mode = "isolated-worker" }) {
+	const isHostUnified = mode === "host-unified";
 	async function archive(input) {
 		const candidate = {
 			generation: input.generation, principalId: input.principalId, requestId: input.requestId,
@@ -177,8 +178,9 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 	}
 
 	function listSessions(options = {}) {
-		const filter = (sessions) => sessions.filter(({ sessionId }) => store.getCheckoutReservation(sessionId) || store.getSessionArchive(sessionId));
 		const sessions = executor.listSessions(options);
+		if (isHostUnified) return sessions;
+		const filter = (rows) => rows.filter(({ sessionId }) => store.getCheckoutReservation(sessionId) || store.getSessionArchive(sessionId));
 		return typeof sessions?.then === "function" ? sessions.then(filter) : filter(sessions);
 	}
 	function readTranscript(sessionId, options) { return executor.readTranscript(sessionId, options); }
