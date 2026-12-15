@@ -1027,6 +1027,11 @@ export class DashboardComponent implements Component {
 		const launchModel = launchOpts?.model ?? (this.launch?.model ? canonicalModelRef(this.launch.model) : null);
 		const launchThinking = launchOpts?.thinkingLevel ?? this.launch?.thinking ?? this.deps.currentThinkingLevel;
 		const workspaceId = this.launch?.workspaces[this.launch.workspaceIndex]?.workspaceId;
+		if (this.deps.remoteBackend && !workspaceId) {
+			this.notice("Select a workspace", "warn");
+			this.refresh();
+			return;
+		}
 		// Clear synchronously, BEFORE the async dispatch: closes the double-submit
 		// window — a second Enter during the coordinator round-trip (mark_queued
 		// lands before the runner spawns, issue #91) must not re-dispatch.
@@ -1061,7 +1066,7 @@ export class DashboardComponent implements Component {
 			} catch {
 				/* best effort */
 			}
-			this.selectedId = res.viewId ?? this.selectedId;
+			this.selectedId = ("rowKey" in res && typeof res.rowKey === "string" ? res.rowKey : res.viewId) ?? this.selectedId;
 			if (launchOpts?.attach && res.hostMode === "pty" && res.viewId) {
 				this.done({ action: "attach", viewId: res.viewId, stopFirst: false });
 				return;
@@ -1202,7 +1207,7 @@ export class DashboardComponent implements Component {
 		if (localRows.length !== rows.length) this.notice("Remote sessions are excluded from local bulk actions", "warn");
 		if (localRows.length === 0) return;
 		const doneIds = localRows.filter((row) => !isAgentBusy(row) && row.state?.semanticState !== "completed").map((row) => row.meta.id);
-		const skipped = rows.length - doneIds.length;
+		const skipped = localRows.length - doneIds.length;
 		if (doneIds.length === 0) return this.notice("No inactive sessions in the selection can be moved to Done", "warn");
 		this.pending = {
 			prompt: `Mark ${doneIds.length} selected session${doneIds.length === 1 ? "" : "s"} as done?${skipped ? ` ${skipped} will be skipped.` : ""} (y/N)`,

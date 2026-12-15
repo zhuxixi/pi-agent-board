@@ -50,6 +50,7 @@ test("A08: staged worker bundle records its pins and installs the guarded worker
 		assert.ok(unit.includes(`StateDirectory=pi-board-${role}\n`));
 		assert.match(unit, /^EnvironmentFile=\/etc\/pi-agent-board-remote\/worker\.env$/m);
 		assert.match(unit, /^KillMode=control-group$/m);
+		assert.match(unit, /^Restart=on-failure$/m);
 		const run = (extra = {}) => spawnSync(process.execPath, [entry], { cwd: stage, env: { ...env, ...extra }, encoding: "utf8", timeout: 5_000 });
 		const missing = run();
 		assert.equal(missing.status, 1, missing.stderr || String(missing.error));

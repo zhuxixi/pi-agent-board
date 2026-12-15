@@ -13,6 +13,7 @@ import { encodeCommand } from "../src/core/control-protocol.mjs";
 import { captureStartToken } from "../src/core/pid.mjs";
 import { readHost, readMeta, readRoster } from "../src/core/store.mjs";
 import { runRemoteApi } from "../runner/remote-api.mjs";
+import { startProgressRetention } from "../runner/remote-executor.mjs";
 import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
 import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
@@ -501,3 +502,75 @@ for (const disconnect of [false, true]) {
 		}
 	});
 }
+
+test("remote-api process drains 503 outcome_unknown and exits non-zero on RecoveryOutcomeUnknown so systemd restarts it", { timeout: 15_000 }, async (t) => {
+	const f = fixture(t);
+	const { executorSocketPath: path, generation, workerId } = f.config;
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	let passes = 0;
+	let recoverySocket;
+	const handoff = createExecutorHandoff({
+		generation,
+		workerId,
+		executor: {
+			getSessionSnapshot: () => null,
+			readEventsAfter: () => ({ events: [] }),
+			async recoverOperations() {
+				if (++passes === 2) {
+					entered.resolve();
+					await release.promise;
+				}
+				return [];
+			},
+			observations: () => [],
+		},
+	});
+	handoff.server.on("connection", (socket) => { recoverySocket = socket; });
+	handoff.server.listen(path);
+	await once(handoff.server, "listening");
+	chmodSync(path, 0o600);
+	t.after(async () => {
+		release.resolve();
+		await handoff.close();
+	});
+
+	const apiProc = await f.startApi({ recoveryIntervalMs: 50 });
+	await entered.promise;
+	// Queue a real HTTPS write while the recurring recovery pass is stalled, then sever the socket.
+	const response = f.json("/v1/sessions", { body: { workspaceId: "demo", prompt: "while-recovering" } });
+	await sleep(40);
+	recoverySocket.destroy();
+
+	const res = await response;
+	assert.equal(res.status, 503);
+	assert.equal(res.body.code, "outcome_unknown");
+	const [exitCode] = await apiProc.exited;
+	assert.equal(exitCode, 1, apiProc.output);
+	assert.match(apiProc.output, /remote-api: outcome_unknown/);
+});
+
+test("startProgressRetention runs an immediate sweep, repeats on interval, and tolerates transient store failures", async () => {
+	let clock = 1_000;
+	const calls = [];
+	let failNext = true;
+	const retention = startProgressRetention({
+		expireProgress(args) {
+			calls.push(args);
+			if (failNext) {
+				failNext = false;
+				throw new Error("SQLITE_BUSY");
+			}
+		},
+	}, { intervalMs: 25, maxAgeMs: 500, maxPerSession: 10, now: () => (clock += 100) });
+	try {
+		assert.equal(calls.length, 1);
+		assert.deepEqual(calls[0], { now: 1_100, maxAgeMs: 500, maxPerSession: 10 });
+		await waitFor(() => calls.length >= 3, () => `retention calls=${calls.length}`);
+	} finally {
+		retention.stop();
+	}
+	const afterStop = calls.length;
+	await sleep(70);
+	assert.equal(calls.length, afterStop);
+});

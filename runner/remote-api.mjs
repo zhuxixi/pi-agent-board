@@ -18,6 +18,7 @@ export function runRemoteApi({
 	store: injectedStore, executorStore,
 	receipts: injectedReceipts, service: injectedService,
 	executor: injectedExecutor, authorizer: injectedAuthorizer, afterApiCommit, recoveryIntervalMs,
+	onUnresolvedRecovery,
 } = {}) {
 	if (typeof root !== "string" || !root || !workerId || !registry || !tls
 		|| (!executorStore && !(injectedExecutor && injectedStore && generation))) {
@@ -37,7 +38,7 @@ export function runRemoteApi({
 			root, service: injectedService ?? createService({ root }), receipts, registry, workerId, now: clock, executorStore, generation: activeGeneration,
 		});
 		const admission = createAdmissionService({ store, executor, now: clock, afterApiCommit });
-		const coordinator = recoveryIntervalMs === undefined ? null : coordinateAdmission(admission, recoveryIntervalMs);
+		const coordinator = recoveryIntervalMs === undefined ? null : coordinateAdmission(admission, recoveryIntervalMs, onUnresolvedRecovery);
 		const recover = coordinator?.recover ?? admission.recover;
 		const composedStore = {
 			...store,
@@ -51,7 +52,9 @@ export function runRemoteApi({
 			...api, executor, executorAdapter: executor, admission: coordinator?.admission ?? admission,
 			recover, authorizer, store, executorStore, receipts,
 			async close() {
-				await Promise.all([coordinator?.close(), api.close()]);
+				// Drain queued admissions before closing sockets so clients receive 503 outcome_unknown.
+				await coordinator?.close();
+				await api.close();
 				if (!injectedStore) store.close();
 				if (!injectedReceipts) receipts?.close();
 			},
@@ -63,7 +66,7 @@ export function runRemoteApi({
 	}
 }
 
-function coordinateAdmission(admission, intervalMs) {
+function coordinateAdmission(admission, intervalMs, onUnresolvedRecovery) {
 	let tail = Promise.resolve();
 	let queued = 0;
 	let timer;
@@ -79,8 +82,13 @@ function coordinateAdmission(admission, intervalMs) {
 		tail = result.catch((error) => {
 			if (error instanceof RecoveryOutcomeUnknown) {
 				// No further admission until a replacement API reconciles on startup.
+				const first = !unresolvedRecovery;
 				unresolvedRecovery = error;
 				clearInterval(timer);
+				if (first && onUnresolvedRecovery) {
+					// Defer past tail settlement so a callback calling close() cannot deadlock on tail.
+					setImmediate(() => onUnresolvedRecovery(error));
+				}
 			}
 		}).finally(() => queued--);
 		return result;
@@ -116,6 +124,21 @@ async function main() {
 	const tls = { ca: readFileSync(tlsPaths.caPath), cert: readFileSync(tlsPaths.certPath), key: readFileSync(tlsPaths.keyPath) };
 	const store = openRequestStore(apiDatabasePath);
 	let worker;
+	let shuttingDown = null;
+	const close = () => (shuttingDown ??= (async () => {
+		await worker?.close();
+		executor.close();
+		store.close();
+	})());
+	const onUnresolvedRecovery = (error) => {
+		reportWorkerError("remote-api", error);
+		// Exit non-zero after draining in-flight responses so systemd Restart=on-failure spawns a replacement.
+		const forceExit = setTimeout(() => process.exit(1), 5_000).unref();
+		void close().catch((closeError) => reportWorkerError("remote-api", closeError)).finally(() => {
+			clearTimeout(forceExit);
+			process.exitCode = 1;
+		});
+	};
 	try {
 		requireStoreGeneration(store, generation);
 		const authorizer = createAuthorizer({ store });
@@ -123,27 +146,19 @@ async function main() {
 		for (const { certificateFingerprint } of store.listGrants()) {
 			if (!configured.has(certificateFingerprint)) authorizer.revoke(certificateFingerprint);
 		}
-		worker = runRemoteApi({ root: boardRoot, workerId, registry, tls, generation, store, executor, authorizer, recoveryIntervalMs });
+		worker = runRemoteApi({
+			root: boardRoot, workerId, registry, tls, generation, store, executor, authorizer, recoveryIntervalMs, onUnresolvedRecovery,
+		});
 		await worker.recoveryReady;
 		await new Promise((resolve, reject) => {
 			worker.server.once("error", reject);
 			worker.server.listen(api.port, api.host, resolve);
 		});
 	} catch (error) {
-		await worker?.close();
-		store.close();
-		executor.close();
+		await close();
 		throw error;
 	}
 	console.info(`remote-api: listening on port ${worker.server.address().port}`);
-	let closing = false;
-	const close = async () => {
-		if (closing) return;
-		closing = true;
-		await worker.close();
-		executor.close();
-		store.close();
-	};
 	for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => close().catch((error) => reportWorkerError("remote-api", error)));
 }
 
