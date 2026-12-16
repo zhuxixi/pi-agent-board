@@ -2304,16 +2304,25 @@ export function createService(opts) {
 			}
 			const existing = loadRow(root, viewId);
 			if (existing) {
+				const hostNeverStarted = existing.host === null
+					|| (existing.host.state === "failed" && existing.host.readyAt === null);
+				const stateNeverRan = existing.state === null
+					|| (existing.state.semanticState === "queued"
+						&& (existing.state.currentRunId === null
+							|| (readPid(root, viewId, existing.state.currentRunId) === null
+								&& readStatus(root, viewId, existing.state.currentRunId) === null)));
 				const neverLaunched = !existing.meta.archived
-					&& existing.host === null
+					&& hostNeverStarted
 					&& !existing.hostActive
 					&& !existing.alive
-					&& existing.state.currentRunId === null
-					&& existing.state.semanticState === "queued"
+					&& stateNeverRan
 					&& readFollowUpQueue(root, viewId).items.length === 0
 					&& !existsSync(existing.meta.sessionFile);
 				if (neverLaunched) {
-					return launchCreatedView(existing.meta, prompt);
+					const meta = existing.state === null
+						? createView(root, { ...existing.meta, preserveExisting: true })
+						: existing.meta;
+					return launchCreatedView(meta, prompt);
 				}
 				return {
 					ok: true,

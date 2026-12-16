@@ -488,6 +488,86 @@ test("dispatchInWorktree creates native worktree view with remote origin (no met
 		assert.equal(recovered.existed, undefined);
 		assert.equal(launches, 2);
 		assert.equal(launchedCfg.initialPrompt, "deliver initial prompt after crash");
+
+		// Crash remnant 2 (CR Round-2 blocking): meta.json exists without state.json (existing.state === null).
+		const metaOnlyMeta = createView(root, {
+			id: "sess_wt_meta_only",
+			name: "crashed-mid-create",
+			cwd: worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			worktreeMode: "worktree",
+			worktreePath,
+			origin,
+		});
+		rmSync(P.statePath(root, metaOnlyMeta.id), { force: true });
+		assert.equal(readState(root, metaOnlyMeta.id), null);
+		const recoveredMetaOnly = await svc.dispatchInWorktree({
+			viewId: metaOnlyMeta.id,
+			prompt: "recover meta-only crash remnant",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(recoveredMetaOnly.ok, true);
+		assert.equal(recoveredMetaOnly.existed, undefined);
+		assert.ok(readState(root, metaOnlyMeta.id), "missing state.json is repaired before launch");
+		assert.equal(launches, 3);
+		assert.equal(launchedCfg.initialPrompt, "recover meta-only crash remnant");
+
+		// Crash remnant 3 (CR Round-2 advisory): pre-ready failed host claim (state=failed, readyAt=null) retries launch.
+		createView(root, {
+			id: "sess_wt_failed_claim",
+			name: "failed-claim",
+			cwd: worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			worktreeMode: "worktree",
+			worktreePath,
+			origin,
+		});
+		writeHost(root, {
+			version: 1,
+			viewId: "sess_wt_failed_claim",
+			mode: "pty",
+			instanceId: "dead-inst",
+			runnerPid: null,
+			childPid: null,
+			socketPath: P.hostEndpointPathFor(process.platform, root, "sess_wt_failed_claim", "dead-inst"),
+			state: "failed",
+			claimAt: Date.now() - 1000,
+			claimPid: process.pid,
+			claimIdentity: null,
+			runnerIdentity: null,
+			runnerSpawnedAt: null,
+			childIdentity: null,
+			childSpawnedAt: null,
+			readyAt: null,
+			stopRequestedAt: null,
+			revokeToken: null,
+			stopReason: null,
+			startedAt: Date.now() - 1000,
+			lastSeenAt: Date.now() - 1000,
+			endedAt: Date.now() - 500,
+			exitCode: 1,
+			error: "spawn_failed",
+			cols: 80,
+			rows: 24,
+			attachedClients: 0,
+		});
+		const recoveredFailedClaim = await svc.dispatchInWorktree({
+			viewId: "sess_wt_failed_claim",
+			prompt: "retry after failed host claim",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(recoveredFailedClaim.ok, true);
+		assert.equal(recoveredFailedClaim.existed, undefined);
+		assert.equal(launches, 4);
+		assert.equal(launchedCfg.initialPrompt, "retry after failed host claim");
 	} finally {
 		setEnv("AGENT_BOARD_COORDINATOR", prevCoordinator);
 		if (oldForce === undefined) delete process.env.AGENT_BOARD_FORCE_PTY;
