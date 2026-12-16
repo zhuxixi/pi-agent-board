@@ -17,11 +17,13 @@ import { HOST_UNIFIED_MAX_WRITERS_CAP, PILOT_MAX_WRITERS, worktreePathFor } from
  * @param {{ mode?: "isolated-worker"|"host-unified", maxWritersLimit?: number }} [options]
  */
 export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersLimit = PILOT_MAX_WRITERS } = {}) {
-	if (!Number.isInteger(maxWritersLimit) || maxWritersLimit < 1 || maxWritersLimit > HOST_UNIFIED_MAX_WRITERS_CAP) {
-		throw new TypeError("maxWritersLimit must be a bounded positive integer");
-	}
 	if (mode !== "isolated-worker" && mode !== "host-unified") {
 		throw new TypeError("mode must be isolated-worker or host-unified");
+	}
+	const isHostUnified = mode === "host-unified";
+	const maxCap = isHostUnified ? HOST_UNIFIED_MAX_WRITERS_CAP : PILOT_MAX_WRITERS;
+	if (!Number.isInteger(maxWritersLimit) || maxWritersLimit < 1 || maxWritersLimit > maxCap) {
+		throw new TypeError("maxWritersLimit must be a bounded positive integer");
 	}
 	const db = new DatabaseSync(dbPath);
 	db.exec("PRAGMA busy_timeout = 5000");
@@ -237,7 +239,7 @@ export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersL
 
 	// The adapter holds its per-view lock from queue reconciliation through
 	// admission. Update the API receipt, each cancellation and the event together.
-	function admitArchive(input, { cancelled, hostInstanceId }) {
+	function admitArchive(input, { cancelled = [], hostInstanceId = null }) {
 		return transaction(db, () => {
 			if (getGeneration() !== input.generation) throw new ApiProblem(409, "recovery_required", "recovery_required");
 			const fingerprint = requestFingerprint(input);
@@ -248,7 +250,8 @@ export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersL
 			}
 			const { sessionId, generation, now } = input;
 			const reservation = getCheckoutReservation(sessionId);
-			if (!reservation || getSessionArchive(sessionId) || !hostInstanceId || (cancelled.length && input.payload.discardQueued !== true)) {
+			const missingRequired = !isHostUnified && (!reservation || !hostInstanceId);
+			if (missingRequired || getSessionArchive(sessionId) || (cancelled.length && input.payload.discardQueued !== true)) {
 				throw new ApiProblem(409, "recovery_required", "recovery_required");
 			}
 			const cancel = db.prepare(`
@@ -267,7 +270,7 @@ export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersL
 			if (remaining) throw new ApiProblem(409, "recovery_required", "recovery_required");
 			const receipt = insertOperation({ ...input, hostInstanceId }, fingerprint, "archiving");
 			const archive = {
-				receipt, reservation, hostInstanceId,
+				receipt, reservation: reservation ?? null, hostInstanceId: hostInstanceId ?? null,
 				cancelled: cancelled.map(({ generation, principalId, requestId, runId }) => ({ generation, principalId, requestId, runId, state: "cancelled" })),
 			};
 			db.prepare("INSERT INTO session_archives(session_id, archive) VALUES(?, ?)").run(sessionId, encodeJson(archive));
@@ -282,20 +285,30 @@ export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersL
 			if (receipt.state === "archived") return receipt;
 			const { sessionId, generation, principalId, requestId } = receipt;
 			const archive = getSessionArchive(sessionId);
-			if (receipt.state !== "archiving" || archive?.receipt.requestId !== requestId
-				|| archive.receipt.principalId !== principalId || archive.receipt.generation !== generation
-				|| fence?.generation !== generation || fence.principalId !== principalId || fence.requestId !== requestId
-				|| fence.sessionId !== sessionId || !fence.hostInstanceId || fence.hostInstanceId !== archive.hostInstanceId
-				|| exit?.hostInstanceId !== fence.hostInstanceId || !Number.isFinite(exit.verifiedAt)
-				|| ![exit.runner, exit.child].every((process) => Number.isSafeInteger(process?.pid) && process.pid > 0)) {
+			const baseValid = receipt.state === "archiving" && archive?.receipt.requestId === requestId
+				&& archive.receipt.principalId === principalId && archive.receipt.generation === generation
+				&& fence?.generation === generation && fence.principalId === principalId && fence.requestId === requestId
+				&& fence.sessionId === sessionId
+				&& (fence.hostInstanceId ?? null) === (archive.hostInstanceId ?? null)
+				&& (exit?.hostInstanceId ?? null) === (fence.hostInstanceId ?? null)
+				&& Number.isFinite(exit?.verifiedAt);
+			const strictIsolatedValid = isHostUnified || (
+				Boolean(fence?.hostInstanceId)
+				&& [exit?.runner, exit?.child].every((process) => Number.isSafeInteger(process?.pid) && process.pid > 0)
+			);
+			if (!baseValid || !strictIsolatedValid) {
 				throw new ApiProblem(409, "recovery_required", "recovery_required");
 			}
 			const reservation = archive.reservation;
-			const released = db.prepare(`
-				DELETE FROM checkout_reservations
-				WHERE session_id = ? AND workspace_id = ? AND worktree_path = ? AND request_id = ? AND run_id = ?
-			`).run(sessionId, reservation.workspaceId, reservation.worktreePath, reservation.requestId, reservation.runId);
-			if (released.changes !== 1) throw new ApiProblem(409, "recovery_required", "recovery_required");
+			if (reservation) {
+				const released = db.prepare(`
+					DELETE FROM checkout_reservations
+					WHERE session_id = ? AND workspace_id = ? AND worktree_path = ? AND request_id = ? AND run_id = ?
+				`).run(sessionId, reservation.workspaceId, reservation.worktreePath, reservation.requestId, reservation.runId);
+				if (!isHostUnified && released.changes !== 1) throw new ApiProblem(409, "recovery_required", "recovery_required");
+			} else if (!isHostUnified) {
+				throw new ApiProblem(409, "recovery_required", "recovery_required");
+			}
 			db.prepare(`UPDATE operations SET state = 'archived', updated_at = ?
 				WHERE generation = ? AND principal_id = ? AND request_id = ?`).run(now, generation, principalId, requestId);
 			archive.receipt = getOperation(identity);
@@ -312,6 +325,18 @@ export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersL
 			FROM checkout_reservations WHERE session_id = ?
 		`).get(sessionId);
 		return row ? { ...row } : null;
+	}
+
+	function listCheckoutReservations() {
+		return db.prepare(`
+			SELECT session_id AS sessionId, workspace_id AS workspaceId, worktree_path AS worktreePath,
+				request_id AS requestId, run_id AS runId
+			FROM checkout_reservations ORDER BY rowid
+		`).all().map((row) => ({ ...row }));
+	}
+
+	function releaseCheckoutReservation(sessionId) {
+		return db.prepare("DELETE FROM checkout_reservations WHERE session_id = ?").run(sessionId).changes === 1;
 	}
 
 	function reserveCheckout(input) {
@@ -670,6 +695,8 @@ export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersL
 		completeArchive,
 		getSessionArchive,
 		getCheckoutReservation,
+		listCheckoutReservations,
+		releaseCheckoutReservation,
 		putGrant,
 		getGrant,
 		listGrants,

@@ -469,6 +469,7 @@ export function listRows(root, opts = {}) {
  *   writeCapable?: boolean,
  *   sessionFile?: string,
  *   remote?: ViewMeta["remote"],
+ *   origin?: ViewMeta["origin"],
  *   preserveExisting?: boolean,
  * }} opts
  * @returns {ViewMeta}
@@ -497,6 +498,7 @@ export function createView(root, opts) {
 		archived: false,
 		source: "agent-board",
 		...(opts.remote ? { remote: opts.remote } : {}),
+		...(opts.origin ? { origin: opts.origin } : {}),
 	};
 	ensureDir(P.viewDir(root, meta.id));
 	if (!opts.preserveExisting || !existsSync(P.metaPath(root, meta.id))) writeMeta(root, meta);

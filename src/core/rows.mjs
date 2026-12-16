@@ -38,6 +38,7 @@ const STALE_HOST_MS = 10_000;
  * @property {boolean} needsInput
  * @property {boolean} hasError
  * @property {boolean} worktree
+ * @property {boolean} remoteOrigin True when a local host-unified view was created remotely.
  * @property {boolean} unread
  * @property {boolean} reviewReady
  * @property {number} evidenceErrorCount
@@ -165,6 +166,7 @@ export function rowView(row, now) {
 		needsInput: state === "needs_input",
 		hasError: state === "failed",
 		worktree,
+		remoteOrigin: row.meta.origin?.kind === "remote",
 		unread: lastAgentActivityAt !== null && (lastVisitedAt === null || lastAgentActivityAt > lastVisitedAt),
 		reviewReady: Boolean(row.state?.review?.ready),
 		evidenceErrorCount: row.state?.review?.errorCount ?? 0,

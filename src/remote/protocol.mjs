@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
 
 /**
  * Board-to-worker protocol v1 — pure contract layer (issue #314, spec §4).
@@ -73,11 +74,25 @@ const ROUTES = [
 ];
 
 /** Payload validators keyed by mutation kind; return the normalized payload. */
+const MAX_REPO_PATH_BYTES = 4096;
 const PAYLOAD_VALIDATORS = {
 	create(body) {
-		requireExactKeys(body, ["workspaceId", "prompt"]);
-		requireSafeId(body.workspaceId, "workspaceId");
-		return { prompt: requirePrompt(body.prompt) };
+		const hasWorkspace = body.workspaceId !== undefined;
+		const hasRepoPath = body.repoPath !== undefined;
+		if (hasWorkspace === hasRepoPath) {
+			throw invalidPayload("create requires exactly one of workspaceId or repoPath");
+		}
+		if (hasWorkspace) {
+			requireExactKeys(body, ["workspaceId", "prompt"]);
+			requireSafeId(body.workspaceId, "workspaceId");
+			return { prompt: requirePrompt(body.prompt) };
+		}
+		requireExactKeys(body, ["repoPath", "prompt"]);
+		if (typeof body.repoPath !== "string" || body.repoPath.length === 0 || Buffer.byteLength(body.repoPath, "utf8") > MAX_REPO_PATH_BYTES
+			|| body.repoPath.includes("\0") || !isAbsolute(body.repoPath)) {
+			throw invalidPayload("repoPath must be a bounded absolute path");
+		}
+		return { prompt: requirePrompt(body.prompt), repoPath: body.repoPath };
 	},
 	follow_up(body) {
 		requireAllowedKeys(body, ["prompt", "resumeInterrupted"], ["prompt"]);
@@ -189,10 +204,10 @@ export function parseRequest({ method, path, headers, body, expectedGeneration }
 		payload = PAYLOAD_VALIDATORS[route.kind](parsedBody);
 	}
 
-	// A create targets the workspace named in its payload; session-scoped
+	// A create targets the workspace or repoPath named in its payload; session-scoped
 	// routes target the path session; lookups target their own requestId.
 	const target = params.sessionId ?? params.workspaceId
-		?? (route.kind === "create" ? parsedBody.workspaceId : null)
+		?? (route.kind === "create" ? (parsedBody.workspaceId ?? parsedBody.repoPath) : null)
 		?? (route.lookup ? requestId : null);
 	return {
 		kind: route.kind,

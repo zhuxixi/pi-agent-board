@@ -24,7 +24,7 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 			}
 			return reconcile(archive.receipt);
 		}
-		if (!reservation) throw new ApiProblem(404, "unknown_session", "unknown_session");
+		if (!isHostUnified && !reservation) throw new ApiProblem(404, "unknown_session", "unknown_session");
 		let prepared;
 		try {
 			prepared = await executor.prepareArchive({ ...input, reservation, operations: pendingOperations(input.sessionId) });
@@ -49,12 +49,21 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 		const { reservation, hostInstanceId, cancelled } = archive;
 		const evidence = await executor.archiveEvidence({ requestId: receipt.requestId, sessionId: receipt.sessionId });
 		if (!evidence?.fence) {
-			const prepared = await executor.prepareArchive({ sessionId: receipt.sessionId, reservation, discardQueued: receipt.payload.discardQueued === true });
-			const begun = await executor.beginArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation, cancelled: cancelled ?? [], hostInstanceId: hostInstanceId ?? prepared?.hostInstanceId });
+			const prepared = isHostUnified
+				? null
+				: await executor.prepareArchive({ sessionId: receipt.sessionId, reservation, discardQueued: receipt.payload.discardQueued === true });
+			const begun = await executor.beginArchive({
+				requestId: receipt.requestId,
+				sessionId: receipt.sessionId,
+				receipt,
+				reservation,
+				cancelled: cancelled ?? [],
+				hostInstanceId: isHostUnified ? (hostInstanceId ?? null) : (hostInstanceId ?? prepared?.hostInstanceId),
+			});
 			if (begun?.retry) throw new ApiProblem(409, "recovery_required", "recovery_required");
 			return completeIfVerified(receipt, begun);
 		}
-		const reconciled = await executor.reconcileArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation });
+		const reconciled = await executor.reconcileArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation, hostInstanceId });
 		if (reconciled?.retry) throw new ApiProblem(409, "recovery_required", "recovery_required");
 		return completeIfVerified(receipt, reconciled);
 	}
@@ -70,7 +79,8 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 	async function create(input) {
 		const candidate = {
 			generation: input.generation, principalId: input.principalId, requestId: input.requestId,
-			kind: "create", target: input.workspaceId, payload: { prompt: input.prompt },
+			kind: "create", target: input.workspaceId,
+			payload: { prompt: input.prompt, ...(input.repoRoot ? { repoRoot: input.repoRoot } : {}) },
 			sessionId: input.sessionId, runId: input.runId, now: now(),
 			reservation: input.reservation,
 		};
@@ -96,7 +106,7 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 			if (existing) return existing;
 			throw new ApiProblem(409, `session_${archive.receipt.state}`, `session_${archive.receipt.state}`);
 		}
-		if (candidate.kind !== "create" && !store.getCheckoutReservation(candidate.sessionId)) {
+		if (!isHostUnified && candidate.kind !== "create" && !store.getCheckoutReservation(candidate.sessionId)) {
 			throw new ApiProblem(404, "unknown_session", "unknown_session");
 		}
 		let operation = existing;
@@ -109,9 +119,20 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 					reconcileObservations(await executor.observations(candidate.sessionId));
 				}
 			}
-			const admitted = store.admitOperation({ ...candidate, ...(prepared && {
+			const admitInput = { ...candidate, ...(prepared && {
 				runId: prepared.runId, preparedTarget: prepared.target,
-			}) });
+			}) };
+			let admitted;
+			try {
+				admitted = store.admitOperation(admitInput);
+			} catch (error) {
+				if (isHostUnified && candidate.kind === "create" && error?.code === "workspace_busy"
+					&& await reconcileStaleReservations() > 0) {
+					admitted = store.admitOperation(admitInput);
+				} else {
+					throw error;
+				}
+			}
 			operation = admitted.receipt;
 			if (admitted.created) await afterApiCommit?.(operation);
 		}
@@ -172,9 +193,29 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 		}
 	}
 
+	async function reconcileStaleReservations() {
+		if (!isHostUnified || typeof store.listCheckoutReservations !== "function") return 0;
+		const reservations = store.listCheckoutReservations();
+		if (reservations.length === 0) return 0;
+		const sessions = await executor.listSessions({ includeArchived: true, hostAccess: true });
+		const byId = new Map(sessions.map((session) => [session.sessionId, session]));
+		const unsettled = store.listUnsettledOperations().filter((op) => op.generation === store.getGeneration());
+		const inFlight = new Set(unsettled.filter((op) => op.kind === "create" || op.kind === "archive").map((op) => op.sessionId));
+		let released = 0;
+		for (const reservation of reservations) {
+			if (inFlight.has(reservation.sessionId)) continue;
+			const hostSession = byId.get(reservation.sessionId);
+			if (!hostSession || hostSession.state === "archived") {
+				if (store.releaseCheckoutReservation(reservation.sessionId)) released += 1;
+			}
+		}
+		return released;
+	}
+
 	async function recover(options = {}) {
 		const blockedSessions = await recoverArchives();
 		await recoverOperations({ ...options, skipSessions: blockedSessions });
+		if (isHostUnified) await reconcileStaleReservations();
 	}
 
 	function listSessions(options = {}) {

@@ -53,3 +53,61 @@ export function replyNotice(res) {
 	}
 	return { level: "info", text: "Reply sent" };
 }
+
+export const LOCAL_LAUNCH_TARGET = "__local__";
+export const LOCAL_LAUNCH_DISPLAY_NAME = "Local (this machine)";
+
+/**
+ * Build workspace picker entries for the launch dialog (issue #332).
+ * Remote workspaces appear first so index 0 selects the first loaded remote
+ * workspace; an explicit local opt-in entry is appended for starting local
+ * sessions even when a remote backend is configured.
+ *
+ * @param {Array<{ workspaceId: string, displayName?: string }>} remoteWorkspaces
+ * @param {{ hasRemoteBackend?: boolean }} [opts]
+ * @returns {Array<{ workspaceId: string, displayName: string, kind: "remote" | "local" }>}
+ */
+export function buildLaunchWorkspaceChoices(remoteWorkspaces, { hasRemoteBackend = false } = {}) {
+	if (!hasRemoteBackend) return [];
+	const remote = Array.isArray(remoteWorkspaces)
+		? remoteWorkspaces
+			.filter((item) => item && typeof item.workspaceId === "string" && item.workspaceId.length > 0 && item.workspaceId !== LOCAL_LAUNCH_TARGET)
+			.map((item) => ({
+				workspaceId: item.workspaceId,
+				displayName: typeof item.displayName === "string" && item.displayName.length > 0 ? item.displayName : item.workspaceId,
+				kind: /** @type {"remote"} */ ("remote"),
+			}))
+		: [];
+	return [
+		...remote,
+		{
+			workspaceId: LOCAL_LAUNCH_TARGET,
+			displayName: LOCAL_LAUNCH_DISPLAY_NAME,
+			kind: /** @type {"local"} */ ("local"),
+		},
+	];
+}
+
+/**
+ * Decide whether launch confirmation dispatches remotely, locally, or blocks
+ * without silently falling back to local when remote workspaces fail to load.
+ *
+ * @param {{
+ *   hasRemoteBackend: boolean,
+ *   selectedChoice?: { workspaceId: string, kind?: "remote" | "local" } | null,
+ *   explicitLocal?: boolean,
+ * }} input
+ * @returns {{ target: "remote", workspaceId: string } | { target: "local" } | { target: "blocked", warning: string }}
+ */
+export function resolveLaunchTarget({ hasRemoteBackend, selectedChoice = null, explicitLocal = false }) {
+	if (!hasRemoteBackend) return { target: "local" };
+	if (selectedChoice?.workspaceId === LOCAL_LAUNCH_TARGET) {
+		return explicitLocal
+			? { target: "local" }
+			: { target: "blocked", warning: "Select a workspace" };
+	}
+	if (selectedChoice && typeof selectedChoice.workspaceId === "string" && selectedChoice.workspaceId.length > 0) {
+		return { target: "remote", workspaceId: selectedChoice.workspaceId };
+	}
+	return { target: "blocked", warning: "Select a workspace" };
+}

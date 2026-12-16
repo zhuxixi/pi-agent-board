@@ -9,7 +9,13 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createRemoteBackend } from "../src/remote/client-backend.mjs";
-import { groupRowsByFolder } from "../src/core/rows.mjs";
+import { groupRowsByFolder, rowView } from "../src/core/rows.mjs";
+import {
+	buildLaunchWorkspaceChoices,
+	LOCAL_LAUNCH_DISPLAY_NAME,
+	LOCAL_LAUNCH_TARGET,
+	resolveLaunchTarget,
+} from "../src/ui/dashboard-decisions.mjs";
 
 const harness = fileURLToPath(new URL("../test-support/dashboard-remote-harness.ts", import.meta.url));
 async function fakeRemote(t, handler, backendOpts = {}) {
@@ -303,13 +309,54 @@ test("terminal 4xx and 404 operation_not_found evict mutations instead of pollin
 	assert.deepEqual(f.backend.unresolvedOperations(), []);
 });
 
-test("remote dispatch returns rowKey and dashboard selects it, guards missing workspace, and counts local skipped accurately", () => {
+test("A8: buildLaunchWorkspaceChoices and resolveLaunchTarget enforce explicit Local opt-in without silent fallback", () => {
+	assert.deepEqual(buildLaunchWorkspaceChoices([], { hasRemoteBackend: false }), []);
+	const emptyRemote = buildLaunchWorkspaceChoices([], { hasRemoteBackend: true });
+	assert.deepEqual(emptyRemote, [
+		{ workspaceId: LOCAL_LAUNCH_TARGET, displayName: LOCAL_LAUNCH_DISPLAY_NAME, kind: "local" },
+	]);
+	// Unconfirmed default on __local__ stays blocked so empty/failed remote workspaces never silently launch locally.
+	assert.deepEqual(
+		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: emptyRemote[0], explicitLocal: false }),
+		{ target: "blocked", warning: "Select a workspace" },
+	);
+	// Explicit local opt-in succeeds cleanly.
+	assert.deepEqual(
+		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: emptyRemote[0], explicitLocal: true }),
+		{ target: "local" },
+	);
+	// Loaded remote workspaces place index 0 on the first remote workspace and append Local last.
+	const loaded = buildLaunchWorkspaceChoices([{ workspaceId: "repo-a", displayName: "Repo A" }], { hasRemoteBackend: true });
+	assert.equal(loaded.length, 2);
+	assert.equal(loaded[0].workspaceId, "repo-a");
+	assert.equal(loaded[1].workspaceId, LOCAL_LAUNCH_TARGET);
+	assert.deepEqual(
+		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: loaded[0], explicitLocal: false }),
+		{ target: "remote", workspaceId: "repo-a" },
+	);
+	// No remote backend configured always dispatches locally.
+	assert.deepEqual(resolveLaunchTarget({ hasRemoteBackend: false }), { target: "local" });
+	// Local rowView flags remote-origin sessions for host-side badge rendering.
+	const rv = rowView({
+		meta: { id: "v1", name: "t", cwd: "/work", repoCwd: "/work", origin: { kind: "remote", workerId: "w" }, createdAt: 1 },
+		state: { semanticState: "working", summary: "go" },
+		alive: true, hostAlive: true,
+	});
+	assert.equal(rv.remoteOrigin, true);
+});
+
+test("remote dispatch returns rowKey and dashboard selects it, guards missing workspace, supports explicit Local opt-in, and renders remote-origin badge", () => {
 	const probe = fileURLToPath(new URL("../test-support/dashboard-remote-ux-probe.ts", import.meta.url));
 	const out = execFileSync(process.execPath, ["--experimental-transform-types", probe], { encoding: "utf8", timeout: 30_000 });
 	const result = JSON.parse(out);
 	assert.equal(result.localDispatchesWhenMissingWorkspace, 0, "remote mode must not silently fall back to local dispatch");
 	assert.equal(result.missingWorkspaceWarning, "Select a workspace");
 	assert.equal(result.selectedAfterRemoteDispatch, "remote:worker-a:sess-1");
+	assert.equal(result.selectedWorkspaceAfterAsyncLoad, LOCAL_LAUNCH_TARGET, "explicit local choice survives async workspaces resolution");
+	assert.equal(result.explicitLocalAfterCwdChange, true, "explicit local choice survives selectLaunchCwd");
+	assert.equal(result.localDispatchesAfterExplicitOptIn, 1);
+	assert.equal(result.explicitLocalDispatchCwd, result.expectedAltCwd);
+	assert.ok(result.remoteOriginRowLine.includes("⌥") && result.remoteOriginRowLine.includes("↗"), `expected both ⌥ and ↗ on remote-origin worktree row, got: ${result.remoteOriginRowLine}`);
 	assert.match(result.mixedDoneConfirmPrompt, /1 will be skipped\./, "remote rows are not double-counted in local skipped total");
 	assert.doesNotMatch(result.mixedDoneConfirmPrompt, /2 will be skipped\./);
 });

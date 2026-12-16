@@ -123,6 +123,15 @@ test("A01: payload keys are validated per route", () => {
 	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1", prompt: "x", extra: 1 } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1", prompt: 42 } }), 400, "invalid_payload");
+	// Dynamic repoPath create: mutually exclusive with workspaceId, bounded absolute path without NUL.
+	const dynamicCreate = parseRequest({ ...base, body: { repoPath: "/srv/repos/demo", prompt: "inspect" } });
+	assert.equal(dynamicCreate.kind, "create");
+	assert.equal(dynamicCreate.target, "/srv/repos/demo");
+	assert.deepEqual(dynamicCreate.payload, { prompt: "inspect", repoPath: "/srv/repos/demo" });
+	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1", repoPath: "/srv/repos/demo", prompt: "x" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: "relative/repo", prompt: "x" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: "/srv/\0bad", prompt: "x" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: `/${"a".repeat(4096)}`, prompt: "x" } }), 400, "invalid_payload");
 	// follow-ups accept the optional resumeInterrupted boolean only.
 	const followUp = parseRequest({ method: "POST", path: "/v1/sessions/s1/follow-ups", headers, body: { prompt: "x", resumeInterrupted: true } });
 	assert.deepEqual(followUp.payload, { prompt: "x", resumeInterrupted: true });

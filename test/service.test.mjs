@@ -405,6 +405,178 @@ test("dispatch rejects explicit worktree requests", { skip: !gitAvailable() }, a
 	}
 });
 
+test("dispatchInWorktree creates native worktree view with remote origin (no meta.remote) and is idempotent", { skip: !gitAvailable() }, async () => {
+	const root = freshRoot();
+	const repo = freshRoot();
+	const worktreePath = join(root, "remote-worktrees", "repo-a", "sess_wt_1");
+	const prevCoordinator = setEnv("AGENT_BOARD_COORDINATOR", "off");
+	const oldForce = process.env.AGENT_BOARD_FORCE_PTY;
+	try {
+		initRepo(repo);
+		mkdirSync(worktreePath, { recursive: true });
+		process.env.AGENT_BOARD_FORCE_PTY = "1";
+		let launches = 0;
+		let launchedCfg = null;
+		const svc = service(root, {
+			launchHost: (_root, config) => {
+				launches += 1;
+				launchedCfg = config;
+				return { pid: process.pid, configPath: config.configPath };
+			},
+		});
+		const origin = { kind: "remote", workerId: "w-7700k", workspaceId: "repo-a", principalId: "laptop" };
+		const first = await svc.dispatchInWorktree({
+			viewId: "sess_wt_1",
+			prompt: "implement feature",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(first.ok, true);
+		assert.equal(first.viewId, "sess_wt_1");
+		assert.equal(first.existed, undefined);
+		assert.equal(launches, 1);
+		assert.equal(launchedCfg.cwd, worktreePath);
+
+		const row = svc.row("sess_wt_1");
+		assert.ok(row, "view appears natively in host service.row()");
+		assert.equal(row.meta.worktreeMode, "worktree");
+		assert.equal(row.meta.worktreePath, worktreePath);
+		assert.equal(row.meta.cwd, worktreePath);
+		assert.equal(row.meta.repoCwd, repo);
+		assert.equal(row.meta.repoRoot, repo);
+		assert.deepEqual(row.meta.origin, origin);
+		assert.equal(row.meta.remote, undefined, "host-unified views must never set meta.remote");
+		assert.ok(svc.rows().some((r) => r.meta.id === "sess_wt_1"));
+
+		// Second call with same viewId is idempotent and does not re-launch Pi.
+		const second = await svc.dispatchInWorktree({
+			viewId: "sess_wt_1",
+			prompt: "implement feature",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(second.ok, true);
+		assert.equal(second.viewId, "sess_wt_1");
+		assert.equal(second.existed, true);
+		assert.equal(launches, 1);
+
+		// Crash remnant: view exists from createView() but never launched a host/run -> retries launch instead of losing prompt.
+		createView(root, {
+			id: "sess_wt_unlaunched",
+			name: "crashed-before-launch",
+			cwd: worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			worktreeMode: "worktree",
+			worktreePath,
+			origin,
+		});
+		const recovered = await svc.dispatchInWorktree({
+			viewId: "sess_wt_unlaunched",
+			prompt: "deliver initial prompt after crash",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(recovered.ok, true);
+		assert.equal(recovered.viewId, "sess_wt_unlaunched");
+		assert.equal(recovered.existed, undefined);
+		assert.equal(launches, 2);
+		assert.equal(launchedCfg.initialPrompt, "deliver initial prompt after crash");
+
+		// Crash remnant 2 (CR Round-2 blocking): meta.json exists without state.json (existing.state === null).
+		const metaOnlyMeta = createView(root, {
+			id: "sess_wt_meta_only",
+			name: "crashed-mid-create",
+			cwd: worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			worktreeMode: "worktree",
+			worktreePath,
+			origin,
+		});
+		rmSync(P.statePath(root, metaOnlyMeta.id), { force: true });
+		assert.equal(readState(root, metaOnlyMeta.id), null);
+		const recoveredMetaOnly = await svc.dispatchInWorktree({
+			viewId: metaOnlyMeta.id,
+			prompt: "recover meta-only crash remnant",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(recoveredMetaOnly.ok, true);
+		assert.equal(recoveredMetaOnly.existed, undefined);
+		assert.ok(readState(root, metaOnlyMeta.id), "missing state.json is repaired before launch");
+		assert.equal(launches, 3);
+		assert.equal(launchedCfg.initialPrompt, "recover meta-only crash remnant");
+
+		// Crash remnant 3 (CR Round-2 advisory): pre-ready failed host claim (state=failed, readyAt=null) retries launch.
+		createView(root, {
+			id: "sess_wt_failed_claim",
+			name: "failed-claim",
+			cwd: worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			worktreeMode: "worktree",
+			worktreePath,
+			origin,
+		});
+		writeHost(root, {
+			version: 1,
+			viewId: "sess_wt_failed_claim",
+			mode: "pty",
+			instanceId: "dead-inst",
+			runnerPid: null,
+			childPid: null,
+			socketPath: P.hostEndpointPathFor(process.platform, root, "sess_wt_failed_claim", "dead-inst"),
+			state: "failed",
+			claimAt: Date.now() - 1000,
+			claimPid: process.pid,
+			claimIdentity: null,
+			runnerIdentity: null,
+			runnerSpawnedAt: null,
+			childIdentity: null,
+			childSpawnedAt: null,
+			readyAt: null,
+			stopRequestedAt: null,
+			revokeToken: null,
+			stopReason: null,
+			startedAt: Date.now() - 1000,
+			lastSeenAt: Date.now() - 1000,
+			endedAt: Date.now() - 500,
+			exitCode: 1,
+			error: "spawn_failed",
+			cols: 80,
+			rows: 24,
+			attachedClients: 0,
+		});
+		const recoveredFailedClaim = await svc.dispatchInWorktree({
+			viewId: "sess_wt_failed_claim",
+			prompt: "retry after failed host claim",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(recoveredFailedClaim.ok, true);
+		assert.equal(recoveredFailedClaim.existed, undefined);
+		assert.equal(launches, 4);
+		assert.equal(launchedCfg.initialPrompt, "retry after failed host claim");
+	} finally {
+		setEnv("AGENT_BOARD_COORDINATOR", prevCoordinator);
+		if (oldForce === undefined) delete process.env.AGENT_BOARD_FORCE_PTY;
+		else process.env.AGENT_BOARD_FORCE_PTY = oldForce;
+		rmSync(root, { recursive: true, force: true });
+		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
 test("dispatch allows a second active session in the same repo", { skip: !gitAvailable() }, async () => {
 	const root = freshRoot();
 	const repo = freshRoot();
