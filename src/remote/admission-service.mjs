@@ -49,12 +49,21 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 		const { reservation, hostInstanceId, cancelled } = archive;
 		const evidence = await executor.archiveEvidence({ requestId: receipt.requestId, sessionId: receipt.sessionId });
 		if (!evidence?.fence) {
-			const prepared = await executor.prepareArchive({ sessionId: receipt.sessionId, reservation, discardQueued: receipt.payload.discardQueued === true });
-			const begun = await executor.beginArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation, cancelled: cancelled ?? [], hostInstanceId: hostInstanceId ?? prepared?.hostInstanceId });
+			const prepared = isHostUnified
+				? null
+				: await executor.prepareArchive({ sessionId: receipt.sessionId, reservation, discardQueued: receipt.payload.discardQueued === true });
+			const begun = await executor.beginArchive({
+				requestId: receipt.requestId,
+				sessionId: receipt.sessionId,
+				receipt,
+				reservation,
+				cancelled: cancelled ?? [],
+				hostInstanceId: isHostUnified ? (hostInstanceId ?? null) : (hostInstanceId ?? prepared?.hostInstanceId),
+			});
 			if (begun?.retry) throw new ApiProblem(409, "recovery_required", "recovery_required");
 			return completeIfVerified(receipt, begun);
 		}
-		const reconciled = await executor.reconcileArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation });
+		const reconciled = await executor.reconcileArchive({ requestId: receipt.requestId, sessionId: receipt.sessionId, receipt, reservation, hostInstanceId });
 		if (reconciled?.retry) throw new ApiProblem(409, "recovery_required", "recovery_required");
 		return completeIfVerified(receipt, reconciled);
 	}

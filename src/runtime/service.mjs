@@ -2304,6 +2304,17 @@ export function createService(opts) {
 			}
 			const existing = loadRow(root, viewId);
 			if (existing) {
+				const neverLaunched = !existing.meta.archived
+					&& existing.host === null
+					&& !existing.hostActive
+					&& !existing.alive
+					&& existing.state.currentRunId === null
+					&& existing.state.semanticState === "queued"
+					&& readFollowUpQueue(root, viewId).items.length === 0
+					&& !existsSync(existing.meta.sessionFile);
+				if (neverLaunched) {
+					return launchCreatedView(existing.meta, prompt);
+				}
 				return {
 					ok: true,
 					viewId,

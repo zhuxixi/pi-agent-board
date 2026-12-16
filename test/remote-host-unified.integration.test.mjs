@@ -167,26 +167,57 @@ async function createHostUnifiedFixture(t, {
 		receipts.close();
 		executorStore.close();
 		apiStore.close();
-		// Stop any spawned PTY hosts and wait for process exit so nothing leaks.
-		const hosts = readRoster(boardRoot).views.map((id) => readHost(boardRoot, id)).filter(Boolean);
-		const identities = new Map(
-			hosts.flatMap(({ runnerIdentity, childIdentity }) => [runnerIdentity, childIdentity])
-				.filter((ident) => ident?.startToken)
-				.map((ident) => [ident.pid, ident.startToken]),
-		);
+		// Stop any spawned PTY hosts (including newly-starting runners whose runnerIdentity
+		// has not yet been written to host.json) and wait for every process to exit before rmSync.
+		const viewIds = readRoster(boardRoot).views;
+		for (const id of viewIds) {
+			try { service.terminateHost(id); } catch {}
+		}
+		const identities = new Map();
+		const collectHostPids = () => {
+			for (const id of viewIds) {
+				const host = readHost(boardRoot, id);
+				if (!host) continue;
+				for (const ident of [host.runnerIdentity, host.childIdentity]) {
+					if (ident?.pid && ident.pid !== process.pid && ident.startToken) {
+						identities.set(ident.pid, ident.startToken);
+					}
+				}
+				for (const pid of [host.runnerPid, host.childPid]) {
+					if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !identities.has(pid)) {
+						const token = captureStartToken(pid);
+						if (token) identities.set(pid, token);
+					}
+				}
+			}
+		};
 		const owned = (pid) => captureStartToken(pid) === identities.get(pid);
+		collectHostPids();
 		for (const pid of identities.keys()) {
 			if (owned(pid)) {
 				try { process.kill(pid, "SIGTERM"); } catch {}
 			}
 		}
-		for (let i = 0; i < 100 && [...identities.keys()].some(owned); i++) await sleep(20);
+		for (let i = 0; i < 100; i++) {
+			collectHostPids();
+			let anyAlive = false;
+			for (const pid of identities.keys()) {
+				if (owned(pid)) {
+					anyAlive = true;
+					try { process.kill(pid, "SIGTERM"); } catch {}
+				}
+			}
+			if (!anyAlive) break;
+			await sleep(20);
+		}
+		collectHostPids();
 		for (const pid of identities.keys()) {
 			if (owned(pid)) {
 				try { process.kill(pid, "SIGKILL"); } catch {}
 			}
 		}
-		rmSync(dir, { recursive: true, force: true });
+		for (let i = 0; i < 50 && [...identities.keys()].some(owned); i++) await sleep(20);
+		rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
 
 	function requestJson(clientName, path, { method = "GET", body, headers = {} } = {}) {
@@ -869,6 +900,91 @@ test("A7: bidirectional follow_up, stop, cold archive, dirty worktree preservati
 	assert.equal(slotTwo.body.state, "observed");
 	assert.equal(f.apiStore.getCheckoutReservation(slotOneId), null);
 	assert.ok(f.apiStore.getCheckoutReservation(slotTwo.body.sessionId));
+
+	// 5) Crash recovery after admitArchive when host already archived locally (CR issue-1):
+	//    archive op must reconcile archiving -> archived, release reservation, and NOT block subsequent recoverOperations().
+	const slotTwoId = slotTwo.body.sessionId;
+	const slotTwoHost = await waitFor(() => {
+		const host = readHost(f.boardRoot, slotTwoId);
+		return host?.state === "alive" && host.readyAt != null ? host : null;
+	}, "slotTwo live host before admitted archive crash");
+
+	const admittedArchiveReqId = crypto.randomUUID();
+	const admittedArchive = f.apiStore.admitArchive({
+		generation: f.generation,
+		principalId: "laptop-owner",
+		requestId: admittedArchiveReqId,
+		kind: "archive",
+		target: slotTwoId,
+		sessionId: slotTwoId,
+		payload: {},
+		now: Date.now(),
+	}, {
+		hostInstanceId: slotTwoHost.instanceId,
+		cancelled: [],
+	});
+	assert.equal(admittedArchive.state, "archiving");
+	assert.ok(f.apiStore.getCheckoutReservation(slotTwoId));
+
+	// Simulate host locally archiving slotTwo before executor.beginArchive ever persisted evidence.
+	const preArchivedLocally = await f.service.archive(slotTwoId);
+	assert.equal(preArchivedLocally.ok, true);
+	assert.equal(readMeta(f.boardRoot, slotTwoId)?.archived, true);
+
+	// Also queue a dynamic create op on another session to verify recoverOperations() still runs after recoverArchives().
+	const queuedReqId = crypto.randomUUID();
+	const queuedSessionId = crypto.randomUUID();
+	const realDynRoot = realpathSync(f.unregisteredRepo);
+	const dynKey = workspaceKeyForRepoRoot(realDynRoot);
+	const dynPlan = planDynamicWorktree({
+		root: f.boardRoot,
+		repoRoot: realDynRoot,
+		workspaceKey: dynKey,
+		sessionId: queuedSessionId,
+		maxWriters: 16,
+		maxWritersLimit: 16,
+	});
+	f.apiStore.admitOperation({
+		generation: f.generation,
+		principalId: "laptop-owner",
+		requestId: queuedReqId,
+		kind: "create",
+		target: dynKey,
+		payload: { prompt: "must still recover after archiving reconciliation", repoRoot: realDynRoot },
+		sessionId: queuedSessionId,
+		runId: crypto.randomUUID(),
+		now: Date.now(),
+		reservation: { workspaceId: dynKey, worktreePath: dynPlan.worktreePath, maxWriters: 16 },
+	});
+
+	const recoveredApi = runRemoteApi({
+		root: f.boardRoot,
+		workerId: f.workerId,
+		registry: f.registry,
+		tls: f.certs.tls,
+		generation: f.generation,
+		store: f.apiStore,
+		executor: f.executorClient,
+		authorizer: f.authorizer,
+		mode: "host-unified",
+		allowedRoots: f.allowedRoots,
+		maxWritersLimit: 16,
+	});
+	t.after(() => recoveredApi.close());
+	await recoveredApi.recoveryReady;
+
+	assert.equal(
+		f.apiStore.getOperation({ generation: f.generation, principalId: "laptop-owner", requestId: admittedArchiveReqId })?.state,
+		"archived",
+		"admitted archive settles to archived even when host row was already locally archived",
+	);
+	assert.equal(f.apiStore.getCheckoutReservation(slotTwoId), null, "checkout reservation is released once archive reconciles");
+	assert.equal(
+		f.apiStore.getOperation({ generation: f.generation, principalId: "laptop-owner", requestId: queuedReqId })?.state,
+		"observed",
+		"recoverOperations must continue running for other sessions after archive reconciliation",
+	);
+	assert.ok(readMeta(f.boardRoot, queuedSessionId), "queued create was materialized by recovery");
 });
 
 test("A10: isolated-worker rejects repoPath with 403 before calling executor and handoff denies resolveAllowedRepo", async (t) => {

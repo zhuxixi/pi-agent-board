@@ -577,11 +577,11 @@ export function createExecutorAdapter({
 		});
 	}
 
-	async function reconcileArchive({ requestId, sessionId, receipt, reservation }) {
+	async function reconcileArchive({ requestId, sessionId, receipt, reservation, hostInstanceId = null }) {
 		if (isHostUnified) {
 			const existing = await archiveEvidence({ requestId, sessionId });
 			if (existing?.fence && existing.exit) return existing;
-			return beginArchive({ requestId, sessionId, receipt, reservation, cancelled: [], hostInstanceId: null });
+			return beginArchive({ requestId, sessionId, receipt, reservation, cancelled: [], hostInstanceId: hostInstanceId ?? null });
 		}
 		return withQueueLock(sessionId, async () => {
 			requireStores(receipt.generation);

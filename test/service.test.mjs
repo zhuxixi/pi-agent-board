@@ -463,6 +463,31 @@ test("dispatchInWorktree creates native worktree view with remote origin (no met
 		assert.equal(second.viewId, "sess_wt_1");
 		assert.equal(second.existed, true);
 		assert.equal(launches, 1);
+
+		// Crash remnant: view exists from createView() but never launched a host/run -> retries launch instead of losing prompt.
+		createView(root, {
+			id: "sess_wt_unlaunched",
+			name: "crashed-before-launch",
+			cwd: worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			worktreeMode: "worktree",
+			worktreePath,
+			origin,
+		});
+		const recovered = await svc.dispatchInWorktree({
+			viewId: "sess_wt_unlaunched",
+			prompt: "deliver initial prompt after crash",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(recovered.ok, true);
+		assert.equal(recovered.viewId, "sess_wt_unlaunched");
+		assert.equal(recovered.existed, undefined);
+		assert.equal(launches, 2);
+		assert.equal(launchedCfg.initialPrompt, "deliver initial prompt after crash");
 	} finally {
 		setEnv("AGENT_BOARD_COORDINATOR", prevCoordinator);
 		if (oldForce === undefined) delete process.env.AGENT_BOARD_FORCE_PTY;
