@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 
 import { encodeCommand } from "../src/core/control-protocol.mjs";
-import { enqueueFollowUp } from "../src/core/follow-up-queue.mjs";
+import { enqueueFollowUp, readFollowUpQueue } from "../src/core/follow-up-queue.mjs";
 import { captureStartToken } from "../src/core/pid.mjs";
 import { createView, readHost, readMeta, readRoster, writeMeta, writeState } from "../src/core/store.mjs";
 import { runRemoteApi } from "../runner/remote-api.mjs";
@@ -18,10 +19,10 @@ import { createAuthorizer } from "../src/remote/authz.mjs";
 import { createRemoteBackend } from "../src/remote/client-backend.mjs";
 import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
 import { createExecutorClient, createExecutorHandoff } from "../src/remote/executor-handoff.mjs";
-import { HOST_LOCAL_WORKSPACE_ID } from "../src/remote/host-projection.mjs";
+import { HOST_LOCAL_WORKSPACE_ID, syntheticPtyRunId } from "../src/remote/host-projection.mjs";
 import { openReceiptStore } from "../src/remote/receipt-store.mjs";
 import { openRequestStore } from "../src/remote/request-store.mjs";
-import { createWorkspaceRegistry } from "../src/remote/workspace-registry.mjs";
+import { createWorkspaceRegistry, planDynamicWorktree, workspaceKeyForRepoRoot } from "../src/remote/workspace-registry.mjs";
 import { createService } from "../src/runtime/service.mjs";
 import { remoteTlsCertificates } from "../test-support/remote-tls.mjs";
 
@@ -29,16 +30,38 @@ const ptyRunnerScript = fileURLToPath(new URL("../runner/pty-runner.mjs", import
 const jobRunnerScript = fileURLToPath(new URL("../runner/job-runner.mjs", import.meta.url));
 const fakeIdlePiScript = fileURLToPath(new URL("../test-support/fake-idle-tui-pi.mjs", import.meta.url));
 
-async function createHostUnifiedFixture(t, { serviceOverrides = null, attachWakeTimeoutMs = 15_000 } = {}) {
+function initGitRepo(dir) {
+	mkdirSync(dir, { recursive: true });
+	execFileSync("git", ["init", "-b", "main", dir], { stdio: "ignore" });
+	execFileSync("git", ["-C", dir, "config", "user.name", "Test"], { stdio: "ignore" });
+	execFileSync("git", ["-C", dir, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+	writeFileSync(join(dir, "README.md"), "repo fixture\n");
+	execFileSync("git", ["-C", dir, "add", "README.md"], { stdio: "ignore" });
+	execFileSync("git", ["-C", dir, "commit", "-m", "init"], { stdio: "ignore" });
+}
+
+async function createHostUnifiedFixture(t, {
+	serviceOverrides = null,
+	attachWakeTimeoutMs = 15_000,
+	initGitRepos = false,
+	useSharedBoardRootString = false,
+	repoAMaxWriters = 8,
+} = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "ab-host-unified-"));
 	const boardRoot = join(dir, "host-board");
 	const apiIsolatedRoot = join(dir, "api-blind-root");
 	const repoA = join(dir, "repos", "repo-a");
-	const unregisteredRepo = join(dir, "work", "my-unregistered-app");
+	const allowedWorkRoot = join(dir, "work");
+	const unregisteredRepo = join(allowedWorkRoot, "my-unregistered-app");
 	mkdirSync(boardRoot, { recursive: true });
 	mkdirSync(apiIsolatedRoot, { recursive: true });
-	mkdirSync(repoA, { recursive: true });
-	mkdirSync(unregisteredRepo, { recursive: true });
+	if (initGitRepos) {
+		initGitRepo(repoA);
+		initGitRepo(unregisteredRepo);
+	} else {
+		mkdirSync(repoA, { recursive: true });
+		mkdirSync(unregisteredRepo, { recursive: true });
+	}
 
 	const previousCoordinator = process.env.AGENT_BOARD_COORDINATOR;
 	process.env.AGENT_BOARD_COORDINATOR = "off";
@@ -65,10 +88,11 @@ async function createHostUnifiedFixture(t, { serviceOverrides = null, attachWake
 	const service = serviceOverrides ? { ...baseService, ...serviceOverrides(baseService) } : baseService;
 
 	const registry = createWorkspaceRegistry([
-		{ id: "repo-a", baseCheckout: repoA, defaultBranch: "main", displayName: "Repo A", maxWriters: 8 },
-	], { maxWritersLimit: 16 });
+		{ id: "repo-a", baseCheckout: repoA, defaultBranch: "main", displayName: "Repo A", maxWriters: repoAMaxWriters },
+	], { maxWritersLimit: 16, mode: "host-unified" });
 	const generation = "gen-host-1";
 	const workerId = "workstation-7700k";
+	const allowedRoots = initGitRepos ? [allowedWorkRoot] : [];
 
 	const executorDbPath = join(dir, "executor.sqlite");
 	const executorStore = openRequestStore(executorDbPath, { mode: "host-unified", maxWritersLimit: 16 });
@@ -83,6 +107,8 @@ async function createHostUnifiedFixture(t, { serviceOverrides = null, attachWake
 		executorStore,
 		generation,
 		mode: "host-unified",
+		allowedRoots,
+		maxWritersLimit: 16,
 		attachWakeTimeoutMs,
 		hostSyncIntervalMs: 50,
 	});
@@ -114,7 +140,7 @@ async function createHostUnifiedFixture(t, { serviceOverrides = null, attachWake
 
 	const executorClient = createExecutorClient({ path: socketPath, generation, workerId });
 	const api = runRemoteApi({
-		root: apiIsolatedRoot,
+		root: useSharedBoardRootString ? boardRoot : apiIsolatedRoot,
 		workerId,
 		registry,
 		tls: certs.tls,
@@ -123,6 +149,7 @@ async function createHostUnifiedFixture(t, { serviceOverrides = null, attachWake
 		executor: executorClient,
 		authorizer,
 		mode: "host-unified",
+		allowedRoots,
 		maxWritersLimit: 16,
 	});
 	await api.recoveryReady;
@@ -162,11 +189,16 @@ async function createHostUnifiedFixture(t, { serviceOverrides = null, attachWake
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	function requestJson(clientName, path) {
+	function requestJson(clientName, path, { method = "GET", body, headers = {} } = {}) {
 		const client = certs.clients[clientName];
+		const serialized = body !== undefined ? JSON.stringify(body) : null;
 		return new Promise((resolve, reject) => {
 			const req = https.request(new URL(path, baseUrl), {
-				method: "GET",
+				method,
+				headers: {
+					...(serialized !== null ? { "content-type": "application/json", "content-length": Buffer.byteLength(serialized) } : {}),
+					...headers,
+				},
 				ca: certs.tls.ca,
 				cert: client.cert,
 				key: client.key,
@@ -177,12 +209,13 @@ async function createHostUnifiedFixture(t, { serviceOverrides = null, attachWake
 				const chunks = [];
 				res.on("data", (chunk) => chunks.push(chunk));
 				res.on("end", () => {
-					let body = {};
-					try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {}
-					resolve({ status: res.statusCode, body });
+					let parsed = {};
+					try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {}
+					resolve({ status: res.statusCode, body: parsed });
 				});
 			});
 			req.on("error", reject);
+			if (serialized !== null) req.write(serialized);
 			req.end();
 		});
 	}
@@ -204,9 +237,16 @@ async function createHostUnifiedFixture(t, { serviceOverrides = null, attachWake
 		boardRoot,
 		apiIsolatedRoot,
 		repoA,
+		allowedWorkRoot,
 		unregisteredRepo,
+		registry,
+		generation,
+		workerId,
+		allowedRoots,
 		service,
 		api,
+		apiStore,
+		executorClient,
 		authorizer,
 		certs,
 		socketPath,
@@ -554,4 +594,381 @@ test("A4: remote attach connects to live local PTY, wakes cold sessions with ded
 	const wsFail = new WebSocket(`wss://127.0.0.1:${f.port}/v1/sessions/${encodeURIComponent(metaBroken.id)}/attach`, f.clientTls("laptop"));
 	t.after(() => wsFail.terminate());
 	assert.match((await once(wsFail, "error"))[0].message, /503/);
+});
+
+test("A6: remote create builds isolated worktrees (workspaceId + dynamic repoPath), interoperates natively on host, allows >3 writers, and recovers after crash", async (t) => {
+	const f = await createHostUnifiedFixture(t, { initGitRepos: true, useSharedBoardRootString: true, repoAMaxWriters: 8 });
+	const backend = createRemoteBackend({
+		baseUrl: f.baseUrl,
+		certificate: f.certs.clients.laptop,
+		ca: f.certs.tls.ca,
+		cacheDir: join(f.dir, "laptop-a6-cache"),
+		workerIdFallback: f.workerId,
+	});
+	t.after(() => backend.close());
+	await backend.refresh();
+
+	// 1) Create session in registered workspace repo-a.
+	const createdReg = await backend.dispatch("implement registered task", { workspaceId: "repo-a" });
+	assert.equal(createdReg.ok, true);
+	assert.ok(createdReg.viewId);
+	assert.equal(createdReg.rowKey, `remote:${f.workerId}:${createdReg.viewId}`);
+
+	const regMeta = readMeta(f.boardRoot, createdReg.viewId);
+	assert.equal(regMeta.worktreeMode, "worktree");
+	assert.equal(regMeta.remote, undefined, "host-unified view must not carry meta.remote");
+	assert.equal(regMeta.origin?.kind, "remote");
+	assert.equal(regMeta.origin?.workspaceId, "repo-a");
+	assert.equal(existsSync(join(regMeta.worktreePath, "README.md")), true);
+	assert.ok(f.service.rows().some((row) => row.meta.id === createdReg.viewId));
+
+	// Native host reply + attach target resolution work directly on the remotely-created view.
+	const hostReply = await f.service.reply(createdReg.viewId, "local host follow-up");
+	assert.equal(hostReply.ok, true);
+	const hostReady = await waitFor(() => {
+		const host = readHost(f.boardRoot, createdReg.viewId);
+		return host?.state === "alive" && host.readyAt != null ? host : null;
+	}, "registered remote-created PTY host ready");
+	const attachTarget = await f.service.resolveAttachTarget(createdReg.viewId);
+	assert.equal(attachTarget.kind, "pty");
+	assert.equal(attachTarget.instanceId, hostReady.instanceId);
+
+	// 2) Create session targeting dynamic repoPath under allowedRoots.
+	const createdDyn = await backend.dispatch("implement dynamic task", { repoPath: f.unregisteredRepo });
+	assert.equal(createdDyn.ok, true);
+	assert.ok(createdDyn.viewId);
+	const dynMeta = readMeta(f.boardRoot, createdDyn.viewId);
+	assert.equal(dynMeta.worktreeMode, "worktree");
+	assert.equal(dynMeta.remote, undefined);
+	assert.equal(dynMeta.origin?.kind, "remote");
+	assert.equal(dynMeta.repoRoot, realpathSync(f.unregisteredRepo));
+	assert.equal(existsSync(join(dynMeta.worktreePath, "README.md")), true);
+
+	// Scoped certificate cannot create with repoPath or view the dynamic session.
+	const scopedCreate = await f.requestJson("scoped", "/v1/sessions", {
+		method: "POST",
+		headers: { "idempotency-key": crypto.randomUUID(), "board-worker-generation": f.generation },
+		body: { repoPath: f.unregisteredRepo, prompt: "nope" },
+	});
+	assert.equal(scopedCreate.status, 403);
+	assert.equal((await f.requestJson("scoped", `/v1/sessions/${createdDyn.viewId}`)).status, 403);
+
+	// 3) >3 concurrent writers (4 total in repo-a) succeed under host-unified maxWritersLimit: 16.
+	const extraCreates = await Promise.all([2, 3, 4].map((idx) => backend.dispatch(`parallel writer ${idx}`, { workspaceId: "repo-a" })));
+	for (const res of extraCreates) {
+		assert.equal(res.ok, true);
+		assert.equal(existsSync(readMeta(f.boardRoot, res.viewId).worktreePath), true);
+	}
+
+	// 4) Crash recovery: admit a queued dynamic repoPath create in apiStore without executing, then run recovery on restart.
+	const recoverReqId = crypto.randomUUID();
+	const recoverSessionId = crypto.randomUUID();
+	const realDynRoot = realpathSync(f.unregisteredRepo);
+	const workspaceKey = workspaceKeyForRepoRoot(realDynRoot);
+	const dynPlan = planDynamicWorktree({
+		root: f.boardRoot,
+		repoRoot: realDynRoot,
+		workspaceKey,
+		sessionId: recoverSessionId,
+		maxWriters: 16,
+		maxWritersLimit: 16,
+	});
+	f.apiStore.admitOperation({
+		generation: f.generation,
+		principalId: "laptop-owner",
+		requestId: recoverReqId,
+		kind: "create",
+		target: workspaceKey,
+		payload: { prompt: "recovered dynamic prompt", repoRoot: realDynRoot },
+		sessionId: recoverSessionId,
+		runId: crypto.randomUUID(),
+		now: Date.now(),
+		reservation: { workspaceId: workspaceKey, worktreePath: dynPlan.worktreePath, maxWriters: 16 },
+	});
+	const restartedApi = runRemoteApi({
+		root: f.boardRoot,
+		workerId: f.workerId,
+		registry: f.registry,
+		tls: f.certs.tls,
+		generation: f.generation,
+		store: f.apiStore,
+		executor: f.executorClient,
+		authorizer: f.authorizer,
+		mode: "host-unified",
+		allowedRoots: f.allowedRoots,
+		maxWritersLimit: 16,
+	});
+	t.after(() => restartedApi.close());
+	await restartedApi.recoveryReady;
+
+	const recoveredMeta = readMeta(f.boardRoot, recoverSessionId);
+	assert.ok(recoveredMeta, "crash recovery materialized the dynamic worktree session on host");
+	assert.equal(recoveredMeta.worktreePath, dynPlan.worktreePath);
+	assert.equal(existsSync(join(dynPlan.worktreePath, "README.md")), true);
+	assert.equal(f.apiStore.getOperation({ generation: f.generation, principalId: "laptop-owner", requestId: recoverReqId })?.state, "observed");
+
+	// GET /v1/operations/:requestId returns 200 for the hostAccess principal and never leaks repoRoot.
+	const opRes = await f.requestJson("laptop", `/v1/operations/${recoverReqId}`, {
+		headers: { "board-worker-generation": f.generation },
+	});
+	assert.equal(opRes.status, 200);
+	assert.equal(opRes.body.state, "observed");
+	assert.equal(opRes.body.sessionId, recoverSessionId);
+	assert.equal(JSON.stringify(opRes.body).includes(realDynRoot), false);
+});
+
+test("A7: bidirectional follow_up, stop, cold archive, dirty worktree preservation, and stale reservation reclaim", async (t) => {
+	const f = await createHostUnifiedFixture(t, { initGitRepos: true, useSharedBoardRootString: true, repoAMaxWriters: 1 });
+	const genHeaders = () => ({ "idempotency-key": crypto.randomUUID(), "board-worker-generation": f.generation });
+
+	// 1) Locally-created host session: remote follow_up + idempotency + needs_answer guard + synthetic stop.
+	const local = await f.service.dispatch("local base session", { cwd: f.unregisteredRepo });
+	assert.equal(local.ok, true);
+	const localId = local.viewId;
+	const liveHost = await waitFor(() => {
+		const host = readHost(f.boardRoot, localId);
+		return host?.state === "alive" && host.readyAt != null ? host : null;
+	}, "local PTY host live");
+
+	// Duplicate Idempotency-Key retry on follow_up must not double-deliver.
+	const replyKey = crypto.randomUUID();
+	const firstReply = await f.requestJson("laptop", `/v1/sessions/${localId}/follow-ups`, {
+		method: "POST",
+		headers: { "idempotency-key": replyKey, "board-worker-generation": f.generation },
+		body: { prompt: "remote follow-up once" },
+	});
+	assert.equal(firstReply.status, 202);
+	assert.equal(firstReply.body.state, "observed");
+	const queueCountAfterFirst = readFollowUpQueue(f.boardRoot, localId).items.length;
+
+	const retryReply = await f.requestJson("laptop", `/v1/sessions/${localId}/follow-ups`, {
+		method: "POST",
+		headers: { "idempotency-key": replyKey, "board-worker-generation": f.generation },
+		body: { prompt: "remote follow-up once" },
+	});
+	assert.equal(retryReply.status, 202);
+	assert.equal(retryReply.body.requestId, firstReply.body.requestId);
+	assert.equal(readFollowUpQueue(f.boardRoot, localId).items.length, queueCountAfterFirst);
+
+	// needs_input rejects remote follow_up with 409 needs_answer.
+	writeState(f.boardRoot, {
+		version: 1,
+		viewId: localId,
+		currentRunId: null,
+		semanticState: "needs_input",
+		processState: "alive",
+		summary: "Waiting for answer",
+		lastActivityAt: Date.now(),
+		updatedAt: Date.now(),
+		needsInput: true,
+		hasError: false,
+		latestAssistantPreview: "Proceed?",
+		latestTool: null,
+		question: "Proceed?",
+		pendingQuestions: [{ toolCallId: "q-1", question: "Proceed?" }],
+		error: null,
+		lastVisitedAt: null,
+	});
+	const blockedReply = await f.requestJson("laptop", `/v1/sessions/${localId}/follow-ups`, {
+		method: "POST",
+		headers: genHeaders(),
+		body: { prompt: "blind answer" },
+	});
+	assert.equal(blockedReply.status, 409);
+	assert.equal(blockedReply.body.code, "needs_answer");
+
+	// Remote stop: wrong runId -> 409 stale_run; synthetic pty_<instanceId> -> 202 settled abort_requested.
+	const wrongStop = await f.requestJson("laptop", `/v1/sessions/${localId}/stop`, {
+		method: "POST",
+		headers: genHeaders(),
+		body: { runId: "wrong_run_id" },
+	});
+	assert.equal(wrongStop.status, 409);
+	assert.equal(wrongStop.body.code, "stale_run");
+
+	const expectedRunId = syntheticPtyRunId(liveHost.instanceId);
+	const okStop = await f.requestJson("laptop", `/v1/sessions/${localId}/stop`, {
+		method: "POST",
+		headers: genHeaders(),
+		body: { runId: expectedRunId },
+	});
+	assert.equal(okStop.status, 202);
+	assert.equal(okStop.body.state, "settled");
+	assert.equal(okStop.body.code, "abort_requested");
+
+	// 2) Cold local session with queued follow-up: archive requires discardQueued: true, then succeeds without checkout_reservations.
+	const coldLocal = createView(f.boardRoot, {
+		id: "cold_local_archive",
+		name: "Cold Local Session",
+		cwd: f.unregisteredRepo,
+		repoCwd: f.unregisteredRepo,
+		repoRoot: f.unregisteredRepo,
+	});
+	enqueueFollowUp(f.boardRoot, coldLocal.id, "queued item", { kind: "reply", delivery: "queue", source: "user" });
+	const busyArchive = await f.requestJson("laptop", `/v1/sessions/${coldLocal.id}/archive`, {
+		method: "POST",
+		headers: genHeaders(),
+		body: {},
+	});
+	assert.equal(busyArchive.status, 409);
+	assert.equal(busyArchive.body.code, "session_busy");
+
+	const coldArchive = await f.requestJson("laptop", `/v1/sessions/${coldLocal.id}/archive`, {
+		method: "POST",
+		headers: genHeaders(),
+		body: { discardQueued: true },
+	});
+	assert.equal(coldArchive.status, 202);
+	assert.equal(coldArchive.body.state, "archived");
+	assert.equal(readMeta(f.boardRoot, coldLocal.id)?.archived, true);
+
+	// 3) Remotely-created worktree session: remote archive preserves uncommitted dirty file and releases reservation.
+	const wtCreate = await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: genHeaders(),
+		body: { workspaceId: "repo-a", prompt: "create dirty file" },
+	});
+	assert.equal(wtCreate.status, 202);
+	const wtId = wtCreate.body.sessionId;
+	const wtPath = readMeta(f.boardRoot, wtId).worktreePath;
+	const dirtyFile = join(wtPath, "UNCOMMITTED_WORK.txt");
+	writeFileSync(dirtyFile, "preserve me\n");
+
+	const wtArchive = await f.requestJson("laptop", `/v1/sessions/${wtId}/archive`, {
+		method: "POST",
+		headers: genHeaders(),
+		body: { discardQueued: true },
+	});
+	assert.equal(wtArchive.status, 202);
+	assert.equal(wtArchive.body.state, "archived");
+	assert.equal(readMeta(f.boardRoot, wtId)?.archived, true);
+	assert.equal(readFileSync(dirtyFile, "utf8"), "preserve me\n", "archive must preserve uncommitted worktree files");
+	assert.equal(f.apiStore.getCheckoutReservation(wtId), null);
+
+	// 4) Stale reservation reclaim: fill repo-a (maxWriters: 1), archive LOCALLY on host, then next remote create succeeds.
+	const slotOne = await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: genHeaders(),
+		body: { workspaceId: "repo-a", prompt: "slot one" },
+	});
+	assert.equal(slotOne.status, 202);
+	const slotOneId = slotOne.body.sessionId;
+	assert.ok(f.apiStore.getCheckoutReservation(slotOneId));
+
+	// Host locally archives slotOne directly (bypassing remote-api).
+	const localArchiveRes = await f.service.archive(slotOneId);
+	assert.equal(localArchiveRes.ok, true);
+
+	// Next remote create must reclaim the stale reservation instead of failing 409 workspace_busy.
+	const slotTwo = await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: genHeaders(),
+		body: { workspaceId: "repo-a", prompt: "slot two after local archive" },
+	});
+	assert.equal(slotTwo.status, 202);
+	assert.equal(slotTwo.body.state, "observed");
+	assert.equal(f.apiStore.getCheckoutReservation(slotOneId), null);
+	assert.ok(f.apiStore.getCheckoutReservation(slotTwo.body.sessionId));
+});
+
+test("A10: isolated-worker rejects repoPath with 403 before calling executor and handoff denies resolveAllowedRepo", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "ab-iso-repopath-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const repoA = join(dir, "repo-a");
+	mkdirSync(repoA, { recursive: true });
+
+	const generation = "gen-iso-1";
+	const workerId = "iso-worker";
+	const registry = createWorkspaceRegistry([
+		{ id: "repo-a", baseCheckout: repoA, defaultBranch: "main", maxWriters: 3 },
+	], { maxWritersLimit: 3, mode: "isolated-worker" });
+
+	let resolveCalls = 0;
+	const stubExecutor = {
+		async resolveAllowedRepo() {
+			resolveCalls += 1;
+			return { repoRoot: repoA, workspaceKey: "repo_1234", displayName: "repo-a" };
+		},
+		async listSessions() { return []; },
+		async recoverOperations() { return []; },
+	};
+	const socketPath = join(dir, "iso-executor.sock");
+	const handoff = createExecutorHandoff({ executor: stubExecutor, generation, workerId, mode: "isolated-worker" });
+	await new Promise((resolve, reject) => {
+		handoff.server.once("error", reject);
+		handoff.server.listen(socketPath, resolve);
+	});
+	chmodSync(socketPath, 0o600);
+	const executorClient = createExecutorClient({ path: socketPath, generation, workerId });
+
+	const store = openRequestStore(join(dir, "iso-api.sqlite"), { mode: "isolated-worker", maxWritersLimit: 3 });
+	store.setGeneration(generation);
+	const authorizer = createAuthorizer({ store });
+	const certs = remoteTlsCertificates(t, ["client"]);
+	authorizer.grant({
+		certificateFingerprint: certs.clients.client.fingerprint,
+		principalId: "client-1",
+		workspaceIds: ["repo-a"],
+		hostAccess: false,
+	});
+
+	const api = runRemoteApi({
+		root: join(dir, "api-root"),
+		workerId,
+		registry,
+		tls: certs.tls,
+		generation,
+		store,
+		executor: executorClient,
+		authorizer,
+		mode: "isolated-worker",
+		maxWritersLimit: 3,
+	});
+	t.after(async () => {
+		await api.close();
+		executorClient.close();
+		await handoff.close();
+		store.close();
+	});
+	await api.recoveryReady;
+	await new Promise((resolve, reject) => {
+		api.server.once("error", reject);
+		api.server.listen(0, "127.0.0.1", resolve);
+	});
+	const { port } = api.server.address();
+
+	// 1) HTTP POST /v1/sessions with repoPath fails 403 before ever reaching executor.
+	const body = JSON.stringify({ repoPath: repoA, prompt: "hello" });
+	const res = await new Promise((resolve, reject) => {
+		const req = https.request(new URL("/v1/sessions", `https://127.0.0.1:${port}`), {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"content-length": Buffer.byteLength(body),
+				"idempotency-key": crypto.randomUUID(),
+				"board-worker-generation": generation,
+			},
+			ca: certs.tls.ca,
+			cert: certs.clients.client.cert,
+			key: certs.clients.client.key,
+			rejectUnauthorized: true,
+		}, (response) => {
+			const chunks = [];
+			response.on("data", (chunk) => chunks.push(chunk));
+			response.on("end", () => resolve({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+		});
+		req.on("error", reject);
+		req.write(body);
+		req.end();
+	});
+	assert.equal(res.status, 403);
+	assert.equal(res.body.code, "forbidden");
+	assert.equal(resolveCalls, 0);
+
+	// 2) Direct RPC call to resolveAllowedRepo over isolated-worker handoff is also denied with 403.
+	await assert.rejects(
+		() => executorClient.resolveAllowedRepo(repoA),
+		{ status: 403, code: "forbidden" },
+	);
+	assert.equal(resolveCalls, 0);
 });

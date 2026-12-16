@@ -4,7 +4,7 @@ import { ATTACH_UPGRADE_PATH, createAttachRelay } from "./attach-relay.mjs";
 import { createAdmissionService } from "./admission-service.mjs";
 
 import { ApiProblem, errorBody, parseRequest, sanitizeTerminalText } from "./protocol.mjs";
-import { PILOT_MAX_WRITERS, planWorktree } from "./workspace-registry.mjs";
+import { PILOT_MAX_WRITERS, planDynamicWorktree, planWorktree } from "./workspace-registry.mjs";
 
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_CONNECTIONS = 128;
@@ -151,14 +151,45 @@ export function createRemoteApi({
 
 	async function createSession(context, res) {
 		const { request } = context;
-		authorize(context, { workspaceId: request.target });
 		const sessionId = randomUUID();
 		const runId = randomUUID();
-		const plan = planWorktree({ root, registry, workspaceId: request.target, sessionId, maxWritersLimit });
+		let workspaceId = request.target;
+		let repoRoot = null;
+		let plan;
+		if (request.payload.repoPath !== undefined) {
+			if (mode !== "host-unified" || authorizer.hasHostAccess?.(context.certificateFingerprint) !== true) {
+				throw new ApiProblem(403, "forbidden", "forbidden");
+			}
+			if (typeof executor.resolveAllowedRepo !== "function") {
+				throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
+			}
+			const resolved = await executor.resolveAllowedRepo(request.payload.repoPath);
+			workspaceId = resolved.workspaceKey;
+			repoRoot = resolved.repoRoot;
+			plan = planDynamicWorktree({
+				root,
+				repoRoot,
+				workspaceKey: workspaceId,
+				sessionId,
+				maxWriters: maxWritersLimit,
+				maxWritersLimit,
+			});
+		} else {
+			authorize(context, { workspaceId });
+			plan = planWorktree({ root, registry, workspaceId, sessionId, maxWritersLimit, mode });
+		}
 		const receipt = admission
-			? await admission.create({ generation: request.generation, principalId: context.principal.principalId, requestId: request.requestId,
-				workspaceId: request.target, prompt: request.payload.prompt, sessionId, runId,
-				reservation: { workspaceId: request.target, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters } })
+			? await admission.create({
+				generation: request.generation,
+				principalId: context.principal.principalId,
+				requestId: request.requestId,
+				workspaceId,
+				...(repoRoot ? { repoRoot } : {}),
+				prompt: request.payload.prompt,
+				sessionId,
+				runId,
+				reservation: { workspaceId, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters },
+			})
 			: await legacyCreate({ request, principal: context.principal, sessionId, runId, plan, store, executor, recover, clock });
 		return sendJson(res, 202, publicReceipt(receipt));
 	}

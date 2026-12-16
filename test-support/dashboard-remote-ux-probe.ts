@@ -1,11 +1,14 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DashboardComponent } from "../src/ui/dashboard.ts";
 
 const root = mkdtempSync(join(tmpdir(), "dashboard-remote-ux-"));
+const altCwd = join(root, "alt-cwd");
+mkdirSync(altCwd, { recursive: true });
 let localDispatches = 0;
+const localDispatchCwds: string[] = [];
 
 const localIdle = {
 	meta: { id: "local-idle", name: "local-idle", cwd: root, repoCwd: root, sessionFile: "", createdAt: 1 },
@@ -17,6 +20,21 @@ const localDone = {
 	state: { semanticState: "completed", summary: "done" },
 	alive: false, hostAlive: false, hostActive: false, hostReady: false, host: null,
 };
+const localRemoteOrigin = {
+	meta: {
+		id: "local-from-remote",
+		name: "from-laptop",
+		cwd: root,
+		repoCwd: root,
+		worktreeMode: "worktree",
+		worktreePath: join(root, "wt"),
+		origin: { kind: "remote", workerId: "w-7700k", workspaceId: "ws" },
+		sessionFile: "",
+		createdAt: 4,
+	},
+	state: { semanticState: "working", summary: "remote origin task" },
+	alive: true, hostAlive: true, hostActive: true, hostReady: true, host: null,
+};
 const remoteRow = {
 	meta: { id: "sess-1", name: "remote-1", cwd: "ws", repoCwd: "ws", remote: { workerId: "worker-a", workspaceId: "ws" }, sessionFile: "", createdAt: 3 },
 	state: { semanticState: "working", summary: "working" },
@@ -24,9 +42,13 @@ const remoteRow = {
 };
 
 const service: any = {
-	rows: () => [localIdle, localDone],
-	row: (id: string) => [localIdle, localDone].find((r) => r.meta.id === id) ?? null,
-	dispatch: () => { localDispatches++; return { ok: true, viewId: "local-new" }; },
+	rows: () => [localIdle, localDone, localRemoteOrigin],
+	row: (id: string) => [localIdle, localDone, localRemoteOrigin].find((r) => r.meta.id === id) ?? null,
+	dispatch: (_text: string, opts?: { cwd?: string }) => {
+		localDispatches++;
+		if (opts?.cwd) localDispatchCwds.push(opts.cwd);
+		return { ok: true, viewId: `local-new-${localDispatches}` };
+	},
 	reply: () => ({ ok: true }),
 	stop: () => ({ ok: true }),
 	archive: () => ({ ok: true }),
@@ -35,9 +57,13 @@ const service: any = {
 };
 
 let workspacesResponse: Array<{ workspaceId: string; displayName: string }> = [];
+let workspacesDelayMs = 0;
 const remoteBackend: any = {
 	rows: () => [remoteRow],
-	workspaces: async () => workspacesResponse,
+	workspaces: async () => {
+		if (workspacesDelayMs > 0) await sleep(workspacesDelayMs);
+		return workspacesResponse;
+	},
 	dispatch: async () => ({ ok: true, viewId: "sess-1", rowKey: "remote:worker-a:sess-1" }),
 	reply: async () => ({ ok: true }),
 	stop: async () => ({ ok: true }),
@@ -51,6 +77,10 @@ try {
 	const dashboard: any = new DashboardComponent(tui, theme, {} as never, () => {}, {
 		service, remoteBackend, root, defaultCwd: root, availableModels: [], currentModel: null, currentThinkingLevel: "off",
 	});
+	// 0. Render list lines and verify host-side remote-origin badge (↗) alongside worktree glyph (⌥).
+	const renderedList = dashboard.render(120).join("\n");
+	const remoteOriginRowLine = renderedList.split("\n").find((line: string) => line.includes("from-laptop")) ?? "";
+
 	// 1. Remote backend configured, but workspaces have not loaded yet -> refuse silent local fallback.
 	dashboard.setInput("run remotely");
 	dashboard.openLaunchDialog();
@@ -66,7 +96,26 @@ try {
 	await sleep(20);
 	const selectedAfterRemoteDispatch = dashboard.selectedId;
 
-	// 3. confirmDoneSelection counts skipped among local rows only (not remote rows already excluded).
+	// 3. Explicit "Local (this machine)" opt-in survives delayed remote workspaces resolution and selectLaunchCwd.
+	workspacesDelayMs = 30;
+	dashboard.setInput("run locally on purpose");
+	dashboard.openLaunchDialog();
+	// Before workspaces resolve, open workspace picker (field 5) and press Enter to pick Local (this machine).
+	dashboard.launch.fieldIndex = 5;
+	dashboard.activateLaunchField();
+	dashboard.handleLaunchKey("\r");
+	// Wait for delayed workspaces() promise to settle; explicitLocal choice must stay selected.
+	await sleep(50);
+	const selectedWorkspaceAfterAsyncLoad = dashboard.launch?.workspaces?.[dashboard.launch.workspaceIndex]?.workspaceId ?? null;
+	// Changing cwd must also preserve explicitLocal choice.
+	dashboard.selectLaunchCwd(altCwd);
+	const explicitLocalAfterCwdChange = dashboard.launch?.explicitLocal === true;
+	dashboard.confirmLaunch();
+	await sleep(20);
+	const localDispatchesAfterExplicitOptIn = localDispatches;
+	const explicitLocalDispatchCwd = localDispatchCwds.at(-1) ?? null;
+
+	// 4. confirmDoneSelection counts skipped among local rows only (not remote rows already excluded).
 	dashboard.mode = "select";
 	dashboard.selectedIds = new Set(["local-idle", "local-done", "remote:worker-a:sess-1"]);
 	dashboard.confirmDoneSelection();
@@ -77,6 +126,12 @@ try {
 		localDispatchesWhenMissingWorkspace,
 		missingWorkspaceWarning,
 		selectedAfterRemoteDispatch,
+		selectedWorkspaceAfterAsyncLoad,
+		explicitLocalAfterCwdChange,
+		localDispatchesAfterExplicitOptIn,
+		explicitLocalDispatchCwd,
+		expectedAltCwd: altCwd,
+		remoteOriginRowLine,
 		mixedDoneConfirmPrompt,
 	}));
 } finally {

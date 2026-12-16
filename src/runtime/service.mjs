@@ -2191,6 +2191,46 @@ export function createService(opts) {
 		}
 	}
 
+	/**
+	 * Shared post-createView launch path used by dispatch() and dispatchInWorktree().
+	 * @param {import("../core/types.mjs").ViewMeta} meta
+	 * @param {string} prompt
+	 */
+	async function launchCreatedView(meta, prompt) {
+		const id = meta.id;
+		const pty = ptySupport({ refresh: true });
+		let hostMode = "json-runner";
+		let fallbackReason;
+		let queued;
+		if (pty.ok) {
+			const launched = await launchHost(meta, prompt);
+			if (launched.ok) {
+				hostMode = "pty";
+				if (launched.status !== "started") {
+					// An existing claim owns the prompt now; keep it durably queued
+					// instead of dropping it (issue #70 prompt-not-lost invariant).
+					const q = enqueueFollowUp(root, id, prompt, { kind: "reply", delivery: "auto", source: "user" });
+					if (!q.ok) return q;
+					queued = true;
+				}
+			} else {
+				fallbackReason = launched.fallbackReason ?? launched.error;
+				await launchForView(meta, prompt, "dispatch");
+			}
+		} else {
+			fallbackReason = nodePtyFallbackMessage(pty);
+			await launchForView(meta, prompt, "dispatch");
+		}
+		queueGeneratedTitle(meta, prompt);
+		return {
+			ok: true,
+			viewId: id,
+			hostMode,
+			...(queued ? { queued: true } : {}),
+			...(hostMode === "json-runner" ? { fallbackReason } : {}),
+		};
+	}
+
 	return {
 		root,
 		/**
@@ -2234,37 +2274,57 @@ export function createService(opts) {
 				defaultThinking,
 				writeCapable,
 			});
-			const pty = ptySupport({ refresh: true });
-			let hostMode = "json-runner";
-			let fallbackReason;
-			let queued;
-			if (pty.ok) {
-				const launched = await launchHost(meta, prompt);
-				if (launched.ok) {
-					hostMode = "pty";
-					if (launched.status !== "started") {
-						// An existing claim owns the prompt now; keep it durably queued
-						// instead of dropping it (issue #70 prompt-not-lost invariant).
-						const q = enqueueFollowUp(root, id, prompt, { kind: "reply", delivery: "auto", source: "user" });
-						if (!q.ok) return q;
-						queued = true;
-					}
-				} else {
-					fallbackReason = launched.fallbackReason ?? launched.error;
-					await launchForView(meta, prompt, "dispatch");
-				}
-			} else {
-				fallbackReason = nodePtyFallbackMessage(pty);
-				await launchForView(meta, prompt, "dispatch");
+			return launchCreatedView(meta, prompt);
+		},
+
+		/**
+		 * Create and launch a native local session inside a pre-provisioned Git
+		 * worktree (used by host-unified remote creation). Idempotent on viewId so
+		 * recovery retries never duplicate views or double-launch hosts.
+		 * @param {{
+		 *   viewId: string,
+		 *   prompt: string,
+		 *   worktreePath: string,
+		 *   repoCwd: string,
+		 *   repoRoot?: string|null,
+		 *   origin?: import("../core/types.mjs").ViewMeta["origin"]|null,
+		 *   writeCapable?: boolean,
+		 *   model?: string|null,
+		 *   thinkingLevel?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null,
+		 * }} worktreeOpts
+		 */
+		async dispatchInWorktree(worktreeOpts) {
+			const prompt = String(worktreeOpts?.prompt || "").trim();
+			if (!prompt) return { ok: false, error: "Empty task" };
+			const viewId = String(worktreeOpts?.viewId || "").trim();
+			const worktreePath = String(worktreeOpts?.worktreePath || "").trim();
+			const repoCwd = String(worktreeOpts?.repoCwd || "").trim();
+			if (!viewId || !worktreePath || !repoCwd) {
+				return { ok: false, error: "Invalid worktree dispatch arguments" };
 			}
-			queueGeneratedTitle(meta, prompt);
-			return {
-				ok: true,
-				viewId: id,
-				hostMode,
-				...(queued ? { queued: true } : {}),
-				...(hostMode === "json-runner" ? { fallbackReason } : {}),
-			};
+			const existing = loadRow(root, viewId);
+			if (existing) {
+				return {
+					ok: true,
+					viewId,
+					existed: true,
+					hostMode: existing.hostActive ? "pty" : "json-runner",
+				};
+			}
+			const meta = createView(root, {
+				id: viewId,
+				name: slugifyTask(prompt),
+				cwd: worktreePath,
+				repoCwd,
+				repoRoot: worktreeOpts.repoRoot ?? repoCwd,
+				worktreeMode: "worktree",
+				worktreePath,
+				defaultModel: worktreeOpts.model ?? null,
+				defaultThinking: worktreeOpts.thinkingLevel ?? null,
+				writeCapable: worktreeOpts.writeCapable ?? true,
+				...(worktreeOpts.origin ? { origin: worktreeOpts.origin } : {}),
+			});
+			return launchCreatedView(meta, prompt);
 		},
 
 		/**

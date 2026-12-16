@@ -477,3 +477,71 @@ test("host-unified store: migrates certificate_grants.host_access, supports allo
 		["req-3", "req-4"],
 	);
 });
+
+test("request-store enforces isolated-worker maxWritersLimit cap and supports host-unified cold archive + reservation release", (t) => {
+	const db = testDatabase(t);
+	assert.throws(
+		() => openRequestStore(db.path, { mode: "isolated-worker", maxWritersLimit: 4 }),
+		TypeError,
+	);
+
+	const store = openRequestStore(db.path, { mode: "host-unified", maxWritersLimit: 16 });
+	t.after(() => store.close());
+	store.setGeneration("g1");
+
+	// Create a reservation, verify listCheckoutReservations and releaseCheckoutReservation.
+	store.admitOperation({
+		generation: "g1",
+		principalId: "laptop",
+		requestId: crypto.randomUUID(),
+		kind: "create",
+		target: "ws1",
+		payload: { prompt: "hello" },
+		sessionId: "sess_res",
+		runId: "run_1",
+		now: 10,
+		reservation: {
+			workspaceId: "ws1",
+			worktreePath: join("/tmp/board", worktreePathFor("ws1", "sess_res")),
+			maxWriters: 1,
+		},
+	});
+	assert.equal(store.listCheckoutReservations().length, 1);
+	assert.equal(store.releaseCheckoutReservation("sess_res"), true);
+	assert.equal(store.releaseCheckoutReservation("sess_res"), false);
+	assert.equal(store.listCheckoutReservations().length, 0);
+
+	// Host-unified archive accepts cold local sessions with reservation: null and hostInstanceId: null.
+	const archiveReqId = crypto.randomUUID();
+	const admitted = store.admitArchive({
+		generation: "g1",
+		principalId: "laptop",
+		requestId: archiveReqId,
+		kind: "archive",
+		target: "local_cold_1",
+		sessionId: "local_cold_1",
+		payload: {},
+		now: 20,
+	}, {
+		hostInstanceId: null,
+		cancelled: [],
+	});
+	assert.equal(admitted.state, "archiving");
+	const completed = store.completeArchive(admitted, {
+		fence: {
+			generation: "g1",
+			principalId: "laptop",
+			requestId: archiveReqId,
+			sessionId: "local_cold_1",
+			hostInstanceId: null,
+		},
+		exit: {
+			hostInstanceId: null,
+			verifiedAt: 25,
+			runner: null,
+			child: null,
+		},
+		now: 25,
+	});
+	assert.equal(completed.state, "archived");
+});

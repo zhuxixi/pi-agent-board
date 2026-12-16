@@ -405,6 +405,73 @@ test("dispatch rejects explicit worktree requests", { skip: !gitAvailable() }, a
 	}
 });
 
+test("dispatchInWorktree creates native worktree view with remote origin (no meta.remote) and is idempotent", { skip: !gitAvailable() }, async () => {
+	const root = freshRoot();
+	const repo = freshRoot();
+	const worktreePath = join(root, "remote-worktrees", "repo-a", "sess_wt_1");
+	const prevCoordinator = setEnv("AGENT_BOARD_COORDINATOR", "off");
+	const oldForce = process.env.AGENT_BOARD_FORCE_PTY;
+	try {
+		initRepo(repo);
+		mkdirSync(worktreePath, { recursive: true });
+		process.env.AGENT_BOARD_FORCE_PTY = "1";
+		let launches = 0;
+		let launchedCfg = null;
+		const svc = service(root, {
+			launchHost: (_root, config) => {
+				launches += 1;
+				launchedCfg = config;
+				return { pid: process.pid, configPath: config.configPath };
+			},
+		});
+		const origin = { kind: "remote", workerId: "w-7700k", workspaceId: "repo-a", principalId: "laptop" };
+		const first = await svc.dispatchInWorktree({
+			viewId: "sess_wt_1",
+			prompt: "implement feature",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(first.ok, true);
+		assert.equal(first.viewId, "sess_wt_1");
+		assert.equal(first.existed, undefined);
+		assert.equal(launches, 1);
+		assert.equal(launchedCfg.cwd, worktreePath);
+
+		const row = svc.row("sess_wt_1");
+		assert.ok(row, "view appears natively in host service.row()");
+		assert.equal(row.meta.worktreeMode, "worktree");
+		assert.equal(row.meta.worktreePath, worktreePath);
+		assert.equal(row.meta.cwd, worktreePath);
+		assert.equal(row.meta.repoCwd, repo);
+		assert.equal(row.meta.repoRoot, repo);
+		assert.deepEqual(row.meta.origin, origin);
+		assert.equal(row.meta.remote, undefined, "host-unified views must never set meta.remote");
+		assert.ok(svc.rows().some((r) => r.meta.id === "sess_wt_1"));
+
+		// Second call with same viewId is idempotent and does not re-launch Pi.
+		const second = await svc.dispatchInWorktree({
+			viewId: "sess_wt_1",
+			prompt: "implement feature",
+			worktreePath,
+			repoCwd: repo,
+			repoRoot: repo,
+			origin,
+		});
+		assert.equal(second.ok, true);
+		assert.equal(second.viewId, "sess_wt_1");
+		assert.equal(second.existed, true);
+		assert.equal(launches, 1);
+	} finally {
+		setEnv("AGENT_BOARD_COORDINATOR", prevCoordinator);
+		if (oldForce === undefined) delete process.env.AGENT_BOARD_FORCE_PTY;
+		else process.env.AGENT_BOARD_FORCE_PTY = oldForce;
+		rmSync(root, { recursive: true, force: true });
+		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
 test("dispatch allows a second active session in the same repo", { skip: !gitAvailable() }, async () => {
 	const root = freshRoot();
 	const repo = freshRoot();

@@ -36,7 +36,7 @@ export function readWorkerConfig(env = process.env) {
 			|| ![boardRoot, apiDatabasePath, executorDatabasePath, executorSocketPath, tls?.caPath, tls?.certPath, tls?.keyPath].every(absolute)
 			|| resolve(apiDatabasePath) === resolve(executorDatabasePath) || !bounded(piCommand)
 			|| !Number.isInteger(recoveryIntervalMs) || recoveryIntervalMs < 1 || recoveryIntervalMs > 2 ** 31 - 1) throw new Error();
-		const registry = createWorkspaceRegistry(workspaces, { maxWritersLimit });
+		const registry = createWorkspaceRegistry(workspaces, { maxWritersLimit, mode });
 		for (const id of Object.keys(registry)) worktreePathFor(id, "validation");
 		const fingerprints = new Set();
 		if (!Array.isArray(grants)) throw new Error();

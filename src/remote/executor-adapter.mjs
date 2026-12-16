@@ -15,10 +15,10 @@ import { readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { parseSessionText } from "../core/session-view.mjs";
 import { addToRoster, createView, loadRow, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
 import { openLocalAttachChannel } from "./attach-relay.mjs";
-import { computeSnapshotFingerprint, projectLocalRowToSnapshot, resolveSessionWorkspaceId } from "./host-projection.mjs";
+import { computeSnapshotFingerprint, projectLocalRowToSnapshot, resolveSessionWorkspaceId, syntheticPtyRunId } from "./host-projection.mjs";
 import { ApiProblem, sanitizeTerminalText } from "./protocol.mjs";
 import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
-import { PILOT_MAX_WRITERS, planWorktree, provisionWorktree } from "./workspace-registry.mjs";
+import { PILOT_MAX_WRITERS, planDynamicWorktree, planWorktree, provisionWorktree, resolveAllowedRepoPath } from "./workspace-registry.mjs";
 
 const START_TIMEOUT_MS = 15_000;
 const HELLO_TIMEOUT_MS = 500;
@@ -37,8 +37,6 @@ export function createExecutorAdapter({
 }) {
 	root = resolve(root);
 	const isHostUnified = mode === "host-unified";
-	void allowedRoots;
-	void maxWritersLimit;
 	const hostSyncState = new Map();
 	const receiptFor = (requestId) => receipts.receiptFor(requestId);
 	let closeAttachChannel = null;
@@ -247,6 +245,11 @@ export function createExecutorAdapter({
 
 	function observations(sessionId) {
 		requireStores();
+		if (isHostUnified) {
+			return executorStore.listHostOperationsBySession(generation, sessionId)
+				.map((entry) => entry.observation)
+				.filter((obs) => obs && typeof obs === "object" && obs.kind !== "archive");
+		}
 		return readQueue(sessionId).entries.map(({ generation, principalId, requestId, kind, sessionId, runId, state, code, retry }) => ({
 			generation, principalId, requestId, kind, sessionId, runId, state, code, retry, observedAt: now(),
 		}));
@@ -270,7 +273,164 @@ export function createExecutorAdapter({
 			needsAnswer: queue.dialogIds.length > 0 }, { kind: operation.kind, resumeInterrupted: operation.payload.resumeInterrupted }).problem?.code;
 	}
 
+	function matchesHostStopRunId(row, expectedRunId) {
+		if (!row || typeof expectedRunId !== "string" || !expectedRunId) return false;
+		if (!row.alive && !row.hostActive) return false;
+		if (row.state?.currentRunId && row.state.currentRunId === expectedRunId) return true;
+		const synthetic = row.hostActive && row.host?.instanceId ? syntheticPtyRunId(row.host.instanceId) : null;
+		const busy = row.alive || ["working", "queued", "needs_input"].includes(row.state?.semanticState);
+		return Boolean(synthetic && busy && synthetic === expectedRunId);
+	}
+
+	function hostNeedsAnswer(row) {
+		return row?.state?.needsInput === true
+			|| row?.state?.semanticState === "needs_input"
+			|| (row?.state?.pendingQuestions?.length ?? 0) > 0;
+	}
+
+	async function resolveAllowedRepo(repoPath) {
+		if (!isHostUnified) throw new ApiProblem(403, "forbidden", "forbidden");
+		return resolveAllowedRepoPath(repoPath, allowedRoots);
+	}
+
+	async function executeHostOperation(operation) {
+		requireStores(operation.generation);
+		const existing = executorStore.getHostOperation(operation);
+		if (existing?.observation) return existing.observation;
+
+		const recordObservation = (state, code, retry = false) => {
+			const observedAt = now();
+			const observation = {
+				generation: operation.generation,
+				principalId: operation.principalId,
+				requestId: operation.requestId,
+				kind: operation.kind,
+				sessionId: operation.sessionId,
+				runId: operation.runId,
+				state,
+				...(code ? { code } : {}),
+				...(retry ? { retry: true } : {}),
+				observedAt,
+			};
+			executorStore.putHostOperation({
+				generation: operation.generation,
+				principalId: operation.principalId,
+				requestId: operation.requestId,
+				sessionId: operation.sessionId,
+				kind: operation.kind,
+				state,
+				code: code ?? null,
+				observation,
+				now: observedAt,
+			});
+			return observation;
+		};
+
+		if (operation.kind === "create") {
+			const reservation = operation.reservation;
+			if (!reservation || reservation.sessionId !== operation.sessionId || reservation.requestId !== operation.requestId || reservation.runId !== operation.runId) {
+				throw new ApiProblem(409, "reservation_missing", "reservation_missing: create has no matching checkout reservation");
+			}
+			let plan;
+			if (Object.hasOwn(registry, operation.target)) {
+				plan = planWorktree({ root, registry, workspaceId: operation.target, sessionId: operation.sessionId, maxWritersLimit, mode });
+			} else if (typeof operation.payload?.repoRoot === "string" && operation.payload.repoRoot) {
+				plan = planDynamicWorktree({
+					root,
+					repoRoot: operation.payload.repoRoot,
+					workspaceKey: operation.target,
+					sessionId: operation.sessionId,
+					maxWriters: maxWritersLimit,
+					maxWritersLimit,
+				});
+			} else {
+				throw problem("recovery_required");
+			}
+			if (reservation.worktreePath !== plan.worktreePath) {
+				throw new ApiProblem(409, "reservation_missing", "reservation_missing: worktree path mismatch");
+			}
+			await provisionWorktree(plan);
+			const res = await service.dispatchInWorktree({
+				viewId: operation.sessionId,
+				prompt: operation.payload.prompt,
+				worktreePath: plan.worktreePath,
+				repoCwd: plan.baseCheckout,
+				repoRoot: plan.baseCheckout,
+				origin: {
+					kind: "remote",
+					workerId,
+					workspaceId: operation.target,
+					principalId: operation.principalId,
+				},
+			});
+			if (!res?.ok) {
+				throw new ApiProblem(503, "pty_launch_failed", res?.error ?? "dispatch_failed");
+			}
+			const obs = recordObservation("observed", null, false);
+			syncHostSessionSnapshot(operation.sessionId, { force: true });
+			return obs;
+		}
+
+		if (operation.kind === "follow_up") {
+			const row = loadRow(root, operation.sessionId);
+			if (!row) return recordObservation("settled", "unknown_session", true);
+			if (row.meta.archived || isArchivePending(operation.sessionId)) return recordObservation("settled", "session_archived", true);
+			if (hostNeedsAnswer(row)) return recordObservation("settled", "needs_answer", true);
+			const res = await service.reply(operation.sessionId, operation.payload.prompt, { delivery: "auto", kind: "reply" });
+			if (!res?.ok) {
+				if (/pending question/i.test(res?.error ?? "")) return recordObservation("settled", "needs_answer", true);
+				if (/not found/i.test(res?.error ?? "")) return recordObservation("settled", "unknown_session", true);
+				if (/archived/i.test(res?.error ?? "")) return recordObservation("settled", "session_archived", true);
+				throw new ApiProblem(503, "executor_error", res?.error ?? "reply_failed");
+			}
+			const obs = recordObservation("observed", null, false);
+			syncHostSessionSnapshot(operation.sessionId, { force: true });
+			return obs;
+		}
+
+		if (operation.kind === "stop") {
+			const row = loadRow(root, operation.sessionId);
+			if (!row || row.meta.archived || !matchesHostStopRunId(row, operation.payload.runId)) {
+				return recordObservation("settled", "stale_run", true);
+			}
+			const res = service.stop(operation.sessionId);
+			if (!res?.ok) {
+				return recordObservation("settled", "stale_run", true);
+			}
+			const obs = recordObservation("settled", "abort_requested", false);
+			syncHostSessionSnapshot(operation.sessionId, { force: true });
+			return obs;
+		}
+
+		throw problem("recovery_required");
+	}
+
 	async function prepareOperation(candidate) {
+		if (isHostUnified) {
+			const prepared = await withQueueLock(candidate.sessionId, async () => {
+				requireStores(candidate.generation);
+				const row = loadRow(root, candidate.sessionId);
+				if (!row) throw new ApiProblem(404, "unknown_session", "unknown_session");
+				if (row.meta.archived || isArchivePending(candidate.sessionId)) throw problem("session_archived");
+				if (candidate.kind === "follow_up") {
+					if (hostNeedsAnswer(row)) throw problem("needs_answer");
+					return {
+						runId: randomUUID(),
+						target: { runId: row.state?.currentRunId ?? null, hostInstanceId: row.hostActive ? (row.host?.instanceId ?? null) : null },
+					};
+				}
+				if (candidate.kind === "stop") {
+					if (!matchesHostStopRunId(row, candidate.payload?.runId)) throw problem("stale_run");
+					return {
+						runId: candidate.payload.runId,
+						target: { runId: candidate.payload.runId, hostInstanceId: row.hostActive ? (row.host?.instanceId ?? null) : null },
+					};
+				}
+				throw problem("recovery_required");
+			});
+			if (!prepared) throw problem("session_busy");
+			return prepared;
+		}
 		const prepared = await withQueueLock(candidate.sessionId, async () => {
 			requireStores(candidate.generation);
 			const queue = await reconcileQueue(readQueue(candidate.sessionId));
@@ -285,6 +445,20 @@ export function createExecutorAdapter({
 	}
 
 	async function enqueueOperation(operation, operations = []) {
+		if (isHostUnified) {
+			const result = await withQueueLock(operation.sessionId, async () => {
+				requireStores(operation.generation);
+				const pending = operations.some((entry) => sameOperation(entry, operation)) ? operations : [...operations, operation];
+				const observed = [];
+				for (const entry of pending) {
+					if (entry.generation !== generation || entry.sessionId !== operation.sessionId) continue;
+					observed.push(await executeHostOperation(entry));
+				}
+				return observed.length ? observed : observations(operation.sessionId);
+			});
+			if (!result) throw problem("session_busy");
+			return result;
+		}
 		const result = await withQueueLock(operation.sessionId, async () => {
 			requireStores(operation.generation);
 			let queue = readQueue(operation.sessionId);
@@ -300,6 +474,19 @@ export function createExecutorAdapter({
 	}
 
 	async function prepareArchive({ sessionId, discardQueued = false, reservation, operations = [] }) {
+		if (isHostUnified) {
+			return withQueueLock(sessionId, async () => {
+				const row = loadRow(root, sessionId);
+				if (!row) throw new ApiProblem(404, "unknown_session", "unknown_session");
+				if (row.meta.archived) throw problem("session_archived");
+				const queuedCount = row.followUps?.queuedCount ?? 0;
+				if (queuedCount > 0 && discardQueued !== true) throw problem("session_busy");
+				return {
+					hostInstanceId: row.hostActive ? (row.host?.instanceId ?? null) : null,
+					cancelled: [],
+				};
+			});
+		}
 		const pendingView = fileAbsent(metaPath(root, sessionId));
 		if (!reservation || (!pendingView && !matchingView(reservation, true))) throw new ApiProblem(404, "unknown_session", "unknown_session");
 		return withQueueLock(sessionId, async () => {
@@ -317,6 +504,53 @@ export function createExecutorAdapter({
 	}
 
 	async function beginArchive({ requestId, sessionId, receipt, reservation, cancelled, hostInstanceId }) {
+		if (isHostUnified) {
+			return withQueueLock(sessionId, async () => {
+				requireStores(receipt.generation);
+				const existing = executorStore.getHostOperation(receipt);
+				if (existing?.observation?.fence && existing.observation.exit) {
+					syncHostSessionSnapshot(sessionId, { force: true });
+					return existing.observation;
+				}
+				await closeArchiveAttach({ sessionId, requestId });
+				if (receipt.payload?.discardQueued === true) {
+					service.clearFollowUps?.(sessionId);
+				}
+				const row = loadRow(root, sessionId);
+				if (row && !row.meta.archived) {
+					// Preserve any worktree directory and session JSONL on disk; archive only stops the host/runner and sets meta.archived.
+					await service.archive(sessionId);
+				}
+				const normalizedHostId = hostInstanceId ?? null;
+				const verifiedAt = now();
+				const evidence = {
+					fence: {
+						sessionId,
+						generation: receipt.generation,
+						principalId: receipt.principalId,
+						requestId,
+						hostInstanceId: normalizedHostId,
+					},
+					exit: {
+						hostInstanceId: normalizedHostId,
+						verifiedAt,
+					},
+				};
+				executorStore.putHostOperation({
+					generation: receipt.generation,
+					principalId: receipt.principalId,
+					requestId,
+					sessionId,
+					kind: "archive",
+					state: "archived",
+					code: null,
+					observation: evidence,
+					now: verifiedAt,
+				});
+				syncHostSessionSnapshot(sessionId, { force: true });
+				return evidence;
+			});
+		}
 		return withQueueLock(sessionId, async () => {
 			requireStores(receipt.generation);
 			let hostedBusy = false;
@@ -344,6 +578,11 @@ export function createExecutorAdapter({
 	}
 
 	async function reconcileArchive({ requestId, sessionId, receipt, reservation }) {
+		if (isHostUnified) {
+			const existing = await archiveEvidence({ requestId, sessionId });
+			if (existing?.fence && existing.exit) return existing;
+			return beginArchive({ requestId, sessionId, receipt, reservation, cancelled: [], hostInstanceId: null });
+		}
 		return withQueueLock(sessionId, async () => {
 			requireStores(receipt.generation);
 			let queue = readQueue(sessionId);
@@ -353,6 +592,12 @@ export function createExecutorAdapter({
 	}
 
 	async function archiveEvidence({ requestId, sessionId }) {
+		if (isHostUnified) {
+			requireStores();
+			const match = executorStore.listHostOperationsBySession(generation, sessionId)
+				.find((entry) => entry.kind === "archive" && entry.requestId === requestId);
+			return match?.observation ?? {};
+		}
 		const queue = readQueue(sessionId);
 		if (queue.archiveFence?.requestId !== requestId) return {};
 		return { fence: queue.archiveFence, exit: queue.archiveExit };
@@ -447,7 +692,7 @@ export function createExecutorAdapter({
 				const workspaceId = resolveSessionWorkspaceId(meta, registry);
 				if (allowedWorkspaces && !allowedWorkspaces.has(workspaceId)) return [];
 				if (meta.archived && includeArchived !== true) return [];
-				const current = syncHostSessionSnapshot(sessionId, { force: true });
+				const current = syncHostSessionSnapshot(sessionId);
 				const snapshot = current?.snapshot;
 				const state = snapshot?.archive?.state ?? (meta.archived ? "archived" : "current");
 				if (state === "archived" && includeArchived !== true) return [];
@@ -520,6 +765,30 @@ export function createExecutorAdapter({
 	async function recoverOperations({ resolveUnknown, skipSessions = [], operations = [] } = {}) {
 		requireStores();
 		const excluded = new Set(skipSessions);
+		if (isHostUnified) {
+			const evidence = [];
+			const bySession = new Map();
+			for (const op of operations) {
+				if (op.generation !== generation || excluded.has(op.sessionId)) continue;
+				const list = bySession.get(op.sessionId) ?? [];
+				list.push(op);
+				bySession.set(op.sessionId, list);
+			}
+			for (const [sessionId, sessionOps] of bySession) {
+				try {
+					const observed = await withQueueLock(sessionId, async () => {
+						const out = [];
+						for (const op of sessionOps) out.push(await executeHostOperation(op));
+						return out;
+					});
+					if (observed) evidence.push(...observed);
+				} catch (error) {
+					error.operationObservations = [...evidence, ...observations(sessionId)];
+					throw error;
+				}
+			}
+			return evidence;
+		}
 		const sessions = new Set(operations.map(({ sessionId }) => sessionId));
 		for (const { sessionId } of receipts.listReconcilable()) sessions.add(sessionId);
 		if (resolveUnknown) sessions.add(resolveUnknown);
@@ -849,12 +1118,16 @@ export function createExecutorAdapter({
 		ensureReservedSession, receiptFor, reconcileReservedViews, prepareOperation, enqueueOperation,
 		prepareArchive, beginArchive, reconcileArchive, archiveEvidence,
 		publishArchiveTerminal(receipt) {
+			if (isHostUnified) {
+				syncHostSessionSnapshot(receipt.sessionId, { force: true });
+				return;
+			}
 			const queue = readQueue(receipt.sessionId);
 			publishArchiveTransition(receipt, queue, "archived");
 		},
 		getSessionSnapshot(sessionId) {
 			if (isHostUnified) {
-				return syncHostSessionSnapshot(sessionId, { force: true });
+				return syncHostSessionSnapshot(sessionId);
 			}
 			const current = executorStore.getSessionSnapshot(sessionId);
 			if (current?.snapshot.queue && !current.snapshot.projectionVersion) {
@@ -873,7 +1146,7 @@ export function createExecutorAdapter({
 			return { ...replay, events: replay.events.map((event) => event.payload.queue && !event.payload.projectionVersion
 				? { ...event, payload: projectLegacySnapshot(event.payload) } : event) };
 		},
-		listSessions, readTranscript, recoverOperations, observations, openAttachChannel,
+		listSessions, readTranscript, resolveAllowedRepo, recoverOperations, observations, openAttachChannel,
 		hostedObservations: (sessionId) => readQueue(sessionId).observations ?? executorStore.listHostedObservations(generation, sessionId),
 		resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};

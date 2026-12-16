@@ -29,7 +29,14 @@ import {
 	supportedThinkingLevels,
 } from "../core/launch-options.mjs";
 import { createPrewarmScheduler } from "../core/prewarm-schedule.mjs";
-import { planDashboardAttach, planPrewarm, replyNotice } from "./dashboard-decisions.mjs";
+import {
+	buildLaunchWorkspaceChoices,
+	LOCAL_LAUNCH_TARGET,
+	planDashboardAttach,
+	planPrewarm,
+	replyNotice,
+	resolveLaunchTarget,
+} from "./dashboard-decisions.mjs";
 import { ensureCwdStatsSeeded, rankedCwdCandidates, recordCwdLaunch } from "../core/cwd-stats.mjs";
 import { filterRows, groupRowsByFolder, neighborAfterRemoval, rowState, stateGlyph } from "../core/rows.mjs";
 import { loadSessionView } from "../core/session-view.mjs";
@@ -118,8 +125,9 @@ interface LaunchState {
 	thinking: ThinkingLevel;
 	thinkingOptions: ThinkingLevel[];
 	thinkingIndex: number;
-	workspaces: Array<{ workspaceId: string; displayName?: string }>;
+	workspaces: Array<{ workspaceId: string; displayName?: string; kind?: "remote" | "local" }>;
 	workspaceIndex: number;
+	explicitLocal: boolean;
 }
 
 export interface DashboardDeps {
@@ -724,6 +732,8 @@ export class DashboardComponent implements Component {
 		}
 		if (matchesKey(data, Key.enter)) {
 			if (launch.picker === "workspace") {
+				const selected = launch.workspaces[launch.workspaceIndex];
+				launch.explicitLocal = selected?.workspaceId === LOCAL_LAUNCH_TARGET;
 				launch.picker = null;
 				return;
 			}
@@ -838,7 +848,14 @@ export class DashboardComponent implements Component {
 		this.mode = "launch";
 		if (this.deps.remoteBackend?.workspaces) void this.deps.remoteBackend.workspaces().then((items) => {
 			if (!this.launch) return;
-			this.launch.workspaces = items as LaunchState["workspaces"];
+			const choices = buildLaunchWorkspaceChoices(items as Array<{ workspaceId: string; displayName?: string }>, { hasRemoteBackend: true });
+			this.launch.workspaces = choices;
+			if (this.launch.explicitLocal) {
+				const localIdx = choices.findIndex((item) => item.workspaceId === LOCAL_LAUNCH_TARGET);
+				this.launch.workspaceIndex = localIdx >= 0 ? localIdx : 0;
+			} else {
+				this.launch.workspaceIndex = 0;
+			}
 			this.tui.requestRender();
 		}).catch(() => {});
 		this.inputNotice = null;
@@ -899,8 +916,9 @@ export class DashboardComponent implements Component {
 			thinking,
 			thinkingOptions,
 			thinkingIndex,
-			workspaces: [],
+			workspaces: buildLaunchWorkspaceChoices([], { hasRemoteBackend: Boolean(this.deps.remoteBackend) }),
 			workspaceIndex: 0,
+			explicitLocal: false,
 		};
 	}
 
@@ -940,6 +958,9 @@ export class DashboardComponent implements Component {
 		next.fieldIndex = 1;
 		next.cwdQuery = cwd;
 		next.cwdSuggestions = listDirectorySuggestions(cwd, cwd);
+		next.workspaces = this.launch.workspaces;
+		next.workspaceIndex = this.launch.workspaceIndex;
+		next.explicitLocal = this.launch.explicitLocal;
 		this.launch = next;
 	}
 
@@ -1026,12 +1047,18 @@ export class DashboardComponent implements Component {
 		const launchCwd = launchOpts?.cwd ?? this.deps.defaultCwd;
 		const launchModel = launchOpts?.model ?? (this.launch?.model ? canonicalModelRef(this.launch.model) : null);
 		const launchThinking = launchOpts?.thinkingLevel ?? this.launch?.thinking ?? this.deps.currentThinkingLevel;
-		const workspaceId = this.launch?.workspaces[this.launch.workspaceIndex]?.workspaceId;
-		if (this.deps.remoteBackend && !workspaceId) {
-			this.notice("Select a workspace", "warn");
+		const selectedWorkspace = this.launch?.workspaces[this.launch.workspaceIndex] ?? null;
+		const launchTarget = resolveLaunchTarget({
+			hasRemoteBackend: Boolean(this.deps.remoteBackend),
+			selectedChoice: selectedWorkspace,
+			explicitLocal: this.launch?.explicitLocal === true,
+		});
+		if (launchTarget.target === "blocked") {
+			this.notice(launchTarget.warning, "warn");
 			this.refresh();
 			return;
 		}
+		const remoteWorkspaceId = launchTarget.target === "remote" ? launchTarget.workspaceId : undefined;
 		// Clear synchronously, BEFORE the async dispatch: closes the double-submit
 		// window — a second Enter during the coordinator round-trip (mark_queued
 		// lands before the runner spawns, issue #91) must not re-dispatch.
@@ -1043,11 +1070,11 @@ export class DashboardComponent implements Component {
 		// dispatch is async (mark_queued routes through the view-state coordinator
 		// before the runner spawns, issue #91); notices/attach land when it settles.
 		void Promise.resolve(
-			(workspaceId && this.deps.remoteBackend ? this.deps.remoteBackend : this.deps.service).dispatch(text, {
+			(remoteWorkspaceId && this.deps.remoteBackend ? this.deps.remoteBackend : this.deps.service).dispatch(text, {
 				cwd: launchCwd,
 				model: launchModel,
 				thinkingLevel: launchThinking,
-				...(workspaceId ? { workspaceId } : {}),
+				...(remoteWorkspaceId ? { workspaceId: remoteWorkspaceId } : {}),
 			}),
 		).then((res) => {
 			if (!res.ok) {
@@ -1712,7 +1739,7 @@ export class DashboardComponent implements Component {
 		const marker = stageFg(rv.state, selected ? `›${glyph}` : ` ${glyph}`);
 		const statusBadges = `${rv.reviewReady ? "✓ " : ""}${rv.diagnosticStalled ? "⏳ " : ""}${rv.connectivityStale ? "◌ stale " : ""}${rv.staleHost ? "⌁ " : ""}${rv.evidenceErrorCount || rv.diagnosticErrorCount ? "! " : ""}${rv.followUpCount ? `q${rv.followUpCount} ` : ""}${rv.steeringState && rv.steeringState !== "none" ? "π " : ""}`;
 		const refsBadge = rv.refsBadge ? (rv.refsLowConfidence ? t.fg("dim", rv.refsBadge) : rv.refsBadge) : "";
-		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.rowKey) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.worktree ? "⌥ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
+		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.rowKey) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.worktree ? "⌥ " : ""}${rv.remoteOrigin ? "↗ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
 		const ageRaw = ` ${rv.age}`;
 		const nameW = clamp(Math.floor(contentWidth * 0.34), 18, 30);
 		const folderW = opts.showFolder !== false ? (contentWidth >= 72 ? clamp(Math.floor(contentWidth * 0.16), 10, 22) : contentWidth >= 56 ? 10 : 0) : 0;
@@ -1884,7 +1911,13 @@ export class DashboardComponent implements Component {
 		lines.push(this.renderLaunchField(inner, 2, `model    ${launch.model ? formatLaunchModel(launch.model) : "default"}`, launch.picker === null && launch.fieldIndex === 2));
 		lines.push(this.renderLaunchField(inner, 3, `thinking ${launch.thinking}`, launch.picker === null && launch.fieldIndex === 3));
 		lines.push(this.renderLaunchField(inner, 4, `action   ${launch.action === "attach" ? "start & attach" : "start in background"}`, launch.picker === null && launch.fieldIndex === 4));
-		if (this.deps.remoteBackend) lines.push(this.renderLaunchField(inner, 5, `workspace ${launch.workspaces[launch.workspaceIndex]?.displayName ?? launch.workspaces[launch.workspaceIndex]?.workspaceId ?? "select workspace"}`, launch.picker === null && launch.fieldIndex === 5));
+		if (this.deps.remoteBackend) {
+			const selected = launch.workspaces[launch.workspaceIndex];
+			const workspaceLabel = selected && (selected.workspaceId !== LOCAL_LAUNCH_TARGET || launch.explicitLocal)
+				? (selected.displayName ?? selected.workspaceId)
+				: "select workspace";
+			lines.push(this.renderLaunchField(inner, 5, `workspace ${workspaceLabel}`, launch.picker === null && launch.fieldIndex === 5));
+		}
 		lines.push("");
 		if (launch.picker === "workspace") {
 			lines.push(t.fg("warning", "workspace›"));

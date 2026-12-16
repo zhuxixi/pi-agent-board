@@ -290,6 +290,7 @@ export function createRemoteBackend({
 		workspaces: async () => { await refresh(); return workspacesCache; },
 		dispatch: async (text, opts = {}) => {
 			if (!generation) await refresh();
+			if (opts.repoPath) return mutate("create", null, { repoPath: opts.repoPath, prompt: text });
 			if (!opts.workspaceId) return { ok: false, error: "Select a workspace" };
 			return mutate("create", null, { workspaceId: opts.workspaceId, prompt: text });
 		},
@@ -299,7 +300,7 @@ export function createRemoteBackend({
 			const runId = expectedRunId ?? (entry && toRow(entry, workerId, id).state.currentRunId);
 			return runId ? mutate("stop", id, { runId }) : Promise.resolve({ ok: false, error: "No active remote run to stop" });
 		},
-		archive: (id) => mutate("archive", id, {}),
+		archive: (id, opts = {}) => mutate("archive", id, opts?.discardQueued === true ? { discardQueued: true } : {}),
 		transcript: async (id) => {
 			const { entries, truncated } = await request("GET", `/v1/sessions/${encodeURIComponent(id)}/transcript`);
 			return {

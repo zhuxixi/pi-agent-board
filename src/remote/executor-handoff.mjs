@@ -24,6 +24,7 @@ const methods = new Map([
 	["readTranscript", ([sessionId, input]) => id(sessionId) && options(input)],
 	["getSessionSnapshot", ([sessionId]) => id(sessionId)],
 	["readEventsAfter", ([input]) => session(input) && (typeof input.cursor === "string" || input.cursor === null)],
+	["resolveAllowedRepo", ([repoPath]) => typeof repoPath === "string" && repoPath.length > 0 && repoPath.length <= 4096 && !repoPath.includes("\0")],
 ]);
 // These calls run inside the API recovery coordinator, including archive-first recovery.
 const recoveryMethods = new Set([
@@ -142,7 +143,7 @@ export function createExecutorClient({ path, generation, workerId = generation, 
 }
 
 export function createExecutorHandoff({ executor, generation, workerId = generation, mode = "isolated-worker" }) {
-	void mode;
+	const isHostUnified = mode === "host-unified";
 	const sockets = new Set();
 	const pending = new Set();
 	let recoveryTail = Promise.resolve();
@@ -183,6 +184,9 @@ export function createExecutorHandoff({ executor, generation, workerId = generat
 				return;
 			}
 			if (!methods.get(method)?.(args)) throw badRequest();
+			if (method === "resolveAllowedRepo" && !isHostUnified) {
+				throw new ApiProblem(403, "forbidden", "forbidden");
+			}
 			const invoke = () => executor[method](...args);
 			let result;
 			if (recoveryMethods.has(method)) {
