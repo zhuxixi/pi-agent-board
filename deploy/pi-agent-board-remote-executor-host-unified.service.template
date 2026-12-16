@@ -1,0 +1,34 @@
+# Host-unified executor unit template.
+#
+# Render the placeholders below and install this file as:
+#   /etc/systemd/system/pi-agent-board-remote-executor.service
+# so pi-agent-board-remote-executor.socket activates it directly.
+#
+# Placeholders:
+#   __HOST_USER__  - workstation login user (e.g. alice)
+#   __HOST_GROUP__ - primary group of __HOST_USER__
+#   __HOST_HOME__  - absolute home directory (e.g. /home/alice)
+#   __HOST_PATH__  - host PATH prefix containing pi and toolchain binaries
+#                    (e.g. /home/alice/.local/bin:/home/alice/.nvm/versions/node/v24.22.1/bin)
+
+[Unit]
+Description=Pi Agent Board remote PTY executor (host-unified)
+Requires=pi-agent-board-remote-executor.socket
+After=pi-agent-board-remote-executor.socket
+
+[Service]
+Type=exec
+User=__HOST_USER__
+Group=__HOST_GROUP__
+UMask=0077
+EnvironmentFile=/etc/pi-agent-board-remote/worker.env
+Environment=HOME=__HOST_HOME__
+Environment=PI_CODING_AGENT_DIR=__HOST_HOME__/.pi/agent
+Environment=PATH=__HOST_PATH__:/opt/pi-agent-board-remote/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=__HOST_HOME__
+ExecStart=/opt/pi-agent-board-remote/bin/node /opt/pi-agent-board-remote/runner/remote-executor.mjs
+KillMode=control-group
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
