@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+import {
+	buildBundleManifest,
+	buildBundlePackageJson,
+	buildRemoteBundle,
+	HOST_NATIVE_RUNTIME_PACKAGES,
+	isMain,
+	parseBundleArgs,
+} from "../scripts/build-remote-bundle.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const loadJson = (path) => JSON.parse(readFileSync(path, "utf8"));
@@ -101,4 +110,186 @@ test("A08: local startup imports neither SQLite nor worker-only modules", (t) =>
 		assert.equal(typeof extension, "function");
 	`], { encoding: "utf8", timeout: 20_000 });
 	assert.equal(result.status, 0, result.stderr || String(result.error));
+});
+
+test("A9: parseBundleArgs, buildBundleManifest, and buildBundlePackageJson enforce mode rules", () => {
+	const bundleUrl = new URL("../scripts/build-remote-bundle.mjs", import.meta.url);
+	assert.equal(isMain(bundleUrl.href), false);
+	assert.equal(isMain(bundleUrl.href, fileURLToPath(bundleUrl)), true);
+	assert.deepEqual(parseBundleArgs(["dist/out"]), { stageOnly: false, hostNative: false, outputDir: "dist/out" });
+	assert.deepEqual(parseBundleArgs(["--host-native", "dist/out"]), { stageOnly: false, hostNative: true, outputDir: "dist/out" });
+	assert.deepEqual(parseBundleArgs(["--stage-only", "--host-native", "dist/out"]), { stageOnly: true, hostNative: true, outputDir: "dist/out" });
+	assert.deepEqual(parseBundleArgs(["--host-native", "--stage-only", "dist/out"]), { stageOnly: true, hostNative: true, outputDir: "dist/out" });
+	for (const bad of [[], ["--host-native"], ["--unknown", "out"], ["--host-native", "--host-native", "out"], ["a", "b"]]) {
+		assert.throws(() => parseBundleArgs(bad), /Usage on Linux/);
+	}
+
+	const pins = loadJson(join(repo, "package.json")).remoteWorkerBundle;
+	const nativeManifest = buildBundleManifest({
+		hostNative: true,
+		boardRevision: "deadbeef",
+		boardVersion: "0.14.0",
+		platform: "linux",
+		arch: "x64",
+		nodeVersion: "24.22.1",
+		pins,
+	});
+	assert.equal(nativeManifest.mode, "host-native");
+	assert.equal(nativeManifest.nodeVersion, "24.22.1");
+	assert.equal(nativeManifest.pi, null);
+	assert.equal(nativeManifest.nodeEntryPoint, "bin/node");
+
+	const nativePkg = buildBundlePackageJson({ hostNative: true, boardVersion: "0.14.0", nodeVersion: "24.22.1", pins });
+	assert.deepEqual(Object.keys(nativePkg.dependencies).sort(), [...HOST_NATIVE_RUNTIME_PACKAGES].sort());
+	assert.equal(nativePkg.devDependencies, undefined);
+	assert.equal(nativePkg.engines.node, ">=24.22.1");
+
+	const isolatedManifest = buildBundleManifest({
+		hostNative: false,
+		boardRevision: "deadbeef",
+		boardVersion: "0.14.0",
+		platform: "linux",
+		arch: "x64",
+		nodeVersion: "24.22.1",
+		pins,
+	});
+	assert.equal(isolatedManifest.mode, "isolated-worker");
+	assert.equal(isolatedManifest.nodeVersion, pins.nodeVersion);
+	assert.equal(isolatedManifest.pi.version, pins.dependencies["@earendil-works/pi-coding-agent"]);
+});
+
+test("A9: --host-native bundle stages templates, dereferences 0755 bin/node, skips Pi pin, and preserves isolated-worker Node pin", { skip: process.platform !== "linux" }, (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "ab-host-native-bundle-"));
+	t.after(() => rmSync(dir, { force: true, recursive: true }));
+
+	// 1. CLI --host-native --stage-only produces a host-native manifest, runtime-only package.json, and templates.
+	const stage = join(dir, "stage-native");
+	execFileSync(process.execPath, [join(repo, "scripts/build-remote-bundle.mjs"), "--host-native", "--stage-only", stage], { cwd: repo });
+	const manifest = loadJson(join(stage, "manifest.json"));
+	assert.equal(manifest.mode, "host-native");
+	assert.equal(manifest.nodeVersion, process.versions.node);
+	assert.equal(manifest.pi, null);
+	assert.equal(existsSync(join(stage, "bin/pi")), false, "host-native bundle uses host pi instead of shipping bin/pi");
+	const stagedPkg = loadJson(join(stage, "package.json"));
+	assert.deepEqual(Object.keys(stagedPkg.dependencies).sort(), [...HOST_NATIVE_RUNTIME_PACKAGES].sort());
+	assert.equal(stagedPkg.devDependencies, undefined);
+
+	// Verify host-unified systemd and tunnel templates are bundled with expected safety constraints.
+	const execTemplate = readFileSync(join(stage, "deploy/pi-agent-board-remote-executor-host-unified.service.template"), "utf8");
+	assert.match(execTemplate, /^User=__HOST_USER__$/m);
+	assert.match(execTemplate, /^Group=__HOST_GROUP__$/m);
+	assert.match(execTemplate, /^Environment=PI_CODING_AGENT_DIR=__HOST_HOME__\/\.pi\/agent$/m);
+	assert.match(execTemplate, /^ExecStart=\/opt\/pi-agent-board-remote\/bin\/node \/opt\/pi-agent-board-remote\/runner\/remote-executor\.mjs$/m);
+	assert.match(execTemplate, /^Requires=pi-agent-board-remote-executor\.socket$/m);
+	assert.equal(execTemplate.includes("StateDirectory=pi-board-executor"), false);
+
+	const tunnelTemplate = readFileSync(join(stage, "deploy/pi-agent-board-remote-tunnel.service.template"), "utf8");
+	assert.match(tunnelTemplate, /-R 127\.0\.0\.1:__RELAY_PORT__:127\.0\.0\.1:__LOCAL_API_PORT__/);
+	assert.match(tunnelTemplate, /ExitOnForwardFailure=yes/);
+	assert.match(tunnelTemplate, /ServerAliveInterval=30/);
+	assert.match(tunnelTemplate, /IdentitiesOnly=yes/);
+	assert.match(tunnelTemplate, /StrictHostKeyChecking=yes/);
+	assert.match(tunnelTemplate, /^Restart=always$/m);
+
+	// Smoke guarded entry points with a host-unified config (using repo node_modules).
+	symlinkSync(join(repo, "node_modules"), join(stage, "node_modules"), "dir");
+	const configName = "AGENT_BOARD_REMOTE_WORKER_CONFIG";
+	const env = { ...process.env };
+	for (const name of [configName, "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]) delete env[name];
+	const hostConfig = {
+		mode: "host-unified",
+		generation: "host-test",
+		workerId: "7700k-test",
+		boardRoot: join(dir, "host/board"),
+		apiDatabasePath: join(dir, "api/api.sqlite"),
+		executorDatabasePath: join(dir, "host/executor.sqlite"),
+		executorSocketPath: join(dir, "executor.sock"),
+		allowedRoots: [join(dir, "repos")],
+		maxWritersLimit: 16,
+		api: { host: "127.0.0.1", port: 8443 },
+		tls: { caPath: join(dir, "api/ca.pem"), certPath: join(dir, "api/server.pem"), keyPath: join(dir, "api/server.key") },
+		workspaces: [],
+		grants: [{ certificateFingerprint: "b".repeat(64), principalId: "laptop-owner", workspaceIds: [], hostAccess: true }],
+	};
+	for (const [role, entry] of Object.entries(manifest.entryPoints)) {
+		const res = spawnSync(process.execPath, [entry], {
+			cwd: stage,
+			env: { ...env, [configName]: JSON.stringify(hostConfig) },
+			encoding: "utf8",
+			timeout: 5_000,
+		});
+		assert.equal(res.status, 1, res.stderr || String(res.error));
+		const expected = role === "api" ? "executor_socket_permissions" : "invalid_socket_activation";
+		assert.ok(res.stderr.includes(`${role}: ${expected}`), res.stderr);
+	}
+
+	// 2. Non-staged --host-native dereferences a symlinked Node binary to a 0755 regular file and installs only runtime deps.
+	const fakeNodeReal = join(dir, "fake-node-real");
+	const fakeNodeLink = join(dir, "fake-node-link");
+	writeFileSync(fakeNodeReal, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	symlinkSync(fakeNodeReal, fakeNodeLink);
+
+	const fullOut = join(dir, "full-native");
+	const calls = [];
+	const fakeExec = (cmd, args, opts) => {
+		calls.push({ cmd, args, cwd: opts?.cwd });
+		if (cmd === "git" && args[0] === "rev-parse") return "abc123def456\n";
+		if (cmd === "git" && args[0] === "status") return "";
+		if (cmd === "git" && args[0] === "archive") return Buffer.from("archive");
+		if (cmd === "tar") return "";
+		return "";
+	};
+	const built = buildRemoteBundle(["--host-native", fullOut], {
+		platform: "linux",
+		arch: "x64",
+		nodeVersion: "24.22.1",
+		execPath: fakeNodeLink,
+		repoDir: repo,
+		execFileSyncImpl: fakeExec,
+	});
+	assert.equal(built.mode, "host-native");
+	assert.equal(built.nodeVersion, "24.22.1");
+	const nodeStat = lstatSync(join(fullOut, "bin/node"));
+	assert.equal(nodeStat.isSymbolicLink(), false, "bin/node must be dereferenced from host symlink");
+	assert.equal(nodeStat.isFile(), true);
+	assert.equal(nodeStat.mode & 0o777, 0o755);
+	assert.ok(calls.some((c) => c.cmd === "npm" && c.args.includes("--omit=dev")));
+	assert.equal(calls.some((c) => c.cmd === "npm" && c.args.includes("--include=dev")), false);
+	assert.ok(calls.some((c) => c.cmd === join(fullOut, "bin/node") && c.args.includes("--input-type=module")));
+
+	// 3. Version guards: --host-native rejects Node < 22, while default isolated-worker still requires pinned Node 22.23.4.
+	assert.throws(
+		() => buildRemoteBundle(["--host-native", join(dir, "old-node")], {
+			platform: "linux", nodeVersion: "20.18.0", execPath: fakeNodeReal, repoDir: repo, execFileSyncImpl: fakeExec,
+		}),
+		/Host-native bundle requires Node >=22/,
+	);
+	assert.throws(
+		() => buildRemoteBundle([join(dir, "wrong-pin")], {
+			platform: "linux", nodeVersion: "24.22.1", execPath: fakeNodeReal, repoDir: repo, execFileSyncImpl: fakeExec,
+		}),
+		/Build with Node 22\.23\.4/,
+	);
+
+	// 4. Failure during build removes the partial output directory, while an already-existing directory is preserved untouched.
+	const failedOut = join(dir, "failed-native");
+	assert.throws(
+		() => buildRemoteBundle(["--host-native", failedOut], {
+			platform: "linux",
+			nodeVersion: "24.22.1",
+			execPath: fakeNodeReal,
+			repoDir: repo,
+			execFileSyncImpl: (cmd, args, opts) => {
+				if (cmd === "npm") throw new Error("simulated npm failure");
+				return fakeExec(cmd, args, opts);
+			},
+		}),
+		/simulated npm failure/,
+	);
+	assert.equal(existsSync(failedOut), false, "failed build cleans up partial release directory");
+	assert.throws(
+		() => buildRemoteBundle(["--host-native", "--stage-only", fullOut], { platform: "linux", repoDir: repo }),
+		/EEXIST/,
+	);
+	assert.equal(existsSync(join(fullOut, "manifest.json")), true, "existing release directory must never be overwritten or removed");
 });

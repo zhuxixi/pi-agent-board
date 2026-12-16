@@ -1,0 +1,34 @@
+# Double-loopback reverse SSH tunnel template.
+#
+# Forwards 127.0.0.1:__RELAY_PORT__ on the SSH relay host to the workstation's
+# loopback-only mTLS API at 127.0.0.1:__LOCAL_API_PORT__ without exposing any
+# public listening port on either machine.
+#
+# Render the placeholders below and install as:
+#   /etc/systemd/system/pi-agent-board-remote-tunnel.service
+#
+# Placeholders:
+#   __TUNNEL_USER__          - local user running the ssh client
+#   __TUNNEL_GROUP__         - primary group of __TUNNEL_USER__
+#   __TUNNEL_IDENTITY_FILE__ - dedicated ed25519 private key restricted on the relay
+#   __RELAY_USER__           - SSH login user on the relay host
+#   __RELAY_HOST__           - relay hostname or IP (must already be in known_hosts)
+#   __RELAY_PORT__           - loopback port bound on the relay (e.g. 18443)
+#   __LOCAL_API_PORT__       - loopback port of remote-api on the workstation (e.g. 8443)
+
+[Unit]
+Description=Pi Agent Board double-loopback reverse SSH tunnel
+After=network-online.target pi-agent-board-remote-api.service
+Wants=network-online.target pi-agent-board-remote-api.service
+
+[Service]
+Type=simple
+User=__TUNNEL_USER__
+Group=__TUNNEL_GROUP__
+ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -i __TUNNEL_IDENTITY_FILE__ -R 127.0.0.1:__RELAY_PORT__:127.0.0.1:__LOCAL_API_PORT__ __RELAY_USER__@__RELAY_HOST__
+Restart=always
+RestartSec=5s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
