@@ -4,7 +4,7 @@ import { ATTACH_UPGRADE_PATH, createAttachRelay } from "./attach-relay.mjs";
 import { createAdmissionService } from "./admission-service.mjs";
 
 import { ApiProblem, errorBody, parseRequest, sanitizeTerminalText } from "./protocol.mjs";
-import { planWorktree } from "./workspace-registry.mjs";
+import { PILOT_MAX_WRITERS, planWorktree } from "./workspace-registry.mjs";
 
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_CONNECTIONS = 128;
@@ -16,9 +16,13 @@ const POLL_MS = 50;
 const HEARTBEAT_MS = 15_000;
 
 /** HTTPS/mTLS transport for protocol v1. WebSocket upgrades go to the attach relay. */
-export function createRemoteApi({ store, executor, admission = null, recover = null, registry, authorizer, tls, clock = Date.now, workerId = null, root = process.cwd(), attachRelay = null }) {
+export function createRemoteApi({
+	store, executor, admission = null, recover = null, registry, authorizer, tls,
+	clock = Date.now, workerId = null, root = process.cwd(), attachRelay = null,
+	mode = "isolated-worker", maxWritersLimit = PILOT_MAX_WRITERS,
+}) {
 	if (!store || !executor || !registry || !authorizer || !tls) throw new TypeError("Remote API dependencies are required");
-	admission ??= executor.prepareArchive ? createAdmissionService({ store, executor, now: clock }) : null;
+	admission ??= executor.prepareArchive ? createAdmissionService({ store, executor, now: clock, mode }) : null;
 	if (store.getSessionSnapshot === undefined || store.readEventsAfter === undefined) {
 		throw new TypeError("The composed store must expose the executor progress log");
 	}
@@ -150,7 +154,7 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 		authorize(context, { workspaceId: request.target });
 		const sessionId = randomUUID();
 		const runId = randomUUID();
-		const plan = planWorktree({ root, registry, workspaceId: request.target, sessionId });
+		const plan = planWorktree({ root, registry, workspaceId: request.target, sessionId, maxWritersLimit });
 		const receipt = admission
 			? await admission.create({ generation: request.generation, principalId: context.principal.principalId, requestId: request.requestId,
 				workspaceId: request.target, prompt: request.payload.prompt, sessionId, runId,
@@ -182,6 +186,7 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 
 	async function operation(context, res) {
 		const { request } = context;
+		const hostAccess = authorizer.hasHostAccess?.(context.certificateFingerprint) === true;
 		const workspaceIds = authorizer.workspaceIds(context.certificateFingerprint);
 		const sessions = await authorizedSessions(context, true, workspaceIds);
 		const receipt = store.getScopedOperation({
@@ -190,6 +195,7 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 			requestId: request.requestId,
 			workspaceIds,
 			sessionIds: sessions.map(({ sessionId }) => sessionId),
+			allowAnyCreateTarget: hostAccess,
 		});
 		const notFound = () => new ApiProblem(404, "operation_not_found", "operation_not_found");
 		if (!receipt) throw notFound();
@@ -209,7 +215,8 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 
 	async function transcript(context, res) {
 		const session = await findAuthorizedSession(context, true);
-		const view = await (admission ?? executor).readTranscript(session.sessionId, { workspaceId: session.workspaceId });
+		const hostAccess = authorizer.hasHostAccess?.(context.certificateFingerprint) === true;
+		const view = await (admission ?? executor).readTranscript(session.sessionId, { workspaceId: session.workspaceId, hostAccess });
 		if (!view) throw new ApiProblem(404, "unknown_session", "unknown_session");
 		if (view.error && view.error !== "Session file not created yet.") {
 			throw new ApiProblem(503, "transcript_unavailable", "transcript_unavailable");
@@ -239,7 +246,13 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 				capabilities: Array.isArray(workspace.capabilities) ? workspace.capabilities.filter((item) => typeof item === "string").map(sanitizeTerminalText) : ["sessions", "events", "transcript"],
 			});
 		}
-		return { workerId, generation: store.getGeneration(), workspaces };
+		const hostAccess = authorizer.hasHostAccess?.(context.certificateFingerprint) === true;
+		return {
+			workerId,
+			generation: store.getGeneration(),
+			workspaces,
+			...(mode === "host-unified" ? { mode, hostAccess } : {}),
+		};
 	}
 
 	async function sessionWithPreview(session) {
@@ -248,7 +261,11 @@ export function createRemoteApi({ store, executor, admission = null, recover = n
 	}
 
 	async function authorizedSessions(context, includeArchived, workspaceIds = authorizer.workspaceIds(context.certificateFingerprint)) {
-		return (await (admission ?? executor).listSessions({ includeArchived, workspaceIds })).filter((session) => {
+		const hostAccess = authorizer.hasHostAccess?.(context.certificateFingerprint) === true;
+		return (await (admission ?? executor).listSessions({
+			includeArchived,
+			...(hostAccess ? { hostAccess: true } : { workspaceIds }),
+		})).filter((session) => {
 			authorize(context, { workspaceId: session.workspaceId, sessionId: session.sessionId });
 			return true;
 		});
@@ -434,6 +451,9 @@ function publicSession(session) {
 		name: sanitizeTerminalText(session.name),
 		state: session.state,
 		...(session.latestAssistantPreview !== undefined && { latestAssistantPreview: sanitizeTerminalText(session.latestAssistantPreview) }),
+		...(typeof session.repoDisplayLabel === "string" && session.repoDisplayLabel && { repoDisplayLabel: sanitizeTerminalText(session.repoDisplayLabel) }),
+		...(session.origin !== undefined && { origin: sanitizeForWire(session.origin) }),
+		...(session.worktreeMode !== undefined && { worktreeMode: session.worktreeMode === "worktree" ? "worktree" : "off" }),
 	};
 }
 

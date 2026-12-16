@@ -141,7 +141,8 @@ export function createExecutorClient({ path, generation, workerId = generation, 
 	});
 }
 
-export function createExecutorHandoff({ executor, generation, workerId = generation }) {
+export function createExecutorHandoff({ executor, generation, workerId = generation, mode = "isolated-worker" }) {
+	void mode;
 	const sockets = new Set();
 	const pending = new Set();
 	let recoveryTail = Promise.resolve();
@@ -193,7 +194,14 @@ export function createExecutorHandoff({ executor, generation, workerId = generat
 			} else {
 				result = await invoke();
 			}
-			if (method === "listSessions") result = result.map(({ sessionId, workspaceId, state, name, hostInstanceId }) => ({ sessionId, workspaceId, state, name, hostInstanceId }));
+			if (method === "listSessions") {
+				result = result.map(({ sessionId, workspaceId, state, name, hostInstanceId, repoDisplayLabel, origin, worktreeMode }) => ({
+					sessionId, workspaceId, state, name, hostInstanceId,
+					...(repoDisplayLabel !== undefined && { repoDisplayLabel }),
+					...(origin !== undefined && { origin }),
+					...(worktreeMode !== undefined && { worktreeMode }),
+				}));
+			}
 			endLine(socket, { ok: true, result });
 		} catch (error) {
 			if (!socket.destroyed && !socket.writableEnded) {

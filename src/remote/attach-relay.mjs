@@ -18,11 +18,15 @@ export function createAttachRelay({ authorizer, executor }) {
 			if (!fingerprint || !req.socket.authorized) throw new Error("forbidden");
 			authorizer.authorize({ certificateFingerprint: fingerprint });
 			const sessionId = decodeURIComponent(ATTACH_UPGRADE_PATH.exec(req.url)[1]);
-			const session = (await executor.listSessions({ includeArchived: false, workspaceIds: authorizer.workspaceIds?.(fingerprint) })).find((item) => item.sessionId === sessionId);
+			const hostAccess = authorizer.hasHostAccess?.(fingerprint) === true;
+			const session = (await executor.listSessions({
+				includeArchived: false,
+				...(hostAccess ? { hostAccess: true } : { workspaceIds: authorizer.workspaceIds?.(fingerprint) }),
+			})).find((item) => item.sessionId === sessionId);
 			if (!session || isArchiving(session)) throw new Error("forbidden");
 			const scope = { certificateFingerprint: fingerprint, workspaceId: session.workspaceId, sessionId };
 			authorizer.authorize(scope);
-			if (executor.openAttachChannel) local = await executor.openAttachChannel(sessionId, session.hostInstanceId);
+			if (executor.openAttachChannel) local = await executor.openAttachChannel(sessionId, session.hostInstanceId ?? null);
 			else {
 				const target = await executor.resolveAttachTarget(sessionId);
 				if (!matchesTarget(target, executor.resolveAttachTargetSync(sessionId))) throw new Error("attach unavailable");
@@ -37,9 +41,15 @@ export function createAttachRelay({ authorizer, executor }) {
 				socket.off("close", abandon);
 				proxy(ws, local, scope);
 			});
-		} catch {
+		} catch (error) {
 			local?.destroy();
-			if (!socket.destroyed) socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+			if (!socket.destroyed) {
+				if (error?.status === 503) {
+					socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+				} else {
+					socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+				}
+			}
 		}
 	}
 
@@ -133,7 +143,8 @@ export function openLocalAttachChannel({ executor, sessionId, target }) {
 	local.on("error", () => close(1011, "host unavailable"));
 	local.on("close", () => {
 		if (active) callbacks?.data(decoder.end());
-		close(1000, "host closed");
+		if (executor.isArchivePending?.(sessionId)) close(4001, "session archived");
+		else close(1000, "host closed");
 	});
 
 	return {

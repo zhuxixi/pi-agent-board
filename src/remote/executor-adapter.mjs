@@ -9,27 +9,37 @@ import { appendDiagnostic, appendDiagnosticOnce } from "../core/diagnostics.mjs"
 import { assistantText, truncate } from "../core/heuristics.mjs";
 import { probeHost } from "../core/host-probe.mjs";
 import { tryAcquireOwnedViewLock } from "../core/locks.mjs";
-import { hostPath, hostedControlEndpoint, metaPath, sessionFilePath, statePath } from "../core/paths.mjs";
+import { followUpQueuePath, hostPath, hostedControlEndpoint, metaPath, sessionFilePath, statePath } from "../core/paths.mjs";
 import { captureStartToken, currentProcessIdentity, isAlive } from "../core/pid.mjs";
 import { readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { parseSessionText } from "../core/session-view.mjs";
-import { addToRoster, createView, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
+import { addToRoster, createView, loadRow, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
 import { openLocalAttachChannel } from "./attach-relay.mjs";
+import { computeSnapshotFingerprint, projectLocalRowToSnapshot, resolveSessionWorkspaceId } from "./host-projection.mjs";
 import { ApiProblem, sanitizeTerminalText } from "./protocol.mjs";
 import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
-import { planWorktree, provisionWorktree } from "./workspace-registry.mjs";
+import { PILOT_MAX_WRITERS, planWorktree, provisionWorktree } from "./workspace-registry.mjs";
 
 const START_TIMEOUT_MS = 15_000;
 const HELLO_TIMEOUT_MS = 500;
 const MAX_TRANSCRIPT_READ_BYTES = 4 * 1024 * 1024;
+const DEFAULT_ATTACH_WAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_HOST_SYNC_INTERVAL_MS = 500;
 
 /** Own remote host launch, queue dispatch, and reconciliation for one worker. */
 export function createExecutorAdapter({
 	root, service, receipts, registry, workerId, now = Date.now, hooks = {},
 	hostedControlFactory = readHostedHello, hostedExchange = exchangeHostedControl,
 	executorStore, generation = executorStore?.getGeneration(),
+	mode = "isolated-worker", allowedRoots = [], maxWritersLimit = PILOT_MAX_WRITERS,
+	attachWakeTimeoutMs = DEFAULT_ATTACH_WAKE_TIMEOUT_MS,
+	hostSyncIntervalMs = DEFAULT_HOST_SYNC_INTERVAL_MS,
 }) {
 	root = resolve(root);
+	const isHostUnified = mode === "host-unified";
+	void allowedRoots;
+	void maxWritersLimit;
+	const hostSyncState = new Map();
 	const receiptFor = (requestId) => receipts.receiptFor(requestId);
 	let closeAttachChannel = null;
 	const attachChannels = new Map();
@@ -384,8 +394,76 @@ export function createExecutorAdapter({
 		return true;
 	}
 
-	function listSessions({ includeArchived = false, workspaceIds } = {}) {
+	function viewMtimeKey(sessionId) {
+		const paths = [
+			metaPath(root, sessionId),
+			statePath(root, sessionId),
+			hostPath(root, sessionId),
+			followUpQueuePath(root, sessionId),
+		];
+		return paths.map((filePath) => {
+			const stat = statSync(filePath, { throwIfNoEntry: false });
+			return stat ? `${stat.mtimeMs}:${stat.size}` : "0:0";
+		}).join("|");
+	}
+
+	function syncHostSessionSnapshot(sessionId, { force = false } = {}) {
 		requireStores();
+		const currentTime = now();
+		const mtimeKey = viewMtimeKey(sessionId);
+		const cached = hostSyncState.get(sessionId);
+		if (!force && cached && cached.mtimeKey === mtimeKey && (currentTime - cached.checkedAt) < hostSyncIntervalMs) {
+			return executorStore.getSessionSnapshot(sessionId);
+		}
+		const row = loadRow(root, sessionId);
+		if (!row) {
+			hostSyncState.delete(sessionId);
+			return executorStore.getSessionSnapshot(sessionId);
+		}
+		const workspaceId = resolveSessionWorkspaceId(row.meta, registry);
+		const snapshot = projectLocalRowToSnapshot(row, { workerId, workspaceId, generation, registry });
+		const fingerprint = computeSnapshotFingerprint(snapshot);
+		const existing = executorStore.getSessionSnapshot(sessionId);
+		const previousFingerprint = cached?.fingerprint ?? (existing?.snapshot ? computeSnapshotFingerprint(existing.snapshot) : null);
+		if (!existing || previousFingerprint !== fingerprint) {
+			executorStore.appendSessionEvent({
+				sessionId,
+				kind: snapshot.state === "archived" ? "archived" : "session_updated",
+				payload: snapshot,
+				now: currentTime,
+			});
+		}
+		hostSyncState.set(sessionId, { checkedAt: currentTime, mtimeKey, fingerprint });
+		return executorStore.getSessionSnapshot(sessionId);
+	}
+
+	function listSessions({ includeArchived = false, workspaceIds, hostAccess = false } = {}) {
+		requireStores();
+		if (isHostUnified) {
+			const allowedWorkspaces = hostAccess === true || workspaceIds === undefined ? null : new Set(workspaceIds);
+			return readRoster(root).views.flatMap((sessionId) => {
+				const meta = readMeta(root, sessionId);
+				if (!meta) return [];
+				const workspaceId = resolveSessionWorkspaceId(meta, registry);
+				if (allowedWorkspaces && !allowedWorkspaces.has(workspaceId)) return [];
+				if (meta.archived && includeArchived !== true) return [];
+				const current = syncHostSessionSnapshot(sessionId, { force: true });
+				const snapshot = current?.snapshot;
+				const state = snapshot?.archive?.state ?? (meta.archived ? "archived" : "current");
+				if (state === "archived" && includeArchived !== true) return [];
+				return [{
+					sessionId,
+					workspaceId,
+					name: meta.name,
+					state,
+					sessionFile: meta.sessionFile,
+					hostInstanceId: snapshot?.queue?.hostInstanceId ?? null,
+					repoDisplayLabel: snapshot?.repoDisplayLabel,
+					origin: snapshot?.origin,
+					worktreeMode: snapshot?.worktreeMode,
+				}];
+			});
+		}
 		const allowedWorkspaces = workspaceIds === undefined ? null : new Set(workspaceIds);
 		return readRoster(root).views.flatMap((sessionId) => {
 			const meta = readMeta(root, sessionId);
@@ -397,7 +475,13 @@ export function createExecutorAdapter({
 		});
 	}
 
-	function readTranscript(sessionId, { workspaceId } = {}) {
+	function readTranscript(sessionId, { workspaceId, hostAccess = false } = {}) {
+		if (isHostUnified) {
+			const meta = readMeta(root, sessionId);
+			if (!meta) return null;
+			if (!hostAccess && workspaceId !== undefined && resolveSessionWorkspaceId(meta, registry) !== workspaceId) return null;
+			return readBoundedSessionView(meta.sessionFile);
+		}
 		const session = listSessions({ includeArchived: true, ...(workspaceId !== undefined && { workspaceIds: [workspaceId] }) })
 			.find((entry) => entry.sessionId === sessionId);
 		return session ? readBoundedSessionView(session.sessionFile) : null;
@@ -675,13 +759,18 @@ export function createExecutorAdapter({
 	}
 
 	function isArchivePending(sessionId) {
+		if (isHostUnified) {
+			return Boolean(archiveBlock(sessionId) || readMeta(root, sessionId)?.archived);
+		}
 		return Boolean(archiveBlock(sessionId));
 	}
 
 	function resolveAttachTargetSync(sessionId) {
 		const meta = readMeta(root, sessionId);
 		const host = readHost(root, sessionId);
-		if (!meta || meta.archived || meta.remote?.workerId !== workerId || !host || host.viewId !== sessionId || !host.instanceId || !host.socketPath || !hostIsLive(host) || isArchivePending(sessionId)) return null;
+		if (!meta || meta.archived || (!isHostUnified && meta.remote?.workerId !== workerId)
+			|| !host || host.viewId !== sessionId || !host.instanceId || !host.socketPath
+			|| !hostIsLive(host) || isArchivePending(sessionId)) return null;
 		return { kind: "pty", socketPath: host.socketPath, instanceId: host.instanceId };
 	}
 
@@ -698,15 +787,7 @@ export function createExecutorAdapter({
 		return target;
 	}
 
-	async function openAttachChannel(sessionId, hostInstanceId) {
-		if (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId) || typeof hostInstanceId !== "string") {
-			throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
-		}
-		const target = await resolveAttachTarget(sessionId);
-		if (target.instanceId !== hostInstanceId || readQueue(sessionId).hostInstanceId !== hostInstanceId
-			|| resolveAttachTargetSync(sessionId)?.instanceId !== hostInstanceId) {
-			throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
-		}
+	function attachChannelHandle(sessionId, target) {
 		const local = openLocalAttachChannel({ executor: { resolveAttachTargetSync, isArchivePending }, sessionId, target });
 		const channels = attachChannels.get(sessionId) ?? new Set();
 		attachChannels.set(sessionId, channels);
@@ -723,6 +804,47 @@ export function createExecutorAdapter({
 		};
 	}
 
+	async function openAttachChannel(sessionId, hostInstanceId) {
+		if (isHostUnified) {
+			if (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
+				|| (hostInstanceId !== null && hostInstanceId !== undefined && typeof hostInstanceId !== "string")) {
+				throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
+			}
+			const meta = readMeta(root, sessionId);
+			if (!meta || meta.archived || isArchivePending(sessionId)) {
+				throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
+			}
+			let target = await resolveAttachTarget(sessionId);
+			if (target.kind !== "pty" || (hostInstanceId && target.instanceId !== hostInstanceId)) {
+				if (typeof service?.resolveAttachTarget !== "function") {
+					throw new ApiProblem(503, "attach_unavailable", "attach_unavailable");
+				}
+				const resolved = await service.resolveAttachTarget(sessionId, { timeoutMs: attachWakeTimeoutMs });
+				if (isArchivePending(sessionId)) {
+					throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
+				}
+				if (resolved?.kind !== "pty" || !resolved.socketPath || !resolved.instanceId) {
+					throw new ApiProblem(503, "attach_unavailable", "attach_unavailable");
+				}
+				target = await resolveAttachTarget(sessionId);
+				if (target.kind !== "pty" || target.instanceId !== resolved.instanceId || target.socketPath !== resolved.socketPath) {
+					throw new ApiProblem(503, "attach_unavailable", "attach_unavailable");
+				}
+				syncHostSessionSnapshot(sessionId, { force: true });
+			}
+			return attachChannelHandle(sessionId, target);
+		}
+		if (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId) || typeof hostInstanceId !== "string") {
+			throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
+		}
+		const target = await resolveAttachTarget(sessionId);
+		if (target.instanceId !== hostInstanceId || readQueue(sessionId).hostInstanceId !== hostInstanceId
+			|| resolveAttachTargetSync(sessionId)?.instanceId !== hostInstanceId) {
+			throw new ApiProblem(403, "attach_unavailable", "attach_unavailable");
+		}
+		return attachChannelHandle(sessionId, target);
+	}
+
 	return {
 		ensureReservedSession, receiptFor, reconcileReservedViews, prepareOperation, enqueueOperation,
 		prepareArchive, beginArchive, reconcileArchive, archiveEvidence,
@@ -731,6 +853,9 @@ export function createExecutorAdapter({
 			publishArchiveTransition(receipt, queue, "archived");
 		},
 		getSessionSnapshot(sessionId) {
+			if (isHostUnified) {
+				return syncHostSessionSnapshot(sessionId, { force: true });
+			}
 			const current = executorStore.getSessionSnapshot(sessionId);
 			if (current?.snapshot.queue && !current.snapshot.projectionVersion) {
 				return { ...current, snapshot: projectLegacySnapshot(current.snapshot, readHost(root, sessionId)) };
@@ -738,6 +863,10 @@ export function createExecutorAdapter({
 			return current;
 		},
 		readEventsAfter(input) {
+			if (isHostUnified) {
+				syncHostSessionSnapshot(input.sessionId);
+				return executorStore.readEventsAfter({ ...input, limit: 32 });
+			}
 			// Bound the IPC reply as well as each SSE frame. The next poll resumes
 			// from the last event actually written, including after backpressure.
 			const replay = executorStore.readEventsAfter({ ...input, limit: 32 });

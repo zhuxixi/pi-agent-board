@@ -366,14 +366,24 @@ function toRow(entry, workerId, id) {
 	const queuedCount = archived ? 0 : queue.queuedFollowUpCount ?? queued.length;
 	const needsAnswer = queue.needsAnswer === true || queue.needsAnswerPrompt === true || (queue.dialogIds?.length ?? 0) > 0;
 	const semanticState = archived ? "completed" : queue.recoveryRequired || queue.interrupted ? "failed"
-		: needsAnswer ? "needs_input" : active ? "working" : queuedCount ? "queued" : stateName;
+		: needsAnswer ? "needs_input" : active ? "working" : stateName === "holding" ? "holding" : queuedCount ? "queued" : stateName;
 	const currentRunId = archived ? null : active?.runId ?? snapshot.currentRunId ?? snapshot.runId ?? state.currentRunId ?? state.runId ?? null;
 	const toolEvent = (queue.observations ?? []).findLast((event) => event.kind === "tool_execution_start");
 	const toolActivity = snapshot.toolActivity ?? state.toolActivity ?? active?.toolActivity ?? snapshot.latestObservation?.toolName ?? toolEvent?.payload?.toolName ?? null;
 	const latestAssistantPreview = snapshot.latestAssistantPreview ?? catalog?.latestAssistantPreview;
 	const workspaceId = catalog?.workspaceId ?? snapshot.workspaceId;
+	const repoCwd = snapshot.repoDisplayLabel ?? catalog?.repoDisplayLabel ?? workspaceId ?? "";
+	const worktreeMode = (snapshot.worktreeMode ?? catalog?.worktreeMode) === "worktree" ? "worktree" : undefined;
 	return {
-		meta: { id, name: catalog?.name ?? snapshot.name ?? id, archived, remote: { workerId, workspaceId }, sessionFile: "", repoCwd: workspaceId ?? "" },
+		meta: {
+			id,
+			name: catalog?.name ?? snapshot.name ?? id,
+			archived,
+			remote: { workerId, workspaceId },
+			sessionFile: "",
+			repoCwd,
+			...(worktreeMode ? { worktreeMode } : {}),
+		},
 		state: { ...state, semanticState, summary: (archived ? ["Archived", latestAssistantPreview].filter(Boolean).join(" · ")
 			: queue.interrupted ? "Interrupted" : latestAssistantPreview ?? state.summary ?? semanticState) ?? "", toolActivity, queue,
 			followUps: { ...state.followUps, queuedCount, lastQueuedPreview: queue.lastQueuedPreview ?? queued.at(-1)?.payload?.prompt?.slice(0, 120) ?? null },

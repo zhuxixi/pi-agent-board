@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createService } from "../src/runtime/service.mjs";
 import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
@@ -37,14 +38,18 @@ export function startProgressRetention(store, {
 }
 
 async function main() {
-	const { boardRoot: root, executorDatabasePath, executorSocketPath, registry, generation, workerId, piCommand } = readWorkerConfig();
+	const {
+		mode, allowedRoots, maxWritersLimit, boardRoot: root, executorDatabasePath,
+		executorSocketPath, registry, generation, workerId, piCommand,
+	} = readWorkerConfig();
 	const fd = systemdListenerFd(executorSocketPath);
 	checkExecutorSocket(executorSocketPath);
 	// The Board service spawns runners using process.env. They need neither the
 	// worker config nor the activation environment consumed above.
 	delete process.env.AGENT_BOARD_REMOTE_WORKER_CONFIG;
 	mkdirSync(root, { recursive: true });
-	const executorStore = openRequestStore(executorDatabasePath);
+	mkdirSync(dirname(executorDatabasePath), { recursive: true });
+	const executorStore = openRequestStore(executorDatabasePath, { mode, maxWritersLimit });
 	let receipts;
 	let handoff;
 	let retention;
@@ -56,9 +61,16 @@ async function main() {
 			root, defaultCwd: root, piCommand, piArgsPrefix: [],
 			ptyRunnerScript: fileURLToPath(new URL("./pty-runner.mjs", import.meta.url)),
 			runnerScript: fileURLToPath(new URL("./job-runner.mjs", import.meta.url)),
+			...(mode === "host-unified" ? {
+				titleRunnerScript: fileURLToPath(new URL("./title-runner.mjs", import.meta.url)),
+				autoStateRunnerScript: fileURLToPath(new URL("./state-runner.mjs", import.meta.url)),
+			} : {}),
 		});
-		const executor = createExecutorAdapter({ root, service, receipts, registry, workerId, generation, executorStore });
-		handoff = createExecutorHandoff({ executor, generation, workerId });
+		const executor = createExecutorAdapter({
+			root, service, receipts, registry, workerId, generation, executorStore,
+			mode, allowedRoots, maxWritersLimit,
+		});
+		handoff = createExecutorHandoff({ executor, generation, workerId, mode });
 		await new Promise((resolve, reject) => {
 			handoff.server.once("error", reject);
 			handoff.server.listen({ fd }, resolve);

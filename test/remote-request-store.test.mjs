@@ -398,3 +398,82 @@ test("retention: expireProgress prunes hosted_observations and published_events 
 	// Session snapshot remains intact after retention.
 	assert.deepEqual(store.getSessionSnapshot("s1")?.snapshot, { i: 4 });
 });
+
+test("host-unified store: migrates certificate_grants.host_access, supports allowAnyCreateTarget, maxWritersLimit > 3, and host_operations", (t) => {
+	const db = testDatabase(t);
+	// Simulate an existing v1 database without host_access column.
+	const legacy = new DatabaseSync(db.path);
+	legacy.exec(`
+		CREATE TABLE certificate_grants (
+			fingerprint TEXT PRIMARY KEY,
+			principal_id TEXT NOT NULL,
+			workspace_ids TEXT NOT NULL
+		);
+		INSERT INTO certificate_grants(fingerprint, principal_id, workspace_ids)
+		VALUES ('${"a".repeat(64)}', 'legacy-client', '["demo"]');
+	`);
+	legacy.close();
+
+	const store = openRequestStore(db.path, { mode: "host-unified", maxWritersLimit: 16 });
+	t.after(() => store.close());
+	store.setGeneration("g1");
+
+	assert.equal(store.getGrant("a".repeat(64))?.hostAccess, false);
+	store.putGrant({ certificateFingerprint: "b".repeat(64), principalId: "laptop", workspaceIds: [], hostAccess: true });
+	assert.deepEqual(store.getGrant("b".repeat(64)), {
+		certificateFingerprint: "b".repeat(64),
+		principalId: "laptop",
+		workspaceIds: [],
+		hostAccess: true,
+	});
+
+	// Allow > 3 concurrent writers under host-unified maxWritersLimit.
+	for (let i = 1; i <= 4; i++) {
+		const sessionId = `sess_${i}`;
+		const requestId = `00000000-0000-4000-8000-00000000000${i}`;
+		store.admitOperation({
+			generation: "g1",
+			principalId: "laptop",
+			requestId,
+			kind: "create",
+			target: "repo_abc",
+			payload: { prompt: `task ${i}` },
+			sessionId,
+			runId: `run_${i}`,
+			now: 100 + i,
+			reservation: {
+				workspaceId: "repo_abc",
+				worktreePath: join("/tmp/board", worktreePathFor("repo_abc", sessionId)),
+				maxWriters: 8,
+			},
+		});
+	}
+
+	// Scoped lookup finds dynamic create target only when allowAnyCreateTarget is true and principal matches.
+	const req1 = "00000000-0000-4000-8000-000000000001";
+	assert.equal(store.getScopedOperation({ generation: "g1", principalId: "laptop", requestId: req1, workspaceIds: [], sessionIds: [] }), null);
+	assert.equal(store.getScopedOperation({ generation: "g1", principalId: "other", requestId: req1, workspaceIds: [], sessionIds: [], allowAnyCreateTarget: true }), null);
+	assert.equal(store.getScopedOperation({ generation: "g1", principalId: "laptop", requestId: req1, workspaceIds: [], sessionIds: [], allowAnyCreateTarget: true })?.sessionId, "sess_1");
+
+	// Host operation deduplication table supports CRUD and retention.
+	for (let i = 1; i <= 4; i++) {
+		store.putHostOperation({
+			generation: "g1",
+			principalId: "laptop",
+			requestId: `req-${i}`,
+			sessionId: "sess_1",
+			kind: "follow_up",
+			state: "observed",
+			code: null,
+			observation: { state: "observed", seq: i },
+			now: i === 1 ? 10 : 8 * DAY_MS + i,
+		});
+	}
+	assert.equal(store.getHostOperation({ generation: "g1", principalId: "laptop", requestId: "req-2" })?.state, "observed");
+	assert.equal(store.listHostOperationsBySession("g1", "sess_1").length, 4);
+	store.expireProgress({ now: 8 * DAY_MS + 100, maxAgeMs: 7 * DAY_MS, maxPerSession: 2 });
+	assert.deepEqual(
+		store.listHostOperationsBySession("g1", "sess_1").map((entry) => entry.requestId),
+		["req-3", "req-4"],
+	);
+});

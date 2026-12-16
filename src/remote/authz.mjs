@@ -12,7 +12,7 @@ export function createAuthorizer({ store }) {
 	}
 	const listeners = new Set();
 
-	function grant({ certificateFingerprint, principalId, workspaceIds }) {
+	function grant({ certificateFingerprint, principalId, workspaceIds, hostAccess = false }) {
 		const fingerprint = normalizeFingerprint(certificateFingerprint);
 		if (typeof principalId !== "string" || !principalId || principalId.length > 128) {
 			throw new TypeError("principalId must be a non-empty bounded string");
@@ -20,7 +20,20 @@ export function createAuthorizer({ store }) {
 		if (!Array.isArray(workspaceIds) || workspaceIds.some((id) => typeof id !== "string" || !id || id.length > 128)) {
 			throw new TypeError("workspaceIds must be an array of bounded strings");
 		}
-		return store.putGrant({ certificateFingerprint: fingerprint, principalId, workspaceIds: [...new Set(workspaceIds)].sort() });
+		if (typeof hostAccess !== "boolean") {
+			throw new TypeError("hostAccess must be a boolean");
+		}
+		return store.putGrant({
+			certificateFingerprint: fingerprint,
+			principalId,
+			workspaceIds: [...new Set(workspaceIds)].sort(),
+			hostAccess,
+		});
+	}
+
+	function hasHostAccess(certificateFingerprint) {
+		const fingerprint = normalizeFingerprint(certificateFingerprint);
+		return store.getGrant(fingerprint)?.hostAccess === true;
 	}
 
 	function authorize({ certificateFingerprint, workspaceId, sessionId } = {}) {
@@ -29,8 +42,12 @@ export function createAuthorizer({ store }) {
 		void sessionId;
 		const fingerprint = normalizeFingerprint(certificateFingerprint);
 		const grant = store.getGrant(fingerprint);
-		if (!grant || (workspaceId !== undefined && !grant.workspaceIds.includes(workspaceId))) deny();
-		return { principalId: grant.principalId, certificateFingerprint: fingerprint };
+		if (!grant || (workspaceId !== undefined && grant.hostAccess !== true && !grant.workspaceIds.includes(workspaceId))) deny();
+		return {
+			principalId: grant.principalId,
+			certificateFingerprint: fingerprint,
+			...(grant.hostAccess === true ? { hostAccess: true } : {}),
+		};
 	}
 
 	function revoke(fingerprintOrGrant) {
@@ -45,15 +62,28 @@ export function createAuthorizer({ store }) {
 		for (const current of grants) {
 			if (selector.principalId !== undefined && current.principalId !== selector.principalId) continue;
 			const workspaceId = selector.workspaceId;
-			if (workspaceId !== undefined && !current.workspaceIds.includes(workspaceId)) continue;
+			if (workspaceId !== undefined && !current.hostAccess && !current.workspaceIds.includes(workspaceId)) continue;
+			let globalRevoke = workspaceId === undefined;
 			if (workspaceId === undefined) {
 				store.deleteGrant(current.certificateFingerprint);
 			} else {
 				const workspaceIds = current.workspaceIds.filter((id) => id !== workspaceId);
-				if (workspaceIds.length) store.putGrant({ ...current, workspaceIds });
-				else store.deleteGrant(current.certificateFingerprint);
+				if (current.hostAccess) {
+					// Narrowing a hostAccess grant drops host-wide visibility and emits a
+					// global revocation notice so open host-local streams and sockets close.
+					globalRevoke = true;
+				}
+				if (workspaceIds.length) store.putGrant({ ...current, workspaceIds, hostAccess: false });
+				else {
+					store.deleteGrant(current.certificateFingerprint);
+					globalRevoke = true;
+				}
 			}
-			const notice = { certificateFingerprint: current.certificateFingerprint, principalId: current.principalId, ...(workspaceId !== undefined && { workspaceId }) };
+			const notice = {
+				certificateFingerprint: current.certificateFingerprint,
+				principalId: current.principalId,
+				...(!globalRevoke && workspaceId !== undefined && { workspaceId }),
+			};
 			revoked.push(notice);
 			for (const listener of listeners) listener(notice);
 		}
@@ -63,6 +93,7 @@ export function createAuthorizer({ store }) {
 	return {
 		grant,
 		authorize,
+		hasHostAccess,
 		workspaceIds(certificateFingerprint) {
 			const fingerprint = normalizeFingerprint(certificateFingerprint);
 			return store.getGrant(fingerprint)?.workspaceIds ?? [];
