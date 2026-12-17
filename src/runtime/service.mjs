@@ -30,7 +30,7 @@ import { captureStartToken, isAlive, killProcess } from "../core/pid.mjs";
 import { acquireOwnedViewLock, tryAcquireOwnedViewLock } from "../core/locks.mjs";
 import { canFinalizeLegacyHost, canReplaceHost, classifyUnverifiableProcess, describeHostReplaceBlock, processIdentityState } from "../core/host-coordination.mjs";
 import { readProcessIdentityProbe, readProcessStartToken } from "../core/process-identity-probe.mjs";
-import { modelRefAvailable } from "../core/launch-options.mjs";
+import { modelRefAvailable } from "../core/model-ref.mjs";
 import { resolveLaunchModelPrefs } from "../core/session-launch-prefs.mjs";
 import { ensureCoordinator, sendStateCommand, coordinatorDisabled } from "../core/coordinator-client.mjs";
 import { createDesyncEpisodeThrottle, rereadPair, statusRevisionDesynced } from "../core/status-consistency.mjs";

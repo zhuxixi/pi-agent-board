@@ -9,6 +9,7 @@ const piPackage = "@earendil-works/pi-coding-agent";
 const bundleFiles = ["src", "runner", "deploy", "index.ts", "LICENSE", "tsconfig.json"];
 const USAGE = "Usage on Linux: node scripts/build-remote-bundle.mjs [--host-native] [--stage-only] <new-release-directory>";
 export const HOST_NATIVE_RUNTIME_PACKAGES = Object.freeze(["@xterm/headless", "node-pty", "ws"]);
+export const HOST_NATIVE_SMOKE_IMPORTS = Object.freeze(["./runner/remote-api.mjs", "./runner/remote-executor.mjs"]);
 export const HOST_NATIVE_MIN_NODE_MAJOR = 22;
 
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
@@ -155,9 +156,10 @@ export function buildRemoteBundle(argv, {
 			const npm = (args) => execFileSyncImpl("npm", args, { cwd: output, env, stdio: "inherit" });
 			if (hostNative) {
 				npm(["install", "--omit=dev", "--no-audit", "--no-fund"]);
+				const smokeTargets = [...HOST_NATIVE_RUNTIME_PACKAGES, ...HOST_NATIVE_SMOKE_IMPORTS];
 				execFileSyncImpl(
 					bundledNode,
-					["--input-type=module", "-e", `await Promise.all(${JSON.stringify(HOST_NATIVE_RUNTIME_PACKAGES)}.map((name) => import(name)))`],
+					["--input-type=module", "-e", `await Promise.all(${JSON.stringify(smokeTargets)}.map((name) => import(name)))`],
 					{ cwd: output, stdio: "inherit" },
 				);
 			} else {
