@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -12,9 +12,11 @@ import {
 	buildBundlePackageJson,
 	buildRemoteBundle,
 	HOST_NATIVE_RUNTIME_PACKAGES,
+	HOST_NATIVE_SMOKE_IMPORTS,
 	isMain,
 	parseBundleArgs,
 } from "../scripts/build-remote-bundle.mjs";
+import { collectStaticImportGraph } from "../test-support/import-graph.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const loadJson = (path) => JSON.parse(readFileSync(path, "utf8"));
@@ -191,8 +193,21 @@ test("A9: --host-native bundle stages templates, dereferences 0755 bin/node, ski
 	assert.match(tunnelTemplate, /StrictHostKeyChecking=yes/);
 	assert.match(tunnelTemplate, /^Restart=always$/m);
 
-	// Smoke guarded entry points with a host-unified config (using repo node_modules).
-	symlinkSync(join(repo, "node_modules"), join(stage, "node_modules"), "dir");
+	// Smoke guarded entry points with an isolated node_modules containing ONLY the
+	// host-native runtime packages (no @earendil-works/*) to mirror real deployment.
+	const isolatedModules = join(stage, "node_modules");
+	mkdirSync(isolatedModules, { recursive: true });
+	for (const pkg of HOST_NATIVE_RUNTIME_PACKAGES) {
+		const target = join(isolatedModules, pkg);
+		mkdirSync(dirname(target), { recursive: true });
+		symlinkSync(join(repo, "node_modules", pkg), target, "dir");
+	}
+	const smokeImport = spawnSync(
+		process.execPath,
+		["--input-type=module", "-e", `await Promise.all(${JSON.stringify([...HOST_NATIVE_RUNTIME_PACKAGES, ...HOST_NATIVE_SMOKE_IMPORTS])}.map((name) => import(name)))`],
+		{ cwd: stage, encoding: "utf8", timeout: 10_000 },
+	);
+	assert.equal(smokeImport.status, 0, smokeImport.stderr || String(smokeImport.error));
 	const configName = "AGENT_BOARD_REMOTE_WORKER_CONFIG";
 	const env = { ...process.env };
 	for (const name of [configName, "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]) delete env[name];
@@ -255,7 +270,7 @@ test("A9: --host-native bundle stages templates, dereferences 0755 bin/node, ski
 	assert.equal(nodeStat.mode & 0o777, 0o755);
 	assert.ok(calls.some((c) => c.cmd === "npm" && c.args.includes("--omit=dev")));
 	assert.equal(calls.some((c) => c.cmd === "npm" && c.args.includes("--include=dev")), false);
-	assert.ok(calls.some((c) => c.cmd === join(fullOut, "bin/node") && c.args.includes("--input-type=module")));
+	assert.ok(calls.some((c) => c.cmd === join(fullOut, "bin/node") && c.args.includes("--input-type=module") && c.args.some((arg) => arg.includes("./runner/remote-api.mjs") && arg.includes("./runner/remote-executor.mjs"))));
 
 	// 3. Version guards: --host-native rejects Node < 22, while default isolated-worker still requires pinned Node 22.23.4.
 	assert.throws(
@@ -292,4 +307,20 @@ test("A9: --host-native bundle stages templates, dereferences 0755 bin/node, ski
 		/EEXIST/,
 	);
 	assert.equal(existsSync(join(fullOut, "manifest.json")), true, "existing release directory must never be overwritten or removed");
+});
+
+test("A9: every runner/*.mjs static import graph stays within host-native runtime packages (no @earendil-works/*)", () => {
+	const allowed = new Set(HOST_NATIVE_RUNTIME_PACKAGES);
+	const runnerDir = join(repo, "runner");
+	const runners = readdirSync(runnerDir).filter((name) => name.endsWith(".mjs")).sort();
+	assert.ok(runners.includes("remote-api.mjs") && runners.includes("remote-executor.mjs"));
+	for (const name of runners) {
+		const graph = collectStaticImportGraph(join(runnerDir, name));
+		const disallowed = graph.bareSpecifiers.filter((spec) => !allowed.has(spec));
+		assert.deepEqual(
+			disallowed,
+			[],
+			`runner/${name} must not statically import unbundled packages (found: ${disallowed.join(", ")})`,
+		);
+	}
 });
