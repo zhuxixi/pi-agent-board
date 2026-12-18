@@ -17,6 +17,23 @@ import { createTerminalModel, defaultParserFactory, feedOutput, whenIdle } from 
 
 export const TERMINAL_SNAPSHOT_VERSION = 1;
 export const DEFAULT_SCROLLBACK_SNAPSHOT_CAP = 256;
+/**
+ * Soft wire-byte budget for the JSONL `snapshot_frame` message emitted by
+ * `synthesizeFullRedrawFrame`. Kept below the 128 KiB WebSocket `maxPayload`
+ * limit on the remote attach client (`src/remote/client-attach-transport.mjs`)
+ * with headroom so link-dense screens degrade OSC 8 hyperlinks instead of
+ * breaking remote attach.
+ */
+export const DEFAULT_SNAPSHOT_FRAME_WIRE_BUDGET_BYTES = 120 * 1024;
+
+const SNAPSHOT_FRAME_ENVELOPE_WIRE_BYTES = Buffer.byteLength(
+	JSON.stringify({ type: "snapshot_frame", frameVersion: 1, data: "" }) + "\n",
+);
+// JSON-escaped "\u001b]8;;" (10 bytes) + "\u0007" (6 bytes).
+const OSC8_OPEN_OVERHEAD_WIRE_BYTES = 16;
+// JSON-escaped "\u001b]8;;\u0007".
+const OSC8_CLOSE_WIRE_BYTES = 16;
+const OSC8_SPAN_OVERHEAD_WIRE_BYTES = OSC8_OPEN_OVERHEAD_WIRE_BYTES + OSC8_CLOSE_WIRE_BYTES;
 
 /**
  * Cell attribute flags (own wire encoding, documented here — deliberately not
@@ -286,6 +303,41 @@ function sgrSequence(fg, bg, flags) {
 }
 
 /**
+ * Byte length of `value` when serialized inside a JSON string (excluding the
+ * surrounding quotes), accounting for UTF-8 and JSON control-char escapes.
+ *
+ * @param {string} value
+ * @returns {number}
+ */
+function jsonStringContentWireBytes(value) {
+	return Buffer.byteLength(JSON.stringify(value)) - 2;
+}
+
+/**
+ * Exact UTF-8 byte length of the JSONL `snapshot_frame` wire message carrying
+ * `frame`.
+ *
+ * @param {string} frame
+ * @returns {number}
+ */
+function snapshotFrameWireBytes(frame) {
+	return SNAPSHOT_FRAME_ENVELOPE_WIRE_BYTES + jsonStringContentWireBytes(frame);
+}
+
+/**
+ * Resolve a cell entry's pre-sanitized OSC 8 URI, or "" when unlinked.
+ *
+ * @param {SnapshotCell} entry
+ * @param {string[]} links
+ * @returns {string}
+ */
+function resolveEntryLink(entry, links) {
+	if (!Array.isArray(entry) || entry.length < 5) return "";
+	const linkIndex = entry[4];
+	return Number.isInteger(linkIndex) && linkIndex >= 0 ? (links[linkIndex] || "") : "";
+}
+
+/**
  * Emit one DTO row as run-length SGR + OSC 8 hyperlinks + text. Emits every
  * column position in order (wide-char continuation cells are skipped: the
  * parser regenerates them when the wide char prints), so no intermediate
@@ -296,13 +348,19 @@ function sgrSequence(fg, bg, flags) {
  * @param {string[]} parts
  * @param {SnapshotCell[]} cells
  * @param {string[]} [links] pre-sanitized URI lookup table
+ * @param {Map<string, number>} [uriWireBytes] cached JSON string wire lengths per URI
+ * @param {Set<number> | null} [allowedSpans] when set, only these 0-based spans emit OSC 8
+ * @returns {number} JSON wire bytes contributed by OSC 8 sequences on this row
  */
-function emitRow(parts, cells, links) {
+function emitRow(parts, cells, links, uriWireBytes, allowedSpans = null) {
 	let runKey = null;
 	let runSgr = "";
 	let sgrPending = false;
 	let runText = "";
+	let prevRawUri = "";
+	let spanIndex = -1;
 	let activeLinkUri = "";
+	let osc8WireBytes = 0;
 	const flush = () => {
 		if (!runText) return;
 		if (sgrPending) {
@@ -320,12 +378,20 @@ function emitRow(parts, cells, links) {
 		const bg = tuple ? entry[2] : DEFAULT_COLOR;
 		const flags = tuple ? entry[3] : 0;
 		if (links) {
-			const linkIndex = tuple && entry.length >= 5 ? entry[4] : -1;
-			const linkUri = Number.isInteger(linkIndex) && linkIndex >= 0 ? (links[linkIndex] || "") : "";
+			const rawUri = resolveEntryLink(entry, links);
+			if (rawUri && rawUri !== prevRawUri) spanIndex += 1;
+			prevRawUri = rawUri;
+			const linkUri = rawUri && (!allowedSpans || allowedSpans.has(spanIndex)) ? rawUri : "";
 			if (linkUri !== activeLinkUri) {
 				flush();
-				if (activeLinkUri) parts.push("\x1b]8;;\x07");
-				if (linkUri) parts.push(`\x1b]8;;${linkUri}\x07`);
+				if (activeLinkUri) {
+					parts.push("\x1b]8;;\x07");
+					osc8WireBytes += OSC8_CLOSE_WIRE_BYTES;
+				}
+				if (linkUri) {
+					parts.push(`\x1b]8;;${linkUri}\x07`);
+					osc8WireBytes += OSC8_OPEN_OVERHEAD_WIRE_BYTES + (uriWireBytes?.get(linkUri) ?? 0);
+				}
 				activeLinkUri = linkUri;
 			}
 		}
@@ -339,7 +405,11 @@ function emitRow(parts, cells, links) {
 		runText += ch;
 	}
 	flush();
-	if (activeLinkUri) parts.push("\x1b]8;;\x07");
+	if (activeLinkUri) {
+		parts.push("\x1b]8;;\x07");
+		osc8WireBytes += OSC8_CLOSE_WIRE_BYTES;
+	}
+	return osc8WireBytes;
 }
 
 /**
@@ -399,19 +469,145 @@ function modesSequence(m) {
  * @param {string[]} parts
  * @param {TerminalSnapshotDto} dto
  * @param {string[]} [links]
+ * @param {Map<string, number>} [uriWireBytes]
+ * @param {Set<number> | null} [allowedSpans]
+ * @returns {number}
  */
-function parkCursor(parts, dto, links) {
+function parkCursor(parts, dto, links, uriWireBytes, allowedSpans = null) {
 	const { x, y } = dto.cursor;
 	const row = dto.viewport[y] ?? [];
 	if (dto.modes.originMode) parts.push("\x1b[?6h");
 	if (x >= dto.cols) {
 		parts.push("\x1b[?7h\x1b[4l", `\x1b[${y + 1};1H`);
-		emitRow(parts, row, links);
+		const osc8WireBytes = emitRow(parts, row, links, uriWireBytes, allowedSpans);
 		if (dto.modes.wraparoundMode === false) parts.push("\x1b[?7l");
 		if (dto.modes.insertMode) parts.push("\x1b[4h");
-		return;
+		return osc8WireBytes;
 	}
 	parts.push(`\x1b[${y + 1};${x + 1}H`);
+	return 0;
+}
+
+/**
+ * Allocate an OSC 8 wire-byte budget bottom-up — visible viewport rows first
+ * (bottom to top), then newest scrollback to oldest — so visible hyperlinks
+ * survive when link-dense history must degrade to plain styled text.
+ *
+ * @param {TerminalSnapshotDto} dto
+ * @param {string[]} links pre-sanitized URIs
+ * @param {Map<string, number>} uriWireBytes
+ * @param {number} budget available OSC 8 wire bytes
+ * @returns {Map<number, true | Set<number>>}
+ */
+function planOsc8SpansBottomUp(dto, links, uriWireBytes, budget) {
+	/** @type {Map<number, true | Set<number>>} */
+	const plan = new Map();
+	const sbLen = dto.scrollback.length;
+	const totalRows = sbLen + dto.rows;
+	const wrapRowIdx =
+		dto.cursor.x >= dto.cols && dto.cursor.y >= 0 && dto.cursor.y < dto.rows
+			? sbLen + dto.cursor.y
+			: -1;
+	let remaining = budget;
+	for (let rowIdx = totalRows - 1; rowIdx >= 0 && remaining >= OSC8_SPAN_OVERHEAD_WIRE_BYTES + 1; rowIdx--) {
+		const cells = rowIdx < sbLen ? dto.scrollback[rowIdx] : (dto.viewport[rowIdx - sbLen] ?? []);
+		const mult = rowIdx === wrapRowIdx ? 2 : 1;
+		/** @type {Array<{ spanIndex: number, cost: number }>} */
+		const spans = [];
+		let prevUri = "";
+		let spanIndex = 0;
+		for (const entry of cells) {
+			if (entry === "") continue;
+			const uri = resolveEntryLink(entry, links);
+			if (uri && uri !== prevUri) {
+				spans.push({
+					spanIndex: spanIndex++,
+					cost: (OSC8_SPAN_OVERHEAD_WIRE_BYTES + (uriWireBytes.get(uri) ?? 0)) * mult,
+				});
+			}
+			prevUri = uri;
+		}
+		if (spans.length === 0) continue;
+		let totalRowCost = 0;
+		for (const s of spans) totalRowCost += s.cost;
+		if (totalRowCost <= remaining) {
+			remaining -= totalRowCost;
+			plan.set(rowIdx, true);
+			continue;
+		}
+		/** @type {Set<number>} */
+		const allowed = new Set();
+		for (const s of spans) {
+			if (s.cost <= remaining) {
+				remaining -= s.cost;
+				allowed.add(s.spanIndex);
+			}
+		}
+		if (allowed.size > 0) plan.set(rowIdx, allowed);
+	}
+	return plan;
+}
+
+/**
+ * Render the full-redraw frame string for `dto` under an optional per-row OSC 8
+ * plan, returning both the frame and the exact JSON wire bytes spent on OSC 8.
+ *
+ * @param {TerminalSnapshotDto} dto
+ * @param {string[] | undefined} links
+ * @param {Map<string, number> | undefined} uriWireBytes
+ * @param {Map<number, true | Set<number>> | null} rowLinkPlan
+ * @returns {{ frame: string, osc8WireBytes: number }}
+ */
+function buildFullRedrawFrame(dto, links, uriWireBytes, rowLinkPlan) {
+	const parts = [
+		// Close any active OSC 8 hyperlink before DECSTR so a dirty target
+		// terminal with an unclosed link starts clean; DECSTR resets
+		// modes/regions/SGR; 2J clears the viewport, 3J clears scrollback
+		// (ignored gracefully where unsupported); r resets the region; then
+		// force the invariants content emission relies on.
+		"\x1b]8;;\x07\x1b[!p\x1b[2J\x1b[3J\x1b[H\x1b[r\x1b[?7h\x1b[?6l\x1b[4l",
+	];
+	const sbLen = dto.scrollback.length;
+	/** @param {number} rowIdx @returns {[string[] | undefined, Set<number> | null]} */
+	const rowArgs = (rowIdx) => {
+		if (!links) return [undefined, null];
+		if (!rowLinkPlan) return [links, null];
+		const entry = rowLinkPlan.get(rowIdx);
+		if (entry === true) return [links, null];
+		if (entry instanceof Set) return [links, entry];
+		return [undefined, null];
+	};
+	// Scrollback + viewport in ONE continuous top-down stream: total emissions
+	// = scrollback.length + rows, so exactly scrollback.length line feeds fire
+	// at the bottom row and the first `scrollback.length` emissions scroll into
+	// scrollback in order (verified P4 probe: CR LF after a full-width
+	// wrap-pending row advances exactly one line). The last viewport row gets
+	// no trailing newline (it would fire an extra scroll); the cursor park
+	// below positions the cursor afterwards.
+	// Emit graphics with their original rows. Historical placements then scroll
+	// into history with their text, rather than being CUP-positioned into the
+	// current viewport or lost at a resnapshot.
+	let imageRow = 0;
+	let osc8WireBytes = 0;
+	for (let i = 0; i < sbLen; i++) {
+		parts.push(dto.kittyImageLines?.[imageRow++] ?? "");
+		const [rowLinks, allowed] = rowArgs(i);
+		osc8WireBytes += emitRow(parts, dto.scrollback[i], rowLinks, uriWireBytes, allowed);
+		parts.push("\r\n");
+	}
+	for (let y = 0; y < dto.rows - 1; y++) {
+		parts.push(dto.kittyImageLines?.[imageRow++] ?? "");
+		const [rowLinks, allowed] = rowArgs(sbLen + y);
+		osc8WireBytes += emitRow(parts, dto.viewport[y] ?? [], rowLinks, uriWireBytes, allowed);
+		parts.push("\r\n");
+	}
+	parts.push(dto.kittyImageLines?.[imageRow] ?? "");
+	const [lastLinks, lastAllowed] = rowArgs(sbLen + dto.rows - 1);
+	osc8WireBytes += emitRow(parts, dto.viewport[dto.rows - 1] ?? [], lastLinks, uriWireBytes, lastAllowed);
+	parts.push(modesSequence(dto.modes));
+	const [parkLinks, parkAllowed] = rowArgs(sbLen + dto.cursor.y);
+	osc8WireBytes += parkCursor(parts, dto, parkLinks, uriWireBytes, parkAllowed);
+	return { frame: parts.join(""), osc8WireBytes };
 }
 
 /**
@@ -426,10 +622,19 @@ function parkCursor(parts, dto, links) {
  * one → viewport rows via absolute CUP + SGR/OSC 8 runs → captured modes →
  * cursor park.
  *
+ * When emitting OSC 8 hyperlinks would push the JSONL `snapshot_frame` wire
+ * payload past `maxWireBytes`, hyperlinks are budgeted bottom-up (current
+ * viewport first, then newest scrollback) and remaining older links degrade to
+ * plain styled text so the frame stays within transport limits.
+ *
  * @param {TerminalSnapshotDto | import("./terminal-model.mjs").TerminalModel} source
+ * @param {{ maxWireBytes?: number }} [opts]
  * @returns {Promise<string>}
  */
-export async function synthesizeFullRedrawFrame(source) {
+export async function synthesizeFullRedrawFrame(
+	source,
+	{ maxWireBytes = DEFAULT_SNAPSHOT_FRAME_WIRE_BUDGET_BYTES } = {},
+) {
 	/** @type {TerminalSnapshotDto} */
 	const dto =
 		/** @type {any} */ (source)?.kind === "terminal_snapshot"
@@ -439,40 +644,25 @@ export async function synthesizeFullRedrawFrame(source) {
 		Array.isArray(dto.links) && dto.links.length > 0
 			? dto.links.map((uri) => (typeof uri === "string" ? sanitizeOsc8Uri(uri) : ""))
 			: undefined;
-	const parts = [
-		// Close any active OSC 8 hyperlink before DECSTR so a dirty target
-		// terminal with an unclosed link starts clean; DECSTR resets
-		// modes/regions/SGR; 2J clears the viewport, 3J clears scrollback
-		// (ignored gracefully where unsupported); r resets the region; then
-		// force the invariants content emission relies on.
-		"\x1b]8;;\x07\x1b[!p\x1b[2J\x1b[3J\x1b[H\x1b[r\x1b[?7h\x1b[?6l\x1b[4l",
-	];
-	// Scrollback + viewport in ONE continuous top-down stream: total emissions
-	// = scrollback.length + rows, so exactly scrollback.length line feeds fire
-	// at the bottom row and the first `scrollback.length` emissions scroll into
-	// scrollback in order (verified P4 probe: CR LF after a full-width
-	// wrap-pending row advances exactly one line). The last viewport row gets
-	// no trailing newline (it would fire an extra scroll); the cursor park
-	// below positions the cursor afterwards.
-	// Emit graphics with their original rows. Historical placements then scroll
-	// into history with their text, rather than being CUP-positioned into the
-	// current viewport or lost at a resnapshot.
-	let imageRow = 0;
-	for (const line of dto.scrollback) {
-		parts.push(dto.kittyImageLines?.[imageRow++] ?? "");
-		emitRow(parts, line, sanitizedLinks);
-		parts.push("\r\n");
+	if (!sanitizedLinks?.some(Boolean)) {
+		return buildFullRedrawFrame(dto, undefined, undefined, null).frame;
 	}
-	for (let y = 0; y < dto.rows - 1; y++) {
-		parts.push(dto.kittyImageLines?.[imageRow++] ?? "");
-		emitRow(parts, dto.viewport[y] ?? [], sanitizedLinks);
-		parts.push("\r\n");
+	/** @type {Map<string, number>} */
+	const uriWireBytes = new Map();
+	for (const uri of sanitizedLinks) {
+		if (uri && !uriWireBytes.has(uri)) uriWireBytes.set(uri, jsonStringContentWireBytes(uri));
 	}
-	parts.push(dto.kittyImageLines?.[imageRow] ?? "");
-	emitRow(parts, dto.viewport[dto.rows - 1] ?? [], sanitizedLinks);
-	parts.push(modesSequence(dto.modes));
-	parkCursor(parts, dto, sanitizedLinks);
-	return parts.join("");
+	const full = buildFullRedrawFrame(dto, sanitizedLinks, uriWireBytes, null);
+	if (!Number.isFinite(maxWireBytes) || full.osc8WireBytes === 0) return full.frame;
+	const wireBytes = snapshotFrameWireBytes(full.frame);
+	if (wireBytes <= maxWireBytes) return full.frame;
+	const baseWireBytes = wireBytes - full.osc8WireBytes;
+	const availableOsc8Bytes = Math.max(0, maxWireBytes - baseWireBytes);
+	if (availableOsc8Bytes < OSC8_SPAN_OVERHEAD_WIRE_BYTES + 1) {
+		return buildFullRedrawFrame(dto, undefined, undefined, null).frame;
+	}
+	const plan = planOsc8SpansBottomUp(dto, sanitizedLinks, uriWireBytes, availableOsc8Bytes);
+	return buildFullRedrawFrame(dto, sanitizedLinks, uriWireBytes, plan).frame;
 }
 
 /**
