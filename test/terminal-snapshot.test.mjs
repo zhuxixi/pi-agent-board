@@ -105,6 +105,25 @@ const FIXTURES = [
 		chunks: ["head\r\n", "\x1b[3;6r", "\x1b[3;1H", "s1\r\ns2\r\ns3\r\ns4\r\ns5\r\ns6\r\ns7\r\ns8", "\x1b[r"],
 	},
 	{
+		name: "osc8-hyperlinks-viewport-and-scrollback",
+		cols: 40,
+		rows: 6,
+		scrollbackCap: 5,
+		chunks: [
+			"sb0 \x1b]8;;https://example.com/sb\x1b\\scroll-link\x1b]8;;\x1b\\ tail\r\n",
+			"sb1 plain\r\nsb2 plain\r\nsb3 plain\r\n",
+			"• \x1b]8;;https://github.com/org/repo/issues/99\x1b\\#99 docs(#173): 建立 GCash 验签失败事件档案\x1b]8;;\x1b\\\r\n",
+			"\x1b]8;id=ref1;https://example.com/bel\x07BEL \x1b[1;34mstyled\x1b[0m end\x1b]8;;\x07 plain\r\n",
+			"\x1b]8;;https://a.example\x07A\x1b]8;;https://b.example\x07B\x1b]8;;\x07 after",
+		],
+	},
+	{
+		name: "osc8-wrap-pending-row",
+		cols: 20,
+		rows: 4,
+		chunks: ["pre \x1b]8;;https://example.com/wrap-end\x070123456789abcdef\x1b]8;;\x07"],
+	},
+	{
 		name: "empty-model",
 		cols: 10,
 		rows: 3,
@@ -205,6 +224,121 @@ test("hydrate rejects unknown snapshot versions and malformed DTOs", async () =>
 		() => hydrateTerminalSnapshot(/** @type {any} */ ({ version: 1, kind: "terminal_snapshot", cols: 0, rows: 24 })),
 		TypeError,
 	);
+	await assert.rejects(
+		() => hydrateTerminalSnapshot(/** @type {any} */ ({ version: 1, kind: "terminal_snapshot", cols: 10, rows: 3, links: "bad" })),
+		TypeError,
+	);
+	await assert.rejects(
+		() => hydrateTerminalSnapshot(/** @type {any} */ ({ version: 1, kind: "terminal_snapshot", cols: 10, rows: 3, links: [123] })),
+		TypeError,
+	);
+});
+
+test("OSC 8 hyperlinks survive snapshot DTO JSON round-trip, hydration, and dirty-terminal redraw (issue #338)", async () => {
+	const model = createTerminalModel({ cols: 50, rows: 4, scrollback: 50, parserFactory: defaultParserFactory });
+	// Push an older link past scrollbackCap=2 (baseY=3 with 4 viewport rows) so it must not leak into dto.links.
+	feedOutput(model, "\x1b]8;;https://example.com/evicted\x07evicted\x1b]8;;\x07\r\n");
+	feedOutput(model, "pad-1\r\npad-2\r\npad-3\r\npad-4\r\n");
+	feedOutput(
+		model,
+		"• \x1b]8;;https://github.com/zhuxixi/pi-agent-board/issues/99\x1b\\#99 建立档案\x1b]8;;\x1b\\ plain " +
+			"\x1b]8;;https://github.com/zhuxixi/pi-agent-board/issues/99\x07again\x1b]8;;\x07\r\n" +
+			"no-link-row",
+	);
+	await whenIdle(model);
+
+	const dto = await captureTerminalSnapshot(model, { scrollbackCap: 2 });
+	assert.deepEqual(dto.links, ["https://github.com/zhuxixi/pi-agent-board/issues/99"], "links table deduplicates and excludes scrolled-out URIs");
+	const wireDto = JSON.parse(JSON.stringify(dto));
+
+	// Hydrate into a fresh parser.
+	const hydrated = await hydrateTerminalSnapshot(wireDto);
+	assertSnapshotEquivalence(model, hydrated, { scrollbackCap: 2 });
+
+	// Redraw onto a dirty terminal that currently has an unclosed OSC 8 link.
+	const dirty = createTerminalModel({ cols: 50, rows: 4, scrollback: 50, parserFactory: defaultParserFactory });
+	feedOutput(dirty, "\x1b]8;;https://stale.example/leak\x07STALE OPEN LINK");
+	await whenIdle(dirty);
+	const frame = await synthesizeFullRedrawFrame(wireDto);
+	feedOutput(dirty, frame);
+	await whenIdle(dirty);
+	assertSnapshotEquivalence(model, dirty, { scrollbackCap: 2 });
+
+	// Verify exact cell link boundaries and that subsequent live output inherits no link.
+	feedOutput(dirty, " post-snapshot");
+	await whenIdle(dirty);
+	const buf = /** @type {any} */ (dirty.parser).buffer.active;
+	const svc = /** @type {any} */ (dirty.parser)._core._oscLinkService;
+	const cellUri = (row, col) => {
+		const cell = buf.getLine(buf.baseY + row).getCell(col);
+		if (!cell?.hasExtendedAttrs?.()) return null;
+		const id = cell.extended?.urlId ?? 0;
+		return id ? (svc.getLinkData(id)?.uri ?? null) : null;
+	};
+	// Viewport rows (4): [0]=pad-3, [1]=pad-4, [2]=• #99..., [3]=no-link-row post-snapshot
+	assert.equal(cellUri(2, 0), null, "bullet before link has no URI");
+	assert.equal(cellUri(2, 2), "https://github.com/zhuxixi/pi-agent-board/issues/99", "link start keeps URI");
+	assert.equal(cellUri(2, 6), "https://github.com/zhuxixi/pi-agent-board/issues/99", "CJK wide char inside link keeps URI");
+	assert.equal(cellUri(2, 15), null, "plain text between repeated links has no URI");
+	assert.equal(cellUri(2, 21), "https://github.com/zhuxixi/pi-agent-board/issues/99", "second span of deduplicated URI keeps URI");
+	assert.equal(cellUri(2, 26), null, "trailing cells after link have no URI");
+	assert.equal(cellUri(3, 0), null, "following plain row has no URI");
+	assert.equal(cellUri(3, 12), null, "live text after snapshot redraw inherits no URI");
+
+	// Link-free snapshots must omit dto.links entirely.
+	const plain = createTerminalModel({ cols: 20, rows: 3, parserFactory: defaultParserFactory });
+	feedOutput(plain, "plain text only");
+	await whenIdle(plain);
+	const plainDto = await captureTerminalSnapshot(plain);
+	assert.equal(plainDto.links, undefined);
+});
+
+test("assertSnapshotEquivalence detects dropped or altered OSC 8 links and ignores registration order", async () => {
+	const linked = createTerminalModel({ cols: 30, rows: 3, parserFactory: defaultParserFactory });
+	const plain = createTerminalModel({ cols: 30, rows: 3, parserFactory: defaultParserFactory });
+	const other = createTerminalModel({ cols: 30, rows: 3, parserFactory: defaultParserFactory });
+	feedOutput(linked, "\x1b]8;;https://example.com/check\x07click\x1b]8;;\x07");
+	feedOutput(plain, "click");
+	feedOutput(other, "\x1b]8;;https://example.com/other\x07click\x1b]8;;\x07");
+	await Promise.all([whenIdle(linked), whenIdle(plain), whenIdle(other)]);
+	assert.throws(() => assertSnapshotEquivalence(linked, plain), /https:\/\/example\.com\/check/);
+	assert.throws(() => assertSnapshotEquivalence(linked, other), /https:\/\/example\.com\/check/);
+
+	// Registration order independence: modelA registers B first (then clears it), then A and B;
+	// modelB only registers A then B — cell URIs match even though internal urlIds differ.
+	const modelA = createTerminalModel({ cols: 30, rows: 3, parserFactory: defaultParserFactory });
+	const modelB = createTerminalModel({ cols: 30, rows: 3, parserFactory: defaultParserFactory });
+	feedOutput(modelA, "\x1b]8;;https://b.example\x07tmp\x1b]8;;\x07\x1b[2J\x1b[H\x1b]8;;https://a.example\x07A\x1b]8;;\x07 \x1b]8;;https://b.example\x07B\x1b]8;;\x07");
+	feedOutput(modelB, "\x1b]8;;https://a.example\x07A\x1b]8;;\x07 \x1b]8;;https://b.example\x07B\x1b]8;;\x07");
+	await Promise.all([whenIdle(modelA), whenIdle(modelB)]);
+	assertSnapshotEquivalence(modelA, modelB);
+});
+
+test("frame synthesis sanitizes control bytes in DTO links and tolerates invalid link indices", async () => {
+	const base = createTerminalModel({ cols: 20, rows: 2, parserFactory: defaultParserFactory });
+	feedOutput(base, "abc");
+	await whenIdle(base);
+	const dto = await captureTerminalSnapshot(base);
+	dto.links = ["https://example.com/\x07\x1b[31mINJECT\x9c\npath", "\x07\x1b"];
+	dto.viewport[0][0] = ["a", -1, -1, 0, 0];
+	dto.viewport[0][1] = ["b", -1, -1, 0, 1]; // sanitizes to empty → no link
+	dto.viewport[0][2] = ["c", -1, -1, 0, 99]; // out-of-range → no link
+
+	const frame = await synthesizeFullRedrawFrame(dto);
+	assert.ok(frame.includes("\x1b]8;;https://example.com/[31mINJECTpath\x07"), "control bytes stripped from OSC 8 URI");
+	assert.ok(!frame.includes("\x1b[31m"), "injected SGR escape sequence cannot survive sanitization");
+
+	const hydrated = await hydrateTerminalSnapshot(dto);
+	const buf = /** @type {any} */ (hydrated.parser).buffer.active;
+	const svc = /** @type {any} */ (hydrated.parser)._core._oscLinkService;
+	const line = buf.getLine(buf.baseY);
+	const c0 = line.getCell(0);
+	const c1 = line.getCell(1);
+	const c2 = line.getCell(2);
+	assert.equal(c0.isFgDefault(), true, "sanitized URI did not leak color SGR onto cell");
+	assert.equal(svc.getLinkData(c0.extended.urlId)?.uri, "https://example.com/[31mINJECTpath");
+	assert.equal(c1.hasExtendedAttrs() ? c1.extended?.urlId ?? 0 : 0, 0, "control-only URI attaches no link");
+	assert.equal(c2.hasExtendedAttrs() ? c2.extended?.urlId ?? 0 : 0, 0, "out-of-range linkIndex attaches no link");
 });
 
 test("frame is self-contained on a dirty terminal (wire route B precondition)", async () => {

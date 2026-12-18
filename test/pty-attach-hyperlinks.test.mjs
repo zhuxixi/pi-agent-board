@@ -61,3 +61,17 @@ test("attach preserves distinct hyperlinks without linking ordinary underlined t
 		assert.match(lines.find((line) => line.includes("ordinary underline")), /\x1b\[[\d;]*;4(?:;|m)/);
 	}
 });
+
+test("reattach snapshot round-trip preserves non-URL OSC 8 markdown hyperlinks (issue #338)", async () => {
+	for (const lines of projections.reattach) {
+		assert.deepEqual(await linkedText(lines), [{
+			url: "https://github.com/zhuxixi/pi-agent-board/issues/99",
+			text: "#99 docs(#173): 建立 GCash 验签失败事件档案",
+		}]);
+	}
+	assert.equal(
+		projections.reattachLinkAtPoint,
+		"https://github.com/zhuxixi/pi-agent-board/issues/99",
+		"linkAtPoint resolves OSC 8 URI on non-URL label after snapshot hydration",
+	);
+});
