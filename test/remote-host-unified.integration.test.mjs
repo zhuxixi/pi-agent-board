@@ -13,6 +13,7 @@ import WebSocket from "ws";
 import { encodeCommand } from "../src/core/control-protocol.mjs";
 import { enqueueFollowUp, readFollowUpQueue } from "../src/core/follow-up-queue.mjs";
 import { captureStartToken } from "../src/core/pid.mjs";
+import { rowView } from "../src/core/rows.mjs";
 import { createView, readHost, readMeta, readRoster, writeMeta, writeState } from "../src/core/store.mjs";
 import { runRemoteApi } from "../runner/remote-api.mjs";
 import { createAuthorizer } from "../src/remote/authz.mjs";
@@ -423,6 +424,36 @@ test("A3/A10: host-unified exposes all host-local sessions over executor.sock wi
 	assert.equal(rowA.state.currentRunId, "run_json_1");
 	assert.equal(rowB.meta.repoCwd, "my-unregistered-app");
 	assert.equal(rowB.state.semanticState, "idle");
+	assert.equal(Number.isFinite(rowA.state.lastActivityAt), true);
+	assert.equal(Number.isFinite(rowB.state.lastActivityAt), true);
+	assert.notEqual(rowView(rowA, Date.now()).age, "NaNd");
+	assert.notEqual(rowView(rowB, Date.now()).age, "NaNd");
+
+	// Issue #342: reopening a client with a stale cached idle session + cursor must recover
+	// immediately via the server's immediate empty-replay heartbeat without waiting 15s.
+	const staleCacheDir = join(f.dir, "laptop-stale-cache");
+	mkdirSync(staleCacheDir, { recursive: true });
+	const liveCache = JSON.parse(readFileSync(join(f.dir, "laptop-cache", "sessions.json"), "utf8"));
+	writeFileSync(join(staleCacheDir, "sessions.json"), JSON.stringify({
+		[metaB.id]: { ...liveCache[metaB.id], stale: true },
+	}));
+	writeFileSync(join(staleCacheDir, "worker.json"), readFileSync(join(f.dir, "laptop-cache", "worker.json")));
+	const reopened = createRemoteBackend({
+		baseUrl: f.baseUrl,
+		certificate: f.certs.clients.laptop,
+		ca: f.certs.tls.ca,
+		cacheDir: staleCacheDir,
+		workerIdFallback: "workstation-7700k",
+	});
+	t.after(() => reopened.close());
+	assert.equal(reopened.rows().find((row) => row.meta.id === metaB.id)?.stale, true);
+	await reopened.refresh();
+	await waitFor(() => reopened.rows().find((row) => row.meta.id === metaB.id)?.stale === false, "reopened stale idle session recovers via immediate SSE heartbeat", 3_000);
+	assert.equal(
+		JSON.parse(readFileSync(join(staleCacheDir, "sessions.json"), "utf8"))[metaB.id]?.cursor,
+		liveCache[metaB.id].cursor,
+	);
+	await reopened.close();
 
 	// Transcript endpoint works for host-local session via single-view lookup.
 	const transcriptB = await backend.transcript(metaB.id);

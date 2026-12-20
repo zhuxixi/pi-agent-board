@@ -93,9 +93,13 @@ export function projectLocalRowToSnapshot(row, { workerId = null, workspaceId, g
 			: null);
 	const latestAssistantPreview = sanitizeTerminalText(state.latestAssistantPreview ?? "");
 	const summary = sanitizeTerminalText(state.summary || latestAssistantPreview || semanticState);
-	const updatedAt = Number.isFinite(state.updatedAt)
-		? state.updatedAt
-		: (Number.isFinite(meta.updatedAt) ? meta.updatedAt : null);
+	const updatedAt = Number.isFinite(state.lastActivityAt)
+		? state.lastActivityAt
+		: (Number.isFinite(state.updatedAt)
+			? state.updatedAt
+			: (Number.isFinite(meta.updatedAt)
+				? meta.updatedAt
+				: (Number.isFinite(meta.createdAt) ? meta.createdAt : null)));
 	const resolvedWorkspaceId = workspaceId ?? resolveSessionWorkspaceId(meta, registry);
 	const repoDisplayLabel = deriveRepoDisplayLabel(meta, resolvedWorkspaceId, registry);
 	const origin = normalizeOrigin(meta.origin);

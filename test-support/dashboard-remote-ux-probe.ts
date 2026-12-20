@@ -127,11 +127,12 @@ try {
 	dashboard.pending = null;
 	dashboard.mode = "list";
 
-	// 5. Remote sync failure surfaces readable warning line when disconnected, and clears once connected.
+	// 5. Remote sync failure surfaces readable warning line even if isConnected() is true, and clears once error clears.
 	remoteConnected = false;
 	remoteLastError = { code: "executor_unavailable", status: 503, message: "executor_unavailable (HTTP 503)" };
 	const renderedWithRemoteError = dashboard.render(120).join("\n");
 	remoteConnected = true;
+	const renderedWithRemoteErrorWhileConnected = dashboard.render(120).join("\n");
 	remoteLastError = null;
 	const renderedAfterRemoteRecovery = dashboard.render(120).join("\n");
 
@@ -148,6 +149,7 @@ try {
 		remoteOriginRowLine,
 		mixedDoneConfirmPrompt,
 		renderedWithRemoteError,
+		renderedWithRemoteErrorWhileConnected,
 		renderedAfterRemoteRecovery,
 	}));
 } finally {

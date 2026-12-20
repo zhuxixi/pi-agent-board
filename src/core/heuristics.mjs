@@ -301,6 +301,7 @@ export function lastVisibleLogLine(text, maxLen = 200) {
  * @returns {string}
  */
 export function relativeTime(fromMs, nowMs = Date.now()) {
+	if (typeof fromMs !== "number" || !Number.isFinite(fromMs) || typeof nowMs !== "number" || !Number.isFinite(nowMs)) return "—";
 	const diff = Math.max(0, nowMs - fromMs);
 	const s = Math.floor(diff / 1000);
 	if (s < 60) return `${s}s`;

@@ -1600,7 +1600,7 @@ export class DashboardComponent implements Component {
 		const unresolved = this.deps.remoteBackend?.unresolvedOperations?.() ?? [];
 		if (unresolved.length) lines.push(clip(t.fg("warning", `Remote operations unresolved: ${unresolved.map((item) => item.notice ?? "outcome_unknown").join(", ")}`), width));
 		const remoteError = this.deps.remoteBackend?.lastError?.();
-		if (remoteError && this.deps.remoteBackend?.isConnected?.() !== true) {
+		if (remoteError) {
 			lines.push(clip(t.fg("warning", `Remote sync unavailable: ${remoteError.message}`), width));
 		}
 		lines.push(t.fg(modeColor, "─".repeat(width)));
