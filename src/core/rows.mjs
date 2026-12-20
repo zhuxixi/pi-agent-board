@@ -38,6 +38,8 @@ const STALE_HOST_MS = 10_000;
  * @property {boolean} needsInput
  * @property {boolean} hasError
  * @property {boolean} worktree
+ * @property {boolean} isRemote True when the row is projected from a remote worker backend.
+ * @property {string|null} remoteHostLabel Short host tag for remote rows (explicit label or workerId).
  * @property {boolean} remoteOrigin True when a local host-unified view was created remotely.
  * @property {boolean} unread
  * @property {boolean} reviewReady
@@ -119,6 +121,19 @@ export function stateColor(state) {
 }
 
 /**
+ * Short display label for a remote row's host (prefers explicit hostLabel, then workerId).
+ * @param {Row["meta"]["remote"]|null|undefined} remote
+ * @returns {string|null}
+ */
+export function formatRemoteHostLabel(remote) {
+	if (!remote || typeof remote !== "object") return null;
+	const preferred = typeof remote.hostLabel === "string" ? remote.hostLabel.trim() : "";
+	if (preferred) return preferred;
+	const workerId = typeof remote.workerId === "string" ? remote.workerId.trim() : "";
+	return workerId || "remote";
+}
+
+/**
  * @param {Row} row
  * @param {number} now
  * @returns {RowView}
@@ -128,10 +143,14 @@ export function rowView(row, now) {
 	const summary = oneLine(normalizeGenericStatusText(state, row.state?.summary));
 	const lastActivityAt = row.state?.lastActivityAt ?? row.meta.updatedAt ?? row.meta.createdAt;
 	const worktree = row.meta.worktreeMode === "worktree";
+	const isRemote = Boolean(row.meta.remote);
+	const remoteHostLabel = formatRemoteHostLabel(row.meta.remote);
 	const folderPath = row.meta.repoCwd || row.meta.cwd;
 	const folderName = baseName(folderPath) + (worktree ? "⌥" : "");
-	const folderKey = normalizeFolderKey(folderPath);
-	const place = folderName;
+	const folderKey = isRemote
+		? `remote:${row.meta.remote?.workerId || "remote"}:${normalizeFolderKey(folderPath)}`
+		: normalizeFolderKey(folderPath);
+	const place = isRemote && remoteHostLabel ? `${folderName} [${remoteHostLabel}]` : folderName;
 	const lastVisitedAt = row.state?.lastVisitedAt ?? null;
 	const lastAgentActivityAt = row.state?.lastAgentActivityAt ?? null;
 	const refs = codeRefsBadge(row.codeRefs);
@@ -166,6 +185,8 @@ export function rowView(row, now) {
 		needsInput: state === "needs_input",
 		hasError: state === "failed",
 		worktree,
+		isRemote,
+		remoteHostLabel,
 		remoteOrigin: row.meta.origin?.kind === "remote",
 		unread: lastAgentActivityAt !== null && (lastVisitedAt === null || lastAgentActivityAt > lastVisitedAt),
 		reviewReady: Boolean(row.state?.review?.ready),
@@ -234,7 +255,7 @@ export function groupRows(rows, now) {
  * a single folder renders as a flat list (no redundant folder header).
  * @param {Row[]} rows
  * @param {number} now
- * @returns {Array<{ state: SemanticState, label: string, rowCount: number, showFolders: boolean, folders: Array<{ key: string, name: string, path: string, rows: RowView[], createdAt: number, pinned: boolean }> }>}
+ * @returns {Array<{ state: SemanticState, label: string, rowCount: number, showFolders: boolean, folders: Array<{ key: string, name: string, path: string, isRemote: boolean, remoteHostLabel: string|null, rows: RowView[], createdAt: number, pinned: boolean }> }>}
  */
 export function groupRowsByFolder(rows, now) {
 	const views = rows.map((r) => rowView(r, now));
@@ -247,7 +268,7 @@ export function groupRowsByFolder(rows, now) {
 			const key = view.folderKey;
 			const existing = byFolder.get(key);
 			if (existing) existing.rows.push(view);
-			else byFolder.set(key, { key, name: view.folderName, path: view.folderPath, rows: [view], createdAt: view.createdAt, pinned: view.pinned });
+			else byFolder.set(key, { key, name: view.folderName, path: view.folderPath, isRemote: view.isRemote, remoteHostLabel: view.remoteHostLabel, rows: [view], createdAt: view.createdAt, pinned: view.pinned });
 		}
 		const folders = [...byFolder.values()].map((folder) => {
 			folder.rows = sortRowViews(folder.rows);
@@ -328,9 +349,10 @@ function normalizeFolderKey(path) {
 /**
  * Parse a filter query into a state filter + free-text terms.
  * Supports `s:<state>` (state prefix), `pr:<number>` (exact PR reference),
+ * `remote:true|false` / `local:true|false` (source filter),
  * and bare words (AND substring match).
  * @param {string} query
- * @returns {{ states: SemanticState[], terms: string[], prNumber: number|null, reviewReady: boolean, diagStalled: boolean, evidenceError: boolean, queued: boolean, steering: string|null }}
+ * @returns {{ states: SemanticState[], terms: string[], prNumber: number|null, reviewReady: boolean, diagStalled: boolean, evidenceError: boolean, queued: boolean, steering: string|null, remote: boolean|null, sourceConflict: boolean }}
  */
 export function parseFilter(query) {
 	/** @type {Set<SemanticState>} */
@@ -343,6 +365,8 @@ export function parseFilter(query) {
 	let evidenceError = false;
 	let queued = false;
 	let steering = null;
+	let requireRemote = false;
+	let requireLocal = false;
 	for (const tok of String(query || "").trim().split(/\s+/).filter(Boolean)) {
 		const m = /^s:(.+)$/i.exec(tok);
 		if (m) {
@@ -363,11 +387,17 @@ export function parseFilter(query) {
 			queued = true;
 		} else if (/^steer:/i.test(tok)) {
 			steering = normalizeStateToken(tok.replace(/^steer:/i, ""));
+		} else if (/^remote:(true|yes|1)$/i.test(tok) || /^local:(false|no|0)$/i.test(tok)) {
+			requireRemote = true;
+		} else if (/^remote:(false|no|0)$/i.test(tok) || /^local:(true|yes|1)$/i.test(tok)) {
+			requireLocal = true;
 		} else {
 			terms.push(tok.toLowerCase());
 		}
 	}
-	return { states: [...states], terms, prNumber, reviewReady, diagStalled, evidenceError, queued, steering };
+	const sourceConflict = requireRemote && requireLocal;
+	const remote = sourceConflict ? null : (requireRemote ? true : (requireLocal ? false : null));
+	return { states: [...states], terms, prNumber, reviewReady, diagStalled, evidenceError, queued, steering, remote, sourceConflict };
 }
 
 /** @param {string} value */
@@ -383,7 +413,7 @@ function matchesStateToken(alias, want) {
 
 /** @param {string} query @returns {boolean} whether the text is a filter expression. */
 export function isFilterQuery(query) {
-	return /(^|\s)(s:|pr:|review:|diag:|evidence:|queued:|steer:)/i.test(query || "");
+	return /(^|\s)(s:|pr:|review:|diag:|evidence:|queued:|steer:|remote:|local:)/i.test(query || "");
 }
 
 /**
@@ -393,10 +423,13 @@ export function isFilterQuery(query) {
  * @returns {Row[]}
  */
 export function filterRows(rows, query) {
-	const { states, terms, prNumber, reviewReady, diagStalled, evidenceError, queued, steering } = parseFilter(query);
-	if (states.length === 0 && terms.length === 0 && prNumber === null && !reviewReady && !diagStalled && !evidenceError && !queued && !steering) return rows;
+	const { states, terms, prNumber, reviewReady, diagStalled, evidenceError, queued, steering, remote, sourceConflict } = parseFilter(query);
+	if (sourceConflict) return [];
+	if (states.length === 0 && terms.length === 0 && prNumber === null && !reviewReady && !diagStalled && !evidenceError && !queued && !steering && remote === null) return rows;
 	return rows.filter((row) => {
 		if (states.length > 0 && !states.includes(rowState(row))) return false;
+		if (remote === true && !row.meta.remote) return false;
+		if (remote === false && row.meta.remote) return false;
 		const prRefs = [row.codeRefs?.pr, ...(row.codeRefs?.allRefs ?? [])];
 		if (prNumber !== null && !prRefs.some((ref) => ref?.kind === "pr" && ref.number === prNumber)) return false;
 		if (reviewReady && !row.state?.review?.ready) return false;
@@ -412,7 +445,15 @@ export function filterRows(rows, query) {
 			.filter((ref) => ref?.kind === "pr" && Number.isSafeInteger(ref.number))
 			.map((ref) => `PR #${ref.number} !${ref.number}`)
 			.join(" ");
-		const hay = [row.meta.name, row.state?.summary ?? "", row.meta.repoCwd, row.meta.cwd, prText]
+		const hay = [
+			row.meta.name,
+			row.state?.summary ?? "",
+			row.meta.repoCwd,
+			row.meta.cwd,
+			row.meta.remote?.hostLabel ?? "",
+			row.meta.remote?.workerId ?? "",
+			prText,
+		]
 			.join(" ")
 			.toLowerCase();
 		return terms.every((t) => hay.includes(t));

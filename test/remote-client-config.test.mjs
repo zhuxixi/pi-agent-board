@@ -74,3 +74,46 @@ test("remote client config accepts protected credential paths and rejects missin
 	assert.equal(configured.error, null);
 	return configured.backend.close();
 });
+
+test("Issue #343: AGENT_BOARD_REMOTE_LABEL propagates hostLabel to remote rows and attachTarget without altering workerId", async (t) => {
+	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
+	const root = mkdtempSync(join(tmpdir(), "remote-label-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	for (const [name, value] of Object.entries({ ca: tls.ca, cert: operator.cert, key: operator.key })) {
+		writeFileSync(join(root, name), value, { mode: 0o600 });
+	}
+	const server = createServer({ ...tls, requestCert: true, rejectUnauthorized: true }, (req, res) => {
+		if (req.url === "/v1/workspaces") {
+			res.end(JSON.stringify({ generation: "g1", workerId: "7700K5G-MODULTRA", mode: "host-unified", workspaces: [{ workspaceId: "ws" }] }));
+			return;
+		}
+		if (req.url === "/v1/sessions") {
+			res.end(JSON.stringify({ sessions: [{ sessionId: "s1", workspaceId: "ws", name: "S1", state: "current" }] }));
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	server.listen(0, "127.0.0.1");
+	t.after(() => new Promise((resolve) => server.close(resolve)));
+	await once(server, "listening");
+	const { backend, error } = createConfiguredRemoteBackend({
+		env: {
+			AGENT_BOARD_REMOTE_URL: `https://127.0.0.1:${server.address().port}`,
+			AGENT_BOARD_REMOTE_CA_FILE: join(root, "ca"),
+			AGENT_BOARD_REMOTE_CERT_FILE: join(root, "cert"),
+			AGENT_BOARD_REMOTE_KEY_FILE: join(root, "key"),
+			AGENT_BOARD_REMOTE_LABEL: "7700K",
+		},
+		root,
+	});
+	assert.equal(error, null);
+	t.after(() => backend.close());
+	await backend.refresh();
+	const row = backend.rows().find((r) => r.meta.id === "s1");
+	assert.equal(row.meta.remote.workerId, "7700K5G-MODULTRA");
+	assert.equal(row.meta.remote.hostLabel, "7700K");
+	const target = await backend.attachTarget("s1");
+	assert.equal(target.workerId, "7700K5G-MODULTRA");
+	assert.equal(target.hostLabel, "7700K");
+});

@@ -357,6 +357,11 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.equal(result.localDispatchesAfterExplicitOptIn, 1);
 	assert.equal(result.explicitLocalDispatchCwd, result.expectedAltCwd);
 	assert.ok(result.remoteOriginRowLine.includes("⌥") && result.remoteOriginRowLine.includes("↗"), `expected both ⌥ and ↗ on remote-origin worktree row, got: ${result.remoteOriginRowLine}`);
+	assert.ok(result.remoteRowLine.includes("⇄") && !result.remoteRowLine.includes("↗"), `expected remote client badge ⇄ without ↗, got: ${result.remoteRowLine}`);
+	assert.ok(result.remoteFolderHeaderLine.includes("▾ ws") && result.remoteFolderHeaderLine.includes("[7700K]"), `expected remote folder header with [7700K], got: ${result.remoteFolderHeaderLine}`);
+	assert.deepEqual(result.remotePrewarmCallsAfterHover, ["sess-cold"], "hover prewarm calls remoteBackend.prewarmHost once for cold idle row and skips busy rows");
+	assert.match(result.remoteAttachLoadingFrame, /\[7700K\] remote-cold/, "remote attach header carries host label");
+	assert.match(result.remoteAttachLoadingFrame, /Waking remote host \(7700K\)…/, "remote attach loading screen shows Waking remote host banner");
 	assert.match(result.mixedDoneConfirmPrompt, /1 will be skipped\./, "remote rows are not double-counted in local skipped total");
 	assert.doesNotMatch(result.mixedDoneConfirmPrompt, /2 will be skipped\./);
 	assert.match(result.renderedWithRemoteError, /Remote sync unavailable: executor_unavailable \(HTTP 503\)/);
@@ -537,4 +542,110 @@ test("Issue #342: remote rows populate lastActivityAt/updatedAt and never render
 	assert.equal(rowView(catRow, now).age, "2h");
 
 	assert.equal(rowView(noTsRow, now).age, "—");
+	assert.equal(noTsRow.meta.createdAt, undefined, "missing createdAt stays unset instead of falling back to updatedAt");
+});
+
+test("Issue #343: attachTarget skips GET /v1/sessions/:id when cached, prewarmHost calls POST /prewarm in host-unified, and heartbeat respects active lastError", async (t) => {
+	const requests = [];
+	let failSessions = false;
+	let prewarmStatus = 202;
+	let streamRes = null;
+	const f = await fakeRemote(t, (req, res) => {
+		requests.push(`${req.method} ${req.url}`);
+		if (req.url === "/v1/workspaces") {
+			return json(res, { workerId: "7700K5G", generation: "g1", mode: "host-unified", workspaces: [{ workspaceId: "ws" }] });
+		}
+		if (req.url === "/v1/sessions") {
+			if (failSessions) {
+				res.writeHead(503, { "content-type": "application/json" });
+				res.end(JSON.stringify({ code: "executor_unavailable" }));
+				return;
+			}
+			return json(res, {
+				sessions: [
+					{ sessionId: "cold-1", workspaceId: "ws", name: "Cold 1", state: "current", updatedAt: 1000 },
+					{ sessionId: "live-1", workspaceId: "ws", name: "Live 1", state: "current", updatedAt: 2000 },
+				],
+			});
+		}
+		if (req.url === "/v1/sessions/uncached-1") {
+			return json(res, { session: { sessionId: "uncached-1", workspaceId: "ws-fallback" } });
+		}
+		if (req.url === "/v1/sessions/cold-1/prewarm" && req.method === "POST") {
+			req.resume();
+			req.on("end", () => {
+				if (prewarmStatus === 404) {
+					res.writeHead(404, { "content-type": "application/json" });
+					res.end(JSON.stringify({ code: "unknown_route" }));
+					return;
+				}
+				res.writeHead(202, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, state: "prewarming" }));
+			});
+			return;
+		}
+		if (req.url.startsWith("/v1/sessions/cold-1/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			streamRes = res;
+			res.write('event: snapshot\ndata: {"cursor":"c1","snapshot":{"sessionId":"cold-1","workspaceId":"ws","state":"idle","hostAlive":false,"hostActive":false,"updatedAt":1000}}\n\n');
+			return;
+		}
+		if (req.url.startsWith("/v1/sessions/live-1/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write('event: snapshot\ndata: {"cursor":"c2","snapshot":{"sessionId":"live-1","workspaceId":"ws","state":"idle","hostAlive":true,"hostActive":true,"updatedAt":2000}}\n\n');
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	}, { remoteLabel: "7700K" });
+
+	await f.backend.refresh();
+	await waitFor(() => readCache(f.cacheDir)["cold-1"]?.cursor === "c1" && readCache(f.cacheDir)["live-1"]?.cursor === "c2");
+
+	// 1. Cached session skips GET /v1/sessions/cold-1 on attachTarget().
+	const cachedTarget = await f.backend.attachTarget("cold-1");
+	assert.equal(cachedTarget.workerId, "7700K5G");
+	assert.equal(cachedTarget.workspaceId, "ws");
+	assert.equal(cachedTarget.generation, "g1");
+	assert.equal(cachedTarget.hostLabel, "7700K");
+	assert.equal(requests.includes("GET /v1/sessions/cold-1"), false, "cached attachTarget must not perform redundant GET");
+
+	// 2. Uncached session falls back to GET /v1/sessions/uncached-1 cleanly.
+	const uncachedTarget = await f.backend.attachTarget("uncached-1");
+	assert.equal(uncachedTarget.workspaceId, "ws-fallback");
+	assert.equal(requests.includes("GET /v1/sessions/uncached-1"), true);
+
+	// 3. Row without createdAt does not synthesize createdAt from updatedAt (PR #344 advisory #2).
+	const coldRow = f.backend.rows().find((r) => r.meta.id === "cold-1");
+	assert.equal(coldRow.meta.createdAt, undefined);
+	assert.equal(coldRow.meta.updatedAt, 1000);
+
+	// 4. prewarmHost calls POST /v1/sessions/cold-1/prewarm for cold idle row, and skips HTTP for already-alive row.
+	const prewarmCold = await f.backend.prewarmHost("cold-1");
+	assert.deepEqual(prewarmCold, { ok: true, state: "prewarming" });
+	assert.equal(requests.filter((r) => r === "POST /v1/sessions/cold-1/prewarm").length, 1);
+	const prewarmLive = await f.backend.prewarmHost("live-1");
+	assert.deepEqual(prewarmLive, { ok: true, state: "alive" });
+	assert.equal(requests.some((r) => r.includes("live-1/prewarm")), false);
+
+	// 5. Older server returning 404 disables further prewarm HTTP requests without setting lastError.
+	prewarmStatus = 404;
+	assert.deepEqual(await f.backend.prewarmHost("cold-1"), { ok: false });
+	assert.equal(f.backend.lastError(), null);
+	assert.deepEqual(await f.backend.prewarmHost("cold-1"), { ok: false, skipped: true });
+	assert.equal(requests.filter((r) => r === "POST /v1/sessions/cold-1/prewarm").length, 2);
+
+	// 6. While lastError is active from a failed /v1/sessions refresh, periodic heartbeat does not clear stale (PR #344 advisory #1).
+	failSessions = true;
+	await f.backend.refresh();
+	assert.equal(f.backend.lastError()?.code, "executor_unavailable");
+	assert.equal(readCache(f.cacheDir)["cold-1"]?.stale, true);
+	streamRes.write(": heartbeat\n\n");
+	await sleep(30);
+	assert.equal(readCache(f.cacheDir)["cold-1"]?.stale, true, "heartbeat must not clear stale while catalog refresh error is active");
+	failSessions = false;
+	await f.backend.refresh();
+	assert.equal(f.backend.lastError(), null);
+	streamRes.write(": heartbeat\n\n");
+	await waitFor(() => readCache(f.cacheDir)["cold-1"]?.stale === false);
 });

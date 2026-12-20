@@ -41,6 +41,7 @@ export function createExecutorAdapter({
 	const receiptFor = (requestId) => receipts.receiptFor(requestId);
 	let closeAttachChannel = null;
 	const attachChannels = new Map();
+	const prewarmingSessions = new Set();
 	function setAttachCloser(closer) {
 		closeAttachChannel = closer;
 		return () => { if (closeAttachChannel === closer) closeAttachChannel = null; };
@@ -1131,6 +1132,37 @@ export function createExecutorAdapter({
 		return attachChannelHandle(sessionId, target);
 	}
 
+	async function prewarmSession(sessionId) {
+		if (!isHostUnified) return { ok: true, state: "skipped" };
+		if (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+			throw new ApiProblem(400, "invalid_session_id", "invalid_session_id");
+		}
+		const meta = readMeta(root, sessionId);
+		if (!meta || meta.archived || isArchivePending(sessionId)) {
+			return { ok: false, state: "skipped" };
+		}
+		const existing = resolveAttachTargetSync(sessionId);
+		if (existing?.kind === "pty") {
+			return { ok: true, state: "alive" };
+		}
+		const row = loadRow(root, sessionId);
+		if (!row || row.hostActive || row.alive || ["working", "queued", "needs_input"].includes(row.state?.semanticState)) {
+			return { ok: true, state: "skipped" };
+		}
+		if (typeof service?.prewarmHost !== "function") {
+			return { ok: true, state: "skipped" };
+		}
+		if (prewarmingSessions.has(sessionId)) {
+			return { ok: true, state: "prewarming" };
+		}
+		prewarmingSessions.add(sessionId);
+		void Promise.resolve(service.prewarmHost(sessionId))
+			.then(() => { syncHostSessionSnapshot(sessionId, { force: true }); })
+			.catch(() => {})
+			.finally(() => { prewarmingSessions.delete(sessionId); });
+		return { ok: true, state: "prewarming" };
+	}
+
 	return {
 		ensureReservedSession, receiptFor, reconcileReservedViews, prepareOperation, enqueueOperation,
 		prepareArchive, beginArchive, reconcileArchive, archiveEvidence,
@@ -1163,7 +1195,7 @@ export function createExecutorAdapter({
 			return { ...replay, events: replay.events.map((event) => event.payload.queue && !event.payload.projectionVersion
 				? { ...event, payload: projectLegacySnapshot(event.payload) } : event) };
 		},
-		listSessions, readTranscript, resolveAllowedRepo, recoverOperations, observations, openAttachChannel,
+		listSessions, readTranscript, resolveAllowedRepo, prewarmSession, recoverOperations, observations, openAttachChannel,
 		hostedObservations: (sessionId) => readQueue(sessionId).observations ?? executorStore.listHostedObservations(generation, sessionId),
 		resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};

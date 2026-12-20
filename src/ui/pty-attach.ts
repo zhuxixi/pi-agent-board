@@ -123,6 +123,8 @@ export interface PtyAttachOptions {
 	title: string;
 	/** Persisted winning PR/MR reference shown beside the session name. */
 	prLabel?: string;
+	/** Short host label when attaching to a remote session (shown in header & wake banner). */
+	remoteHostLabel?: string;
 	/** Issue #161: receives settle-scheme diagnostic patches. Default: no-op. */
 	onDiagnostic?: (event: AttachSettleDiagnosticPatch | AttachRecoveryDiagnosticPatch | AttachWaitExpiredDiagnosticPatch | AttachGeometryDiagnosticPatch) => void;
 	/** Issue #284: injectable clock for attach-lifecycle deadlines. The default
@@ -958,7 +960,9 @@ export class PtyAttachComponent implements Component {
 		} else {
 			body = this.renderLoading(bodyHeight, width);
 		}
-		const headerTitle = this.opts.prLabel ? `${this.opts.title} · ${this.opts.prLabel}` : this.opts.title;
+		const hostLabel = this.opts.remoteHostLabel?.trim() || "";
+		const baseTitle = hostLabel ? `[${hostLabel}] ${this.opts.title}` : this.opts.title;
+		const headerTitle = this.opts.prLabel ? `${baseTitle} · ${this.opts.prLabel}` : baseTitle;
 		const status = this.hydrateOverflowStatus() ?? this.status;
 		const header = this.confirmArmed
 			? this.theme.fg("accent", this.theme.bold(` Delete "${truncateToWidth(this.opts.title, 24, "")}"? `)) +
@@ -986,10 +990,17 @@ export class PtyAttachComponent implements Component {
 	}
 
 	private loadingDetail(elapsedSeconds: number): string {
+		const hostLabel = this.opts.remoteHostLabel?.trim() || "";
 		if (this.status === "attached") return "Attached · waiting for the session to render…";
 		if (this.status.startsWith("error") || this.status === "host exited" || this.status === "host not reachable") return this.status;
-		if (this.status === "disconnected") return `Reconnecting to the session host… ${elapsedSeconds}s`;
-		return `Starting the session host… ${elapsedSeconds}s`;
+		if (this.status === "disconnected") {
+			return hostLabel
+				? `Reconnecting to remote host (${hostLabel})… ${elapsedSeconds}s`
+				: `Reconnecting to the session host… ${elapsedSeconds}s`;
+		}
+		return hostLabel
+			? `Waking remote host (${hostLabel})… ${elapsedSeconds}s`
+			: `Starting the session host… ${elapsedSeconds}s`;
 	}
 
 	/** Issue #316: whether recovery is beyond the single automatic retry. A capped

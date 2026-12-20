@@ -18,7 +18,10 @@ export function createConfiguredRemoteBackend({ env = process.env, root = proces
 		statSync(caPath);
 		const ca = readFileSync(caPath);
 		const certificate = { cert: readFileSync(certPath), key: readFileSync(keyPath) };
-		const backend = createRemoteBackend({ baseUrl, certificate, ca, cacheDir: env.AGENT_BOARD_REMOTE_CACHE_DIR || cacheDir || join(root, "remote-client"), workerIdFallback: env.AGENT_BOARD_REMOTE_WORKER_ID || null });
+		const remoteLabel = typeof env.AGENT_BOARD_REMOTE_LABEL === "string" && env.AGENT_BOARD_REMOTE_LABEL.trim()
+			? env.AGENT_BOARD_REMOTE_LABEL.trim()
+			: null;
+		const backend = createRemoteBackend({ baseUrl, certificate, ca, cacheDir: env.AGENT_BOARD_REMOTE_CACHE_DIR || cacheDir || join(root, "remote-client"), workerIdFallback: env.AGENT_BOARD_REMOTE_WORKER_ID || null, remoteLabel });
 		return { backend, error: null };
 	} catch {
 		return { backend: null, error: "Remote mode configuration is invalid or credential files are unreadable; local mode remains available." };

@@ -11,6 +11,19 @@
 #   __HOST_PATH__  - host PATH prefix containing pi and toolchain binaries
 #                    (e.g. /home/alice/.local/bin:/home/alice/.nvm/versions/node/v24.22.1/bin)
 
+# Optional host environment overrides (recommended via a persistent drop-in so
+# future unit upgrades do not overwrite workstation-specific settings):
+#   /etc/systemd/system/pi-agent-board-remote-executor.service.d/10-host-env.conf
+#
+#   [Service]
+#   Environment=FFF_ENABLE_HOME_SCAN=0
+#   Environment=AGENT_BOARD_WARM_HOST_TTL_MS=2700000
+#   Environment=AGENT_BOARD_MAX_WARM_HOSTS=50
+#   # Store LLM provider keys in ~/.pi/agent/auth.json (0600) so systemd-launched
+#   # Pi sessions match interactive shells. For extension-only keys normally set
+#   # in ~/.zshrc or ~/.bashrc, load them from a 0600 file owned by __HOST_USER__:
+#   EnvironmentFile=-__HOST_HOME__/.config/pi-agent-board-remote/executor-keys.env
+
 [Unit]
 Description=Pi Agent Board remote PTY executor (host-unified)
 Requires=pi-agent-board-remote-executor.socket

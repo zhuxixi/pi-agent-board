@@ -138,6 +138,17 @@ export function createRemoteApi({
 			case "stop":
 			case "archive":
 				return await mutateSession(context, res);
+			case "prewarm": {
+				const session = await findAuthorizedSession(context, false);
+				if (typeof executor.prewarmSession !== "function") {
+					return sendJson(res, 200, { ok: true, state: "skipped" });
+				}
+				const result = await executor.prewarmSession(session.sessionId);
+				return sendJson(res, 202, {
+					ok: result?.ok !== false,
+					state: typeof result?.state === "string" ? result.state : "prewarming",
+				});
+			}
 			case "get_operation":
 				return operation(context, res);
 			case "attach":
