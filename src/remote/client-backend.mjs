@@ -71,8 +71,12 @@ export function createRemoteBackend({
 	function save() {
 		if (closed) return;
 		pruneMutations();
-		writeFileSync(snapshotPath, JSON.stringify(snapshots), { mode: 0o600 });
-		writeFileSync(mutationPath, JSON.stringify(mutations), { mode: 0o600 });
+		try {
+			writeFileSync(snapshotPath, JSON.stringify(snapshots), { mode: 0o600 });
+			writeFileSync(mutationPath, JSON.stringify(mutations), { mode: 0o600 });
+		} catch {
+			/* best-effort local cache persistence; never crash the extension host */
+		}
 	}
 	function request(method, path, body, headers = {}) {
 		return new Promise((resolve, reject) => {
@@ -369,7 +373,7 @@ export function createRemoteBackend({
 		attachTarget: async (id) => {
 			const entry = snapshots[id];
 			const cachedWorkspaceId = entry?.snapshot?.workspaceId ?? entry?.catalog?.workspaceId ?? null;
-			if (workerId && generation && cachedWorkspaceId && !isArchived(entry)) {
+			if (connected && workerId && generation && cachedWorkspaceId && !entry?.stale && !isArchived(entry)) {
 				return {
 					url: new URL(`/v1/sessions/${encodeURIComponent(id)}/attach`, url).toString(),
 					workerId,

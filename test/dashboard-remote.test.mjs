@@ -571,6 +571,9 @@ test("Issue #343: attachTarget skips GET /v1/sessions/:id when cached, prewarmHo
 		if (req.url === "/v1/sessions/uncached-1") {
 			return json(res, { session: { sessionId: "uncached-1", workspaceId: "ws-fallback" } });
 		}
+		if (req.url === "/v1/sessions/cold-1") {
+			return json(res, { session: { sessionId: "cold-1", workspaceId: "ws" } });
+		}
 		if (req.url === "/v1/sessions/cold-1/prewarm" && req.method === "POST") {
 			req.resume();
 			req.on("end", () => {
@@ -635,11 +638,14 @@ test("Issue #343: attachTarget skips GET /v1/sessions/:id when cached, prewarmHo
 	assert.deepEqual(await f.backend.prewarmHost("cold-1"), { ok: false, skipped: true });
 	assert.equal(requests.filter((r) => r === "POST /v1/sessions/cold-1/prewarm").length, 2);
 
-	// 6. While lastError is active from a failed /v1/sessions refresh, periodic heartbeat does not clear stale (PR #344 advisory #1).
+	// 6. While lastError is active from a failed /v1/sessions refresh, periodic heartbeat does not clear stale (PR #344 advisory #1),
+	// and stale sessions bypass the attachTarget cache fast path so server-side auth/archive errors surface cleanly.
 	failSessions = true;
 	await f.backend.refresh();
 	assert.equal(f.backend.lastError()?.code, "executor_unavailable");
 	assert.equal(readCache(f.cacheDir)["cold-1"]?.stale, true);
+	await f.backend.attachTarget("cold-1");
+	assert.equal(requests.includes("GET /v1/sessions/cold-1"), true, "stale cached session falls back to GET /v1/sessions/:id");
 	streamRes.write(": heartbeat\n\n");
 	await sleep(30);
 	assert.equal(readCache(f.cacheDir)["cold-1"]?.stale, true, "heartbeat must not clear stale while catalog refresh error is active");

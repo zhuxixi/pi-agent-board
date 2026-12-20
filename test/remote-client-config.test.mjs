@@ -78,7 +78,6 @@ test("remote client config accepts protected credential paths and rejects missin
 test("Issue #343: AGENT_BOARD_REMOTE_LABEL propagates hostLabel to remote rows and attachTarget without altering workerId", async (t) => {
 	const { tls, clients: { operator } } = remoteTlsCertificates(t, ["operator"]);
 	const root = mkdtempSync(join(tmpdir(), "remote-label-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
 	for (const [name, value] of Object.entries({ ca: tls.ca, cert: operator.cert, key: operator.key })) {
 		writeFileSync(join(root, name), value, { mode: 0o600 });
 	}
@@ -91,11 +90,15 @@ test("Issue #343: AGENT_BOARD_REMOTE_LABEL propagates hostLabel to remote rows a
 			res.end(JSON.stringify({ sessions: [{ sessionId: "s1", workspaceId: "ws", name: "S1", state: "current" }] }));
 			return;
 		}
+		if (req.url.startsWith("/v1/sessions/s1/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write('event: snapshot\ndata: {"cursor":"c1","snapshot":{"sessionId":"s1","workspaceId":"ws","state":"idle"}}\n\n');
+			return;
+		}
 		res.writeHead(404);
 		res.end();
 	});
 	server.listen(0, "127.0.0.1");
-	t.after(() => new Promise((resolve) => server.close(resolve)));
 	await once(server, "listening");
 	const { backend, error } = createConfiguredRemoteBackend({
 		env: {
@@ -107,8 +110,12 @@ test("Issue #343: AGENT_BOARD_REMOTE_LABEL propagates hostLabel to remote rows a
 		},
 		root,
 	});
+	t.after(async () => {
+		await backend?.close();
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(root, { recursive: true, force: true });
+	});
 	assert.equal(error, null);
-	t.after(() => backend.close());
 	await backend.refresh();
 	const row = backend.rows().find((r) => r.meta.id === "s1");
 	assert.equal(row.meta.remote.workerId, "7700K5G-MODULTRA");
