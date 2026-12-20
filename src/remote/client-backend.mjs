@@ -196,9 +196,10 @@ export function createRemoteBackend({
 	function ensureStream(id) {
 		if (streams.has(id)) return;
 		const entry = snapshots[id];
+		const resumeCursor = entry?.cursor ?? null;
 		let path = `/v1/sessions/${encodeURIComponent(id)}/events`;
-		if (entry?.cursor) path += `?after=${encodeURIComponent(entry.cursor)}`;
-		const req = https.get(new URL(path, url), { agent, headers: entry?.cursor ? { "Last-Event-ID": entry.cursor } : {} });
+		if (resumeCursor) path += `?after=${encodeURIComponent(resumeCursor)}`;
+		const req = https.get(new URL(path, url), { agent, headers: resumeCursor ? { "Last-Event-ID": resumeCursor } : {} });
 		const stream = { req, response: null, buffer: "", closed: false, retryTimer: null, idleTimer: null, lost: false };
 		streams.set(id, stream);
 		const lost = () => {
@@ -232,8 +233,20 @@ export function createRemoteBackend({
 				stream.buffer += chunk;
 				for (let end; (end = stream.buffer.indexOf("\n\n")) >= 0;) {
 					const frame = stream.buffer.slice(0, end); stream.buffer = stream.buffer.slice(end + 2);
-					const event = frame.split("\n").find((line) => line.startsWith("event: "))?.slice(7);
-					const dataLine = frame.split("\n").find((line) => line.startsWith("data: "))?.slice(6);
+					const lines = frame.split("\n").map((line) => line.replace(/\r$/, ""));
+					if (lines.length > 0 && lines.every((line) => line.startsWith(":"))) {
+						// A comment frame (e.g. `: heartbeat`) on a resumed stream confirms the
+						// server verified `after=<cursor>` with no newer events; recover stale
+						// without advancing cursor.
+						if (snapshots[id]?.stale && snapshots[id]?.cursor) {
+							snapshots[id].stale = false;
+							if (!lastError) connected = true;
+							save();
+						}
+						continue;
+					}
+					const event = lines.find((line) => line.startsWith("event: "))?.slice(7);
+					const dataLine = lines.find((line) => line.startsWith("data: "))?.slice(6);
 					if (!dataLine || !["snapshot", "session_updated"].includes(event)) continue;
 					try {
 						const data = JSON.parse(dataLine);
@@ -246,7 +259,7 @@ export function createRemoteBackend({
 							closeStream(id);
 							if (workerMode === "host-unified") delete snapshots[id];
 						}
-						connected = true;
+						if (!lastError) connected = true;
 						save();
 					} catch {}
 				}
@@ -410,6 +423,14 @@ function toRow(entry, workerId, id) {
 	const workspaceId = catalog?.workspaceId ?? snapshot.workspaceId;
 	const repoCwd = snapshot.repoDisplayLabel ?? catalog?.repoDisplayLabel ?? workspaceId ?? "";
 	const worktreeMode = (snapshot.worktreeMode ?? catalog?.worktreeMode) === "worktree" ? "worktree" : undefined;
+	const updatedAt = finiteTimestamp(snapshot.updatedAt)
+		?? finiteTimestamp(state.lastActivityAt)
+		?? finiteTimestamp(state.updatedAt)
+		?? finiteTimestamp(catalog?.updatedAt)
+		?? finiteTimestamp(catalog?.createdAt);
+	const createdAt = finiteTimestamp(snapshot.createdAt)
+		?? finiteTimestamp(catalog?.createdAt)
+		?? updatedAt;
 	return {
 		meta: {
 			id,
@@ -419,12 +440,15 @@ function toRow(entry, workerId, id) {
 			sessionFile: "",
 			repoCwd,
 			...(worktreeMode ? { worktreeMode } : {}),
+			...(updatedAt !== null ? { updatedAt } : {}),
+			...(createdAt !== null ? { createdAt } : {}),
 		},
 		state: { ...state, semanticState, summary: (archived ? ["Archived", latestAssistantPreview].filter(Boolean).join(" · ")
 			: queue.interrupted ? "Interrupted" : latestAssistantPreview ?? state.summary ?? semanticState) ?? "", toolActivity, queue,
 			followUps: { ...state.followUps, queuedCount, lastQueuedPreview: queue.lastQueuedPreview ?? queued.at(-1)?.payload?.prompt?.slice(0, 120) ?? null },
 			queuedFollowUpCount: queuedCount, currentRunId, hostInstanceId: active?.hostInstanceId ?? queue.hostInstanceId ?? null,
-			lastAgentActivityAt: snapshot.updatedAt ?? state.lastAgentActivityAt ?? null },
+			lastActivityAt: updatedAt ?? finiteTimestamp(state.lastActivityAt),
+			lastAgentActivityAt: updatedAt ?? finiteTimestamp(state.lastAgentActivityAt) },
 		alive: !archived && (Object.hasOwn(snapshot, "activeRun") ? Boolean(active && snapshot.hostAlive)
 			: snapshot.alive ?? Boolean(active || ["running", "active", "working"].includes(rawState))),
 		hostAlive: !archived && snapshot.hostAlive === true,
@@ -436,4 +460,8 @@ function toRow(entry, workerId, id) {
 		toolActivity,
 	};
 }
+function finiteTimestamp(value) {
+	return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 function readJson(path, fallback) { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return fallback; } }

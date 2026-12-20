@@ -104,6 +104,11 @@ test("relativeTime buckets", () => {
 	assert.equal(relativeTime(now - 120_000, now), "2m");
 	assert.equal(relativeTime(now - 3 * 3600_000, now), "3h");
 	assert.equal(relativeTime(now - 2 * 86400_000, now), "2d");
+	assert.equal(relativeTime(undefined, now), "—");
+	assert.equal(relativeTime(null, now), "—");
+	assert.equal(relativeTime(Number.NaN, now), "—");
+	assert.equal(relativeTime(Number.POSITIVE_INFINITY, now), "—");
+	assert.equal(relativeTime(now - 5_000, Number.NaN), "—");
 });
 
 test("toolResultText extracts text blocks from AgentToolResult", () => {

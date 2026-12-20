@@ -711,6 +711,8 @@ export function createExecutorAdapter({
 					repoDisplayLabel: snapshot?.repoDisplayLabel,
 					origin: snapshot?.origin,
 					worktreeMode: snapshot?.worktreeMode,
+					updatedAt: snapshot?.updatedAt ?? (Number.isFinite(meta.updatedAt) ? meta.updatedAt : (Number.isFinite(meta.createdAt) ? meta.createdAt : null)),
+					createdAt: Number.isFinite(meta.createdAt) ? meta.createdAt : null,
 				}];
 			});
 		}
@@ -729,6 +731,8 @@ export function createExecutorAdapter({
 				sessionFile: meta.sessionFile,
 				hostInstanceId: snapshot?.queue?.hostInstanceId,
 				latestAssistantPreview: snapshot?.latestAssistantPreview ?? null,
+				updatedAt: snapshot?.updatedAt ?? (Number.isFinite(meta.updatedAt) ? meta.updatedAt : (Number.isFinite(meta.createdAt) ? meta.createdAt : null)),
+				createdAt: Number.isFinite(meta.createdAt) ? meta.createdAt : null,
 			}];
 		});
 	}

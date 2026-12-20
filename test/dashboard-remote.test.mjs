@@ -123,7 +123,7 @@ test("dashboard uses real backend transitions for SSE, unresolved notices, ident
 test("operation receipts preserve queued and non-success outcomes",async t=>{let ix=0;const states=["queued","needs_answer","recovery_required","outcome_unknown"];const f=await fakeRemote(t,(req,res)=>{if(req.url==="/v1/workspaces")return json(res,{workerId:"w",generation:"g1",workspaces:[]});if(req.method==="POST"){let body="";req.on("data",c=>body+=c);req.on("end",()=>json(res,{requestId:req.headers["idempotency-key"],state:states[ix++]}));return;}res.writeHead(404);res.end();});await f.backend.refresh();for(const [index,state] of states.entries()){const result=await f.backend.reply("s1","p");if(state==="queued") assert.equal(result.queued,true); else assert.equal(result.error,state);assert.equal(f.backend.unresolvedOperations().at(-1).notice,state);}await f.backend.close();});
 test("transport unknown and deterministic rejection survive reconnect, operation lookup and generation invalidation",async t=>{let generation="g1",mode="ok",operationLookups=0,postCount=0;const f=await fakeRemote(t,(req,res)=>{if(req.url==="/v1/workspaces")return json(res,{workerId:"w",generation,workspaces:[{workspaceId:"ws"}]});if(req.url==="/v1/sessions?includeArchived=true")return json(res,{sessions:[]});if(req.url.startsWith("/v1/operations/")){operationLookups++;return json(res,{state:"queued",requestId:req.url.split("/").at(-1)});}if(req.method==="POST"){postCount++;if(mode==="transport"){req.socket.destroy();return;}if(mode==="reject"){res.writeHead(409,{"content-type":"application/json"});res.end(JSON.stringify({code:"needs_answer"}));return;}return json(res,{state:"outcome_unknown",requestId:req.headers["idempotency-key"]});}res.writeHead(404);res.end();});await f.backend.refresh();mode="transport";const uncertain=await f.backend.reply("s1","payload one");assert.equal(uncertain.error,"outcome_unknown");assert.doesNotMatch(readFileSync(join(f.cacheDir,"mutations.json"),"utf8"),/payload one/);mode="reject";const rejected=await f.backend.reply("s1","payload two");assert.equal(rejected.error,"needs_answer");assert.doesNotMatch(readFileSync(join(f.cacheDir,"mutations.json"),"utf8"),/payload two/);mode="ok";await f.backend.refresh();assert.ok(operationLookups>=1);assert.ok(f.backend.unresolvedOperations().some(op=>op.notice==="queued"));generation="g2";await f.backend.refresh();assert.ok(f.backend.unresolvedOperations().some(op=>op.notice==="recovery_required"));assert.doesNotMatch(readFileSync(join(f.cacheDir,"mutations.json"),"utf8"),/payload one/);const restored=createRemoteBackend({baseUrl:`https://127.0.0.1:${f.server.address().port}`,certificate:{cert:readFileSync(join(f.cacheDir,"../client.pem")),key:readFileSync(join(f.cacheDir,"../client.key"))},ca:readFileSync(join(f.cacheDir,"../ca.pem")),cacheDir:f.cacheDir});assert.ok(restored.unresolvedOperations().some(op=>op.notice==="recovery_required"));await restored.close();});
 test("multiple confirmed receipts scrub immediately and restart refresh never resends confirmed prompts",async t=>{let posts=[];const f=await fakeRemote(t,(req,res)=>{if(req.url==="/v1/workspaces")return json(res,{workerId:"w",generation:"g1",workspaces:[]});if(req.url.startsWith("/v1/operations/"))return json(res,{state:"observed"});if(req.method==="POST"){let body="";req.on("data",c=>body+=c);req.on("end",()=>{posts.push(JSON.parse(body).prompt);json(res,{state:"observed"});});return;}res.writeHead(404);res.end();});await f.backend.refresh();await f.backend.reply("s","confirmed one");assert.doesNotMatch(readFileSync(join(f.cacheDir,"mutations.json"),"utf8"),/confirmed one/);await f.backend.reply("s","confirmed two");assert.doesNotMatch(readFileSync(join(f.cacheDir,"mutations.json"),"utf8"),/confirmed two/);const before=posts.length;const restored=createRemoteBackend({baseUrl:`https://127.0.0.1:${f.server.address().port}`,certificate:{cert:readFileSync(join(f.cacheDir,"../client.pem")),key:readFileSync(join(f.cacheDir,"../client.key"))},ca:readFileSync(join(f.cacheDir,"../ca.pem")),cacheDir:f.cacheDir});await restored.refresh();assert.equal(posts.length,before);assert.deepEqual(posts,["confirmed one","confirmed two"]);await restored.close();});
-function json(res,value){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify(value));}function readCache(dir){return JSON.parse(readFileSync(join(dir,"sessions.json"),"utf8"));}async function waitFor(fn){for(let i=0;i<200;i++){if(fn())return;await sleep(10);}assert.fail("timed out waiting for remote client state");}
+function json(res,value){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify(value));}function readCache(dir){return JSON.parse(readFileSync(join(dir,"sessions.json"),"utf8"));}async function waitFor(fn,label="remote client state"){for(let i=0;i<200;i++){if(fn())return;await sleep(10);}assert.fail(`timed out waiting for ${typeof label==="function"?label():label}`);}
 
 test("production receipt states reconcile queued and lost acknowledgements", async (t) => {
 	const receipts = new Map();
@@ -360,6 +360,7 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.match(result.mixedDoneConfirmPrompt, /1 will be skipped\./, "remote rows are not double-counted in local skipped total");
 	assert.doesNotMatch(result.mixedDoneConfirmPrompt, /2 will be skipped\./);
 	assert.match(result.renderedWithRemoteError, /Remote sync unavailable: executor_unavailable \(HTTP 503\)/);
+	assert.match(result.renderedWithRemoteErrorWhileConnected, /Remote sync unavailable: executor_unavailable \(HTTP 503\)/);
 	assert.doesNotMatch(result.renderedAfterRemoteRecovery, /Remote sync unavailable:/);
 });
 
@@ -402,4 +403,138 @@ test("Issue #340: host-unified client requests active sessions only, surfaces 50
 	assert.equal(f.backend.isConnected(), true);
 	assert.equal(f.backend.lastError(), null);
 	assert.deepEqual(f.backend.rows().map((r) => r.meta.id), ["active-1"]);
+});
+
+test("Issue #342: idle stale remote session recovers to stale=false on cursor SSE reconnect with heartbeat-only 200", async (t) => {
+	let s1Events = 0;
+	let s1Stream = null;
+	const s1Urls = [];
+	let s2Events = 0;
+	let releaseS1Heartbeat;
+	const s1HeartbeatGate = new Promise((resolve) => { releaseS1Heartbeat = resolve; });
+	const f = await fakeRemote(t, async (req, res) => {
+		if (req.url === "/v1/workspaces") {
+			return json(res, { workerId: "7700k", generation: "g1", mode: "host-unified", workspaces: [{ workspaceId: "ws" }] });
+		}
+		if (req.url === "/v1/sessions") {
+			return json(res, {
+				sessions: [
+					{ sessionId: "s1", workspaceId: "ws", name: "Idle One", state: "current" },
+					{ sessionId: "s2", workspaceId: "ws", name: "No Cursor Yet", state: "current" },
+				],
+			});
+		}
+		if (req.url.startsWith("/v1/sessions/s1/events")) {
+			s1Events++;
+			s1Urls.push(req.url);
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			s1Stream = res;
+			if (s1Events === 1) {
+				res.write('event: snapshot\ndata: {"cursor":"c1","snapshot":{"sessionId":"s1","workspaceId":"ws","state":"idle"}}\n\n');
+			} else {
+				// Idle session reconnect with ?after=c1: hold until test asserts stale=true, then send heartbeat only.
+				await s1HeartbeatGate;
+				res.write(": heartbeat\n\n");
+			}
+			return;
+		}
+		if (req.url.startsWith("/v1/sessions/s2/events")) {
+			s2Events++;
+			if (s2Events === 1) {
+				res.writeHead(503);
+				res.end();
+				return;
+			}
+			// Session with no baseline cursor yet: a stray comment must not clear stale before snapshot arrives.
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(": heartbeat\n\n");
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+
+	await f.backend.refresh();
+	await waitFor(() => readCache(f.cacheDir).s1?.cursor === "c1");
+	await waitFor(() => readCache(f.cacheDir).s2?.stale === true);
+	assert.equal(readCache(f.cacheDir).s1?.stale, false);
+
+	// Drop s1 stream so it becomes stale, then let reconnect resume with ?after=c1 and receive heartbeat only.
+	s1Stream.destroy();
+	await waitFor(() => readCache(f.cacheDir).s1?.stale === true);
+	assert.equal(f.backend.rows().find((r) => r.meta.id === "s1")?.stale, true);
+
+	await waitFor(() => s1Events >= 2);
+	assert.ok(s1Urls.at(-1)?.includes("after=c1"));
+	// Before the heartbeat confirms replay succeeded, stale stays true.
+	await sleep(20);
+	assert.equal(readCache(f.cacheDir).s1?.stale, true);
+
+	releaseS1Heartbeat();
+	await waitFor(() => readCache(f.cacheDir).s1?.stale === false);
+	assert.equal(readCache(f.cacheDir).s1?.cursor, "c1", "heartbeat recovery must not alter cursor");
+	assert.equal(f.backend.rows().find((r) => r.meta.id === "s1")?.stale, false);
+	assert.equal(f.backend.isConnected(), true);
+
+	// Verify s2 (cursor === null) stays stale despite receiving a comment frame without a baseline snapshot.
+	await waitFor(() => s2Events >= 2);
+	await sleep(30);
+	assert.equal(readCache(f.cacheDir).s2?.stale, true);
+});
+
+test("Issue #342: remote rows populate lastActivityAt/updatedAt and never render NaNd age", async (t) => {
+	const now = 1_750_000_000_000;
+	const fiveMinAgo = now - 5 * 60_000;
+	const twoHoursAgo = now - 2 * 3600_000;
+	const f = await fakeRemote(t, (req, res) => {
+		if (req.url === "/v1/workspaces") {
+			return json(res, { workerId: "7700k", generation: "g1", mode: "host-unified", workspaces: [{ workspaceId: "ws" }] });
+		}
+		if (req.url === "/v1/sessions") {
+			return json(res, {
+				sessions: [
+					{ sessionId: "snap-ts", workspaceId: "ws", name: "Snap TS", state: "current", updatedAt: twoHoursAgo, createdAt: twoHoursAgo - 10_000 },
+					{ sessionId: "cat-ts", workspaceId: "ws", name: "Catalog TS", state: "current", updatedAt: twoHoursAgo, createdAt: twoHoursAgo - 10_000 },
+					{ sessionId: "no-ts", workspaceId: "ws", name: "No TS", state: "current" },
+				],
+			});
+		}
+		if (req.url.startsWith("/v1/sessions/snap-ts/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(`event: snapshot\ndata: ${JSON.stringify({ cursor: "c1", snapshot: { sessionId: "snap-ts", workspaceId: "ws", state: "idle", updatedAt: fiveMinAgo } })}\n\n`);
+			return;
+		}
+		if (req.url.startsWith("/v1/sessions/cat-ts/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(`event: snapshot\ndata: ${JSON.stringify({ cursor: "c2", snapshot: { sessionId: "cat-ts", workspaceId: "ws", state: "idle" } })}\n\n`);
+			return;
+		}
+		if (req.url.startsWith("/v1/sessions/no-ts/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(`event: snapshot\ndata: ${JSON.stringify({ cursor: "c3", snapshot: { sessionId: "no-ts", workspaceId: "ws", state: "idle" } })}\n\n`);
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+
+	await f.backend.refresh();
+	await waitFor(() => {
+		const cache = readCache(f.cacheDir);
+		return cache["snap-ts"]?.cursor === "c1" && cache["cat-ts"]?.cursor === "c2" && cache["no-ts"]?.cursor === "c3";
+	});
+	const rows = f.backend.rows();
+	const snapRow = rows.find((r) => r.meta.id === "snap-ts");
+	const catRow = rows.find((r) => r.meta.id === "cat-ts");
+	const noTsRow = rows.find((r) => r.meta.id === "no-ts");
+
+	assert.equal(snapRow.state.lastActivityAt, fiveMinAgo);
+	assert.equal(snapRow.meta.updatedAt, fiveMinAgo);
+	assert.equal(rowView(snapRow, now).age, "5m");
+
+	assert.equal(catRow.state.lastActivityAt, twoHoursAgo);
+	assert.equal(catRow.meta.updatedAt, twoHoursAgo);
+	assert.equal(rowView(catRow, now).age, "2h");
+
+	assert.equal(rowView(noTsRow, now).age, "—");
 });

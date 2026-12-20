@@ -355,6 +355,7 @@ export function createRemoteApi({
 					stream.cursor = initialCursor;
 					stream.baselineSent = true;
 					for (const event of replay.events) if (!writeUpdate(stream, event)) break;
+					if (replay.events.length === 0 && !stream.closed) writeStream(stream, ": heartbeat\n\n");
 				}
 			} else {
 				await freshSnapshot(stream, session);
@@ -490,6 +491,8 @@ function publicSession(session) {
 		...(typeof session.repoDisplayLabel === "string" && session.repoDisplayLabel && { repoDisplayLabel: sanitizeTerminalText(session.repoDisplayLabel) }),
 		...(session.origin !== undefined && { origin: sanitizeForWire(session.origin) }),
 		...(session.worktreeMode !== undefined && { worktreeMode: session.worktreeMode === "worktree" ? "worktree" : "off" }),
+		...(typeof session.updatedAt === "number" && Number.isFinite(session.updatedAt) && { updatedAt: session.updatedAt }),
+		...(typeof session.createdAt === "number" && Number.isFinite(session.createdAt) && { createdAt: session.createdAt }),
 	};
 }
 
