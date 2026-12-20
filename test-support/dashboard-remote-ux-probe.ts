@@ -58,6 +58,8 @@ const service: any = {
 
 let workspacesResponse: Array<{ workspaceId: string; displayName: string }> = [];
 let workspacesDelayMs = 0;
+let remoteConnected = true;
+let remoteLastError: { code: string; status: number | null; message: string } | null = null;
 const remoteBackend: any = {
 	rows: () => [remoteRow],
 	workspaces: async () => {
@@ -68,6 +70,8 @@ const remoteBackend: any = {
 	reply: async () => ({ ok: true }),
 	stop: async () => ({ ok: true }),
 	archive: async () => ({ ok: true }),
+	isConnected: () => remoteConnected,
+	lastError: () => remoteLastError,
 };
 
 const tui: any = { terminal: { rows: 40, cols: 120, columns: 120, write() {} }, requestRender() {} };
@@ -120,6 +124,16 @@ try {
 	dashboard.selectedIds = new Set(["local-idle", "local-done", "remote:worker-a:sess-1"]);
 	dashboard.confirmDoneSelection();
 	const mixedDoneConfirmPrompt = dashboard.pending?.prompt ?? "";
+	dashboard.pending = null;
+	dashboard.mode = "list";
+
+	// 5. Remote sync failure surfaces readable warning line when disconnected, and clears once connected.
+	remoteConnected = false;
+	remoteLastError = { code: "executor_unavailable", status: 503, message: "executor_unavailable (HTTP 503)" };
+	const renderedWithRemoteError = dashboard.render(120).join("\n");
+	remoteConnected = true;
+	remoteLastError = null;
+	const renderedAfterRemoteRecovery = dashboard.render(120).join("\n");
 
 	dashboard.dispose();
 	console.log(JSON.stringify({
@@ -133,6 +147,8 @@ try {
 		expectedAltCwd: altCwd,
 		remoteOriginRowLine,
 		mixedDoneConfirmPrompt,
+		renderedWithRemoteError,
+		renderedAfterRemoteRecovery,
 	}));
 } finally {
 	rmSync(root, { recursive: true, force: true });

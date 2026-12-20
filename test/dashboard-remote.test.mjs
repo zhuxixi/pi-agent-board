@@ -359,4 +359,47 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.ok(result.remoteOriginRowLine.includes("⌥") && result.remoteOriginRowLine.includes("↗"), `expected both ⌥ and ↗ on remote-origin worktree row, got: ${result.remoteOriginRowLine}`);
 	assert.match(result.mixedDoneConfirmPrompt, /1 will be skipped\./, "remote rows are not double-counted in local skipped total");
 	assert.doesNotMatch(result.mixedDoneConfirmPrompt, /2 will be skipped\./);
+	assert.match(result.renderedWithRemoteError, /Remote sync unavailable: executor_unavailable \(HTTP 503\)/);
+	assert.doesNotMatch(result.renderedAfterRemoteRecovery, /Remote sync unavailable:/);
+});
+
+test("Issue #340: host-unified client requests active sessions only, surfaces 503 lastError, and clears it on recovery", async (t) => {
+	const seenSessionUrls = [];
+	let failSessions = true;
+	const f = await fakeRemote(t, (req, res) => {
+		if (req.url === "/v1/workspaces") {
+			return json(res, { workerId: "7700k", generation: "g1", mode: "host-unified", hostAccess: true, workspaces: [{ workspaceId: "ws" }] });
+		}
+		if (req.url.startsWith("/v1/sessions") && !req.url.includes("/events")) {
+			seenSessionUrls.push(req.url);
+			if (failSessions) {
+				res.writeHead(503, { "content-type": "application/json" });
+				res.end(JSON.stringify({ code: "executor_unavailable" }));
+				return;
+			}
+			return json(res, { sessions: [{ sessionId: "active-1", workspaceId: "ws", name: "Active 1", state: "current" }] });
+		}
+		if (req.url.startsWith("/v1/sessions/active-1/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write('event: snapshot\ndata: {"cursor":"c1","snapshot":{"sessionId":"active-1","workspaceId":"ws","state":"idle"}}\n\n');
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+
+	await f.backend.refresh();
+	assert.deepEqual(seenSessionUrls, ["/v1/sessions"]);
+	assert.equal(f.backend.isConnected(), false);
+	assert.equal(f.backend.lastError()?.code, "executor_unavailable");
+	assert.equal(f.backend.lastError()?.status, 503);
+	assert.equal(f.backend.lastError()?.message, "executor_unavailable (HTTP 503)");
+
+	failSessions = false;
+	await f.backend.refresh();
+	await waitFor(() => readCache(f.cacheDir)["active-1"]?.cursor === "c1");
+	assert.deepEqual(seenSessionUrls, ["/v1/sessions", "/v1/sessions"]);
+	assert.equal(f.backend.isConnected(), true);
+	assert.equal(f.backend.lastError(), null);
+	assert.deepEqual(f.backend.rows().map((r) => r.meta.id), ["active-1"]);
 });

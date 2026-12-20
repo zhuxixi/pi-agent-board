@@ -461,13 +461,19 @@ test("A3/A10: host-unified exposes all host-local sessions over executor.sock wi
 	}, "holding+queued SSE update");
 	assert.equal(updatedB.latestAssistantPreview, "Paused cleanly");
 
-	// Mutate local session B to archived and verify SSE marks it archived.
+	// Mutate local session B to archived and verify host-unified remote client evicts it (matching local board),
+	// while explicit GET /v1/sessions?includeArchived=true still exposes its archived state.
 	const freshMetaB = readMeta(f.boardRoot, metaB.id);
 	writeMeta(f.boardRoot, { ...freshMetaB, archived: true });
 	await waitFor(() => {
-		const row = backend.rows().find((item) => item.meta.id === metaB.id);
-		return row?.meta.archived === true;
-	}, "archived SSE update");
+		return !backend.rows().some((item) => item.meta.id === metaB.id);
+	}, "archived session evicted from host-unified remote board");
+	const activeAfterArchive = await f.requestJson("laptop", "/v1/sessions");
+	assert.equal(activeAfterArchive.status, 200);
+	assert.equal(activeAfterArchive.body.sessions.some((item) => item.sessionId === metaB.id), false);
+	const allAfterArchive = await f.requestJson("laptop", "/v1/sessions?includeArchived=true");
+	assert.equal(allAfterArchive.status, 200);
+	assert.equal(allAfterArchive.body.sessions.find((item) => item.sessionId === metaB.id)?.state, "archived");
 
 	// A10: unsafe socket permissions fail closed on executor.sock.
 	chmodSync(f.socketPath, 0o644);
@@ -1087,4 +1093,200 @@ test("A10: isolated-worker rejects repoPath with 403 before calling executor and
 		{ status: 403, code: "forbidden" },
 	);
 	assert.equal(resolveCalls, 0);
+});
+
+test("Issue #340: host-unified serves >256 archived sessions without 503, keeps remote client on active rows, and bounds fallback preview concurrency", { timeout: 30_000 }, async (t) => {
+	const f = await createHostUnifiedFixture(t);
+	const archivedCount = 270;
+	const activeCount = 3;
+	const activeIds = [];
+
+	// Seed 270 archived views (> executor handoff server.maxConnections = 256) + 3 active views directly on disk.
+	const rosterViews = [];
+	const viewsDir = join(f.boardRoot, "views");
+	mkdirSync(viewsDir, { recursive: true });
+	for (let i = 0; i < archivedCount; i += 1) {
+		const id = `view_archived_${String(i).padStart(4, "0")}`;
+		rosterViews.push(id);
+		const dir = join(viewsDir, id);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "meta.json"), JSON.stringify({
+			version: 1,
+			id,
+			name: `Archived ${i}`,
+			cwd: f.repoA,
+			repoCwd: f.repoA,
+			repoRoot: f.repoA,
+			sessionFile: join(f.dir, `${id}.jsonl`),
+			createdAt: 1000 + i,
+			updatedAt: 1000 + i,
+			archived: true,
+		}));
+		writeFileSync(join(dir, "state.json"), JSON.stringify({
+			version: 1,
+			viewId: id,
+			currentRunId: null,
+			semanticState: "completed",
+			processState: "exited",
+			summary: `Archived summary ${i}`,
+			lastActivityAt: 1000 + i,
+			updatedAt: 1000 + i,
+			needsInput: false,
+			hasError: false,
+			latestAssistantPreview: `Archived reply ${i}`,
+			latestTool: null,
+			question: null,
+			pendingQuestions: [],
+			error: null,
+			lastVisitedAt: null,
+		}));
+	}
+	for (let i = 0; i < activeCount; i += 1) {
+		const id = `view_active_${i}`;
+		activeIds.push(id);
+		rosterViews.push(id);
+		const dir = join(viewsDir, id);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "meta.json"), JSON.stringify({
+			version: 1,
+			id,
+			name: `Active ${i}`,
+			cwd: f.repoA,
+			repoCwd: f.repoA,
+			repoRoot: f.repoA,
+			sessionFile: join(f.dir, `${id}.jsonl`),
+			createdAt: 5000 + i,
+			updatedAt: 5000 + i,
+			archived: false,
+		}));
+		writeFileSync(join(dir, "state.json"), JSON.stringify({
+			version: 1,
+			viewId: id,
+			currentRunId: null,
+			semanticState: "idle",
+			processState: "exited",
+			summary: `Active summary ${i}`,
+			lastActivityAt: 5000 + i,
+			updatedAt: 5000 + i,
+			needsInput: false,
+			hasError: false,
+			latestAssistantPreview: `Active reply ${i}`,
+			latestTool: null,
+			question: null,
+			pendingQuestions: [],
+			error: null,
+			lastVisitedAt: null,
+		}));
+	}
+	writeFileSync(join(f.boardRoot, "roster.json"), JSON.stringify({ version: 1, views: rosterViews }));
+
+	// 1) Default GET /v1/sessions returns only active rows with inline previews.
+	const activeRes = await f.requestJson("laptop", "/v1/sessions");
+	assert.equal(activeRes.status, 200);
+	assert.equal(activeRes.body.sessions.length, activeCount);
+	for (let i = 0; i < activeCount; i += 1) {
+		const entry = activeRes.body.sessions.find((s) => s.sessionId === `view_active_${i}`);
+		assert.equal(entry?.latestAssistantPreview, `Active reply ${i}`);
+	}
+
+	// 2) Explicit GET /v1/sessions?includeArchived=true must succeed (200) for >256 rows without hitting 503 executor_unavailable.
+	const allRes = await f.requestJson("laptop", "/v1/sessions?includeArchived=true");
+	assert.equal(allRes.status, 200);
+	assert.equal(allRes.body.sessions.length, archivedCount + activeCount);
+	assert.equal(allRes.body.sessions.find((s) => s.sessionId === "view_archived_0269")?.latestAssistantPreview, "Archived reply 269");
+
+	// 3) Single-session lookup scopes executor listSessions to O(1) target sessionId.
+	const single = await f.executorClient.listSessions({ includeArchived: true, hostAccess: true, sessionId: activeIds[0] });
+	assert.equal(single.length, 1);
+	assert.equal(single[0].sessionId, activeIds[0]);
+	assert.equal(single[0].latestAssistantPreview, "Active reply 0");
+
+	// 4) Remote client in host-unified mode syncs only active sessions, persists mode, opens SSE, and has no error.
+	const cacheDir = join(f.dir, "laptop-cache-340");
+	const backend = createRemoteBackend({
+		baseUrl: f.baseUrl,
+		certificate: { cert: f.certs.clients.laptop.cert, key: f.certs.clients.laptop.key },
+		ca: f.certs.tls.ca,
+		cacheDir,
+	});
+	t.after(() => backend.close());
+	await backend.refresh();
+	await waitFor(() => {
+		const rows = backend.rows();
+		return rows.length === activeCount && rows.every((r) => !r.stale && r.latestAssistantPreview.startsWith("Active reply "));
+	}, "host-unified client syncs only active rows cleanly");
+	assert.equal(backend.isConnected(), true);
+	assert.equal(backend.lastError(), null);
+	assert.equal(JSON.parse(readFileSync(join(cacheDir, "worker.json"), "utf8")).mode, "host-unified");
+
+	// 5) Fallback preview fetch (when a custom executor omits latestAssistantPreview) bounds concurrency <= 16.
+	let inFlight = 0;
+	let peakInFlight = 0;
+	const fallbackSessions = Array.from({ length: 64 }, (_, i) => ({
+		sessionId: `fb_${i}`,
+		workspaceId: "repo-a",
+		name: `Fallback ${i}`,
+		state: "current",
+	}));
+	const fallbackStore = openRequestStore(join(f.dir, "fallback-api.sqlite"), { mode: "host-unified", maxWritersLimit: 16 });
+	fallbackStore.setGeneration("gen-fb");
+	const fallbackAuthorizer = createAuthorizer({ store: fallbackStore });
+	fallbackAuthorizer.grant({
+		certificateFingerprint: f.certs.clients.laptop.fingerprint,
+		principalId: "laptop-fb",
+		workspaceIds: ["repo-a"],
+		hostAccess: true,
+	});
+	const fallbackExecutor = {
+		listSessions: async () => fallbackSessions,
+		getSessionSnapshot: async (sessionId) => {
+			inFlight += 1;
+			peakInFlight = Math.max(peakInFlight, inFlight);
+			await sleep(10);
+			inFlight -= 1;
+			return { cursor: "1", snapshot: { sessionId, latestAssistantPreview: `preview-${sessionId}` } };
+		},
+		readEventsAfter: async () => ({ events: [], resetRequired: false }),
+		recoverOperations: async () => [],
+	};
+	const fallbackApi = runRemoteApi({
+		root: join(f.dir, "fallback-root"),
+		workerId: "fb-worker",
+		registry: createWorkspaceRegistry([{ id: "repo-a", baseCheckout: f.repoA, defaultBranch: "main", maxWriters: 8 }], { maxWritersLimit: 16, mode: "host-unified" }),
+		tls: f.certs.tls,
+		generation: "gen-fb",
+		store: fallbackStore,
+		executor: fallbackExecutor,
+		authorizer: fallbackAuthorizer,
+		mode: "host-unified",
+	});
+	t.after(async () => {
+		await fallbackApi.close();
+		fallbackStore.close();
+	});
+	await fallbackApi.recoveryReady;
+	await new Promise((resolve, reject) => {
+		fallbackApi.server.once("error", reject);
+		fallbackApi.server.listen(0, "127.0.0.1", resolve);
+	});
+	const fbPort = fallbackApi.server.address().port;
+	const fbRes = await new Promise((resolve, reject) => {
+		const req = https.request(new URL("/v1/sessions?includeArchived=true", `https://127.0.0.1:${fbPort}`), {
+			method: "GET",
+			ca: f.certs.tls.ca,
+			cert: f.certs.clients.laptop.cert,
+			key: f.certs.clients.laptop.key,
+			rejectUnauthorized: true,
+		}, (response) => {
+			const chunks = [];
+			response.on("data", (chunk) => chunks.push(chunk));
+			response.on("end", () => resolve({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+		});
+		req.on("error", reject);
+		req.end();
+	});
+	assert.equal(fbRes.status, 200);
+	assert.equal(fbRes.body.sessions.length, 64);
+	assert.equal(fbRes.body.sessions[0].latestAssistantPreview, "preview-fb_0");
+	assert.ok(peakInFlight > 1 && peakInFlight <= 16, `expected bounded fallback preview concurrency <= 16, got peak=${peakInFlight}`);
 });

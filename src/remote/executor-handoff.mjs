@@ -20,7 +20,7 @@ const methods = new Map([
 	["publishArchiveTerminal", ([receipt]) => session(receipt)],
 	["recoverOperations", ([input = {}]) => record(input) && operations(input.operations ?? [])
 		&& (input.resolveUnknown === undefined || id(input.resolveUnknown))],
-	["listSessions", ([input]) => options(input)],
+	["listSessions", ([input]) => options(input) && (input?.sessionId === undefined || id(input.sessionId))],
 	["readTranscript", ([sessionId, input]) => id(sessionId) && options(input)],
 	["getSessionSnapshot", ([sessionId]) => id(sessionId)],
 	["readEventsAfter", ([input]) => session(input) && (typeof input.cursor === "string" || input.cursor === null)],
@@ -199,8 +199,9 @@ export function createExecutorHandoff({ executor, generation, workerId = generat
 				result = await invoke();
 			}
 			if (method === "listSessions") {
-				result = result.map(({ sessionId, workspaceId, state, name, hostInstanceId, repoDisplayLabel, origin, worktreeMode }) => ({
+				result = result.map(({ sessionId, workspaceId, state, name, hostInstanceId, latestAssistantPreview, repoDisplayLabel, origin, worktreeMode }) => ({
 					sessionId, workspaceId, state, name, hostInstanceId,
+					...(latestAssistantPreview !== undefined && { latestAssistantPreview }),
 					...(repoDisplayLabel !== undefined && { repoDisplayLabel }),
 					...(origin !== undefined && { origin }),
 					...(worktreeMode !== undefined && { worktreeMode }),
