@@ -201,8 +201,9 @@ async function attachRemote(ctx: ExtensionCommandContext, remoteBackend: RemoteA
 		}
 		const target = await remoteBackend.attachTarget(viewId);
 		const row = remoteBackend.rows().find((candidate) => candidate.meta.id === viewId);
+		const remoteHostLabel = row?.meta.remote?.hostLabel || target.hostLabel || row?.meta.remote?.workerId || target.workerId || "remote";
 		const transportFactory = await createRemoteAttachTransportFactory({ url: target.url, tls: remoteBackend.attachTls() });
-		const result = await openPtyAttach(ctx, service.root, viewId, row?.meta.name ?? viewId, "", "", transportFactory as never);
+		const result = await openPtyAttach(ctx, service.root, viewId, row?.meta.name ?? viewId, "", "", transportFactory as never, remoteHostLabel);
 		if (result.action === "delete") {
 			const rows = [...service.rows(), ...remoteBackend.rows()] as Row[];
 			const ordered = groupRowsByFolder(rows, Date.now()).flatMap((group) => group.folders.flatMap((folder) => folder.rows.map(({ rowKey }) => rowKey)));
@@ -303,11 +304,12 @@ async function openPtyAttach(
 	socketPath: string,
 	prLabel: string,
 	transportFactory?: () => ReturnType<typeof openAttachTransport> & { write(data: string): boolean; destroy(): ReturnType<typeof openAttachTransport>; end(): ReturnType<typeof openAttachTransport> },
+	remoteHostLabel?: string,
 ): Promise<PtyAttachResult> {
 	ctx.ui.setWorkingVisible(false);
 	ctx.ui.setHeader(() => ({ render: () => [], invalidate() {} }));
 	ctx.ui.setFooter(() => ({ render: () => [], invalidate() {} }));
-	ctx.ui.setTitle(`agent-board: ${name}`);
+	ctx.ui.setTitle(remoteHostLabel ? `agent-board [${remoteHostLabel}]: ${name}` : `agent-board: ${name}`);
 	try {
 		return await ctx.ui.custom<PtyAttachResult>(
 			(tui, theme, keybindings, done) =>
@@ -317,6 +319,7 @@ async function openPtyAttach(
 					screenLogPath: root ? screenLogPath(root, viewId) : undefined,
 					title: name,
 					prLabel,
+					remoteHostLabel,
 					onDiagnostic: root
 						? (event) => {
 								// Best effort, like every other diagnostics writer.

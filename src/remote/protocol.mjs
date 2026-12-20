@@ -69,6 +69,7 @@ const ROUTES = [
 	{ method: "POST", pattern: ["sessions", ":sessionId", "follow-ups"], kind: "follow_up", mutation: true },
 	{ method: "POST", pattern: ["sessions", ":sessionId", "stop"], kind: "stop", mutation: true },
 	{ method: "POST", pattern: ["sessions", ":sessionId", "archive"], kind: "archive", mutation: true },
+	{ method: "POST", pattern: ["sessions", ":sessionId", "prewarm"], kind: "prewarm" },
 	{ method: "GET", pattern: ["sessions", ":sessionId", "attach"], kind: "attach" },
 	{ method: "GET", pattern: ["operations", ":requestId"], kind: "get_operation", lookup: true },
 ];

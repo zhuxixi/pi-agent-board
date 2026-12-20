@@ -202,6 +202,25 @@ Expected output:
 - `/run/pi-agent-board-remote/executor.sock` is owned by `pi-board-api:pi-board-api` with mode `600`.
 - `ss -tlnp` shows only `127.0.0.1:8443` (never `0.0.0.0:8443` or `[::]:8443`).
 
+### Host environment and provider keys (systemd drop-in)
+
+`systemd` does not source interactive shell startup files (`~/.zshrc`, `~/.bashrc`, `~/.zshrc.d/*`). Without explicit environment wiring, remotely launched Pi sessions can miss provider API keys or workstation performance flags.
+
+1. **Keep LLM provider API keys in `~/.pi/agent/auth.json` (`0600`)** rather than relying solely on shell exports, so both interactive terminals and systemd-launched Pi runners see the exact same providers.
+2. **Add a persistent systemd drop-in** (not overwritten by future unit upgrades) for workstation tuning and any extension-only keys kept in a `0600` file owned by your login user:
+   ```ini
+   # /etc/systemd/system/pi-agent-board-remote-executor.service.d/10-host-env.conf
+   [Service]
+   Environment=FFF_ENABLE_HOME_SCAN=0
+   Environment=AGENT_BOARD_WARM_HOST_TTL_MS=2700000
+   Environment=AGENT_BOARD_MAX_WARM_HOSTS=50
+   # Optional 0600 file for non-auth.json extension/tool API keys:
+   EnvironmentFile=-/home/<user>/.config/pi-agent-board-remote/executor-keys.env
+   ```
+   - `FFF_ENABLE_HOME_SCAN=0` avoids scanning all of `$HOME` when cold-starting Pi sessions whose `cwd` is `$HOME`.
+   - `AGENT_BOARD_WARM_HOST_TTL_MS` (default 10 min) and `AGENT_BOARD_MAX_WARM_HOSTS` keep frequently attached sessions warm longer, avoiding repeated cold starts over remote links.
+   - Apply with `sudo systemctl daemon-reload && sudo systemctl restart pi-agent-board-remote-executor.service`.
+
 ## 4. Double-loopback SSH relay tunnel
 
 To reach the workstation from outside the LAN without opening any public HTTPS port on either the workstation or the relay host:
@@ -213,10 +232,10 @@ To reach the workstation from outside the LAN without opening any public HTTPS p
    ```
 2. On the relay host, add the workstation's public key to `~/.ssh/authorized_keys` with strict reverse-listen restriction (and add a separate laptop tunnel key with `permitopen` only):
    ```text
-   # Workstation key (reverse tunnel -R only, OpenSSH >= 7.8):
-   restrict,port-forwarding,permitlisten="127.0.0.1:18443" ssh-ed25519 AAAA... pi-board-workstation-tunnel
-   # Laptop key (local forward -L only):
-   restrict,port-forwarding,permitopen="127.0.0.1:18443" ssh-ed25519 AAAA... pi-board-laptop-tunnel
+   # Workstation key (reverse tunnel -R only, OpenSSH >= 7.8; locks out shell and -L):
+   restrict,port-forwarding,command="/bin/false",permitlisten="127.0.0.1:18443",permitopen="none" ssh-ed25519 AAAA... pi-board-workstation-tunnel
+   # Laptop key (local forward -L only; locks out shell and -R):
+   restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:18443",permitlisten="none" ssh-ed25519 AAAA... pi-board-laptop-tunnel
    ```
    > Security hardening note: verify the relay host's `/etc/ssh/sshd_config` keeps `GatewayPorts no` (so `-R 127.0.0.1:18443:...` binds strictly to loopback) and evaluate disabling `PasswordAuthentication` on the relay host in favor of key-only authentication.
 3. Seed the relay host key in `~/.ssh/known_hosts` once so `StrictHostKeyChecking=yes` succeeds:
@@ -258,6 +277,8 @@ export AGENT_BOARD_REMOTE_URL=https://127.0.0.1:8443
 export AGENT_BOARD_REMOTE_CA_FILE="$creds/ca.pem"
 export AGENT_BOARD_REMOTE_CERT_FILE="$creds/laptop.pem"
 export AGENT_BOARD_REMOTE_KEY_FILE="$creds/laptop.key"
+# Optional short host tag displayed on remote groups and attach banners (defaults to workerId):
+export AGENT_BOARD_REMOTE_LABEL="7700K"
 
 # Smoke check before launching /agent-board:
 curl --fail-with-body -sS --cacert "$AGENT_BOARD_REMOTE_CA_FILE" \
@@ -265,7 +286,7 @@ curl --fail-with-body -sS --cacert "$AGENT_BOARD_REMOTE_CA_FILE" \
   "$AGENT_BOARD_REMOTE_URL/v1/workspaces" | jq .
 ```
 
-In the laptop's `/agent-board` launch dialog, loaded remote workspaces appear first. To intentionally start a local session on the laptop while connected to the workstation, open the workspace picker (`workspace` field) and explicitly select **Local (this machine)**.
+In the laptop's `/agent-board` launch dialog, loaded remote workspaces appear first. To intentionally start a local session on the laptop while connected to the workstation, open the workspace picker (`workspace` field) and explicitly select **Local (this machine)**. In the list view, remote folders show `[<host>]` (from `AGENT_BOARD_REMOTE_LABEL` or `workerId`), remote rows display the `⇄` badge, and `/` filter supports `remote:true` / `local:true` to narrow mixed boards.
 
 ## 6. Operations, limits, and instant rollback
 

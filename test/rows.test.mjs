@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { filterRows, groupRows, groupRowsByFolder, neighborAfterRemoval, nextVisibleIdAfterRemoval, parseFilter, rowState, rowView, stateColor, stateGlyph } from "../src/core/rows.mjs";
+import { filterRows, formatRemoteHostLabel, groupRows, groupRowsByFolder, isFilterQuery, neighborAfterRemoval, nextVisibleIdAfterRemoval, parseFilter, rowState, rowView, stateColor, stateGlyph } from "../src/core/rows.mjs";
 import { createView, listRows } from "../src/core/store.mjs";
 import { GROUP_LABELS, GROUP_ORDER } from "../src/core/types.mjs";
 
@@ -313,4 +313,63 @@ test("neighborAfterRemoval: same slot semantics as the delete helper (issue #254
 		{ neighborId: "b", anchorIndex: 2 },
 		"Set input works and block removal prefers the previous surviving row",
 	);
+});
+
+test("Issue #343: remote rows namespace folderKey, carry hostLabel, split local/remote folders, and filter via remote:/local:", () => {
+	assert.equal(formatRemoteHostLabel(undefined), null);
+	assert.equal(formatRemoteHostLabel({ workerId: "7700K5G", workspaceId: "ws" }), "7700K5G");
+	assert.equal(formatRemoteHostLabel({ workerId: "7700K5G", workspaceId: "ws", hostLabel: "7700K" }), "7700K");
+
+	const localHome = {
+		...row("local-1", "idle", { name: "local-task", repoCwd: "/home/elling", cwd: "/home/elling", createdAt: 10 }),
+	};
+	const remoteHome = {
+		...row("remote-1", "idle", { name: "remote-task", repoCwd: "elling", cwd: "elling", createdAt: 20 }),
+		meta: {
+			...row("remote-1", "idle", { name: "remote-task", repoCwd: "elling", cwd: "elling", createdAt: 20 }).meta,
+			remote: { workerId: "7700K5G", workspaceId: "host-local", hostLabel: "7700K" },
+		},
+	};
+	const remoteHome2 = {
+		...row("remote-2", "idle", { name: "remote-task-2", repoCwd: "elling", cwd: "elling", createdAt: 30 }),
+		meta: {
+			...row("remote-2", "idle", { name: "remote-task-2", repoCwd: "elling", cwd: "elling", createdAt: 30 }).meta,
+			remote: { workerId: "7700K5G", workspaceId: "host-local", hostLabel: "7700K" },
+		},
+	};
+
+	const localView = rowView(localHome, 1000);
+	const remoteView = rowView(remoteHome, 1000);
+	assert.equal(localView.isRemote, false);
+	assert.equal(localView.remoteHostLabel, null);
+	assert.equal(remoteView.isRemote, true);
+	assert.equal(remoteView.remoteHostLabel, "7700K");
+	assert.equal(remoteView.place, "elling [7700K]");
+	assert.equal(remoteView.folderKey, "remote:7700K5G:elling");
+
+	const groups = groupRowsByFolder([localHome, remoteHome, remoteHome2], 1000);
+	assert.equal(groups.length, 1);
+	assert.equal(groups[0].showFolders, true);
+	assert.equal(groups[0].folders.length, 2, "local and remote rows with matching basename stay in distinct folders");
+	assert.equal(groups[0].folders[0].isRemote, false);
+	assert.equal(groups[0].folders[1].isRemote, true);
+	assert.equal(groups[0].folders[1].remoteHostLabel, "7700K");
+	assert.equal(groups[0].folders[1].rows.length, 2);
+
+	assert.equal(isFilterQuery("remote:true"), true);
+	assert.equal(isFilterQuery("local:true"), true);
+	assert.equal(parseFilter("remote:true").remote, true);
+	assert.equal(parseFilter("local:false").remote, true);
+	assert.equal(parseFilter("local:true").remote, false);
+	assert.equal(parseFilter("remote:false").remote, false);
+	assert.equal(parseFilter("remote:true local:true").sourceConflict, true);
+	assert.deepEqual(parseFilter("remote:bogus").terms, ["remote:bogus"], "invalid source token falls back to text term");
+
+	const all = [localHome, remoteHome, remoteHome2];
+	assert.deepEqual(filterRows(all, "remote:true").map((r) => r.meta.id), ["remote-1", "remote-2"]);
+	assert.deepEqual(filterRows(all, "local:true").map((r) => r.meta.id), ["local-1"]);
+	assert.deepEqual(filterRows(all, "remote:false").map((r) => r.meta.id), ["local-1"]);
+	assert.deepEqual(filterRows(all, "local:false").map((r) => r.meta.id), ["remote-1", "remote-2"]);
+	assert.deepEqual(filterRows(all, "remote:true local:true"), []);
+	assert.deepEqual(filterRows(all, "7700k").map((r) => r.meta.id), ["remote-1", "remote-2"], "free-text filter matches remote hostLabel/workerId");
 });

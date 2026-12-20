@@ -38,7 +38,7 @@ import {
 	resolveLaunchTarget,
 } from "./dashboard-decisions.mjs";
 import { ensureCwdStatsSeeded, rankedCwdCandidates, recordCwdLaunch } from "../core/cwd-stats.mjs";
-import { filterRows, groupRowsByFolder, neighborAfterRemoval, rowState, stateGlyph } from "../core/rows.mjs";
+import { filterRows, formatRemoteHostLabel, groupRowsByFolder, neighborAfterRemoval, rowState, stateGlyph } from "../core/rows.mjs";
 import { loadSessionView } from "../core/session-view.mjs";
 import { GROUP_LABELS } from "../core/types.mjs";
 import { buildEvidencePanel } from "./dashboard-evidence.mjs";
@@ -134,6 +134,7 @@ export interface DashboardDeps {
 	service: Service;
 	remoteBackend?: Pick<Service, "rows" | "dispatch" | "reply" | "archive"> & {
 		stop: (id: string, expectedRunId?: string) => ReturnType<Service["stop"]>;
+		prewarmHost?: (id: string) => Promise<{ ok?: boolean } | null> | { ok?: boolean } | null;
 		workspaces?: () => Promise<unknown[]>;
 		attachTarget?: (id: string) => Promise<unknown>;
 		transcript?: (id: string) => Promise<ReturnType<typeof loadSessionView> & { truncated?: boolean }>;
@@ -176,6 +177,7 @@ export class DashboardComponent implements Component {
 	 *  re-entry must dedupe here instead of on the resolved `prewarmedId`. */
 	private prewarmingId: string | null = null;
 	private readonly prewarmScheduler = createPrewarmScheduler(() => this.prewarmSelected(), 200);
+	private readonly remotePrewarmScheduler = createPrewarmScheduler(() => this.prewarmSelected(), 400);
 	private flash: { text: string; level: FlashLevel } | null = null;
 	private inputNotice: InputNotice | null = null;
 	private launch: LaunchState | null = null;
@@ -228,7 +230,8 @@ export class DashboardComponent implements Component {
 			this.lastLaunchPrefs = null;
 		}
 		this.refresh();
-		this.prewarmSelected();
+		if (this.selectedRow()?.meta.remote) this.schedulePrewarm();
+		else this.prewarmSelected();
 	}
 
 	// ---- data ---------------------------------------------------------------
@@ -261,8 +264,8 @@ export class DashboardComponent implements Component {
 			if (!this.selectedId) this.selectedSection = this.listTargets[0]?.state ?? null;
 		}
 		if (this.orderedIds.length === 0 && this.mode === "select") this.mode = "list";
-		if (!this.selectedId) this.prewarmScheduler.cancel();
-		else if (this.selectedId !== previousSelected) this.prewarmScheduler.schedule();
+		if (!this.selectedId) this.cancelPrewarm();
+		else if (this.selectedId !== previousSelected) this.schedulePrewarm();
 	}
 
 	/**
@@ -293,7 +296,7 @@ export class DashboardComponent implements Component {
 		this.selectedSection = null;
 		// Defer like every other prewarm entry point: a burst of `h` presses must
 		// spawn at most one host, for the resting selection (prewarm-schedule.mjs).
-		this.prewarmScheduler.schedule();
+		this.schedulePrewarm();
 	}
 
 	private selectedRow(): Row | null {
@@ -371,8 +374,8 @@ export class DashboardComponent implements Component {
 		const target = targets[next];
 		this.selectedId = target.kind === "row" ? target.id : null;
 		this.selectedSection = target.kind === "section" ? target.state : null;
-		if (this.selectedId) this.prewarmScheduler.schedule();
-		else this.prewarmScheduler.cancel();
+		if (this.selectedId) this.schedulePrewarm();
+		else this.cancelPrewarm();
 	}
 
 	private isSectionFolded(state: SectionState): boolean {
@@ -402,6 +405,19 @@ export class DashboardComponent implements Component {
 		}
 	}
 
+	private schedulePrewarm(): void {
+		this.cancelPrewarm();
+		const row = this.selectedRow();
+		if (!row) return;
+		if (row.meta.remote) this.remotePrewarmScheduler.schedule();
+		else this.prewarmScheduler.schedule();
+	}
+
+	private cancelPrewarm(): void {
+		this.prewarmScheduler.cancel();
+		this.remotePrewarmScheduler.cancel();
+	}
+
 	private prewarmSelected(): void {
 		// A debounced timer can outlive mode changes; never prewarm from modes
 		// where selectedId is not the navigation target.
@@ -412,7 +428,7 @@ export class DashboardComponent implements Component {
 		// yet. Claim the id first so two debounce ticks cannot double-launch.
 		if (this.prewarmingId === id) return;
 		const row = this.selectedRow();
-		if (!row || row.meta.remote) return;
+		if (!row) return;
 		// hostActive claims (starting/alive/stopping) already have a launch — mark
 		// them prewarmed without another service call; a pending claim is not a
 		// failure to retry on every debounce tick (issue #70 A14).
@@ -420,6 +436,15 @@ export class DashboardComponent implements Component {
 		if (decision.action === "skip") return;
 		if (decision.action === "mark-only") {
 			this.prewarmedId = id;
+			return;
+		}
+		if (row.meta.remote) {
+			if (row.stale === true || !this.deps.remoteBackend?.prewarmHost) return;
+			this.prewarmingId = id;
+			void Promise.resolve(this.deps.remoteBackend.prewarmHost(row.meta.id))
+				.then((res) => { if (res?.ok) this.prewarmedId = id; })
+				.catch(() => {})
+				.finally(() => { if (this.prewarmingId === id) this.prewarmingId = null; });
 			return;
 		}
 		this.prewarmingId = id;
@@ -1468,7 +1493,7 @@ export class DashboardComponent implements Component {
 	dispose(): void {
 		/* poll interval is owned by the factory */
 		this.disposed = true;
-		this.prewarmScheduler.cancel();
+		this.cancelPrewarm();
 	}
 
 	render(width: number): string[] {
@@ -1731,8 +1756,13 @@ export class DashboardComponent implements Component {
 		const rail = selectedInside ? stageFg(state, "▌") : t.fg("dim", " ");
 		const name = t.fg(selectedInside ? "text" : "muted", `▾ ${folder.name}`);
 		const countText = t.fg("dim", ` ${count}`);
-		const pathBudget = Math.max(0, width - visibleWidth(`${rail}   ▾ ${folder.name} ${count}`) - 2);
-		const path = pathBudget > 14 ? ` ${t.fg("dim", truncate(displayPath(folder.path), pathBudget))}` : "";
+		const budget = Math.max(0, width - visibleWidth(`${rail}   ▾ ${folder.name} ${count}`) - 2);
+		if (folder.isRemote) {
+			const hostTag = `[${folder.remoteHostLabel ?? "remote"}]`;
+			const tag = budget >= 4 ? ` ${t.fg(selectedInside ? "accent" : "dim", truncate(hostTag, budget))}` : "";
+			return clip(` ${rail} ${name}${countText}${tag}`, width);
+		}
+		const path = budget > 14 ? ` ${t.fg("dim", truncate(displayPath(folder.path), budget))}` : "";
 		return clip(` ${rail} ${name}${countText}${path}`, width);
 	}
 
@@ -1745,7 +1775,7 @@ export class DashboardComponent implements Component {
 		const marker = stageFg(rv.state, selected ? `›${glyph}` : ` ${glyph}`);
 		const statusBadges = `${rv.reviewReady ? "✓ " : ""}${rv.diagnosticStalled ? "⏳ " : ""}${rv.connectivityStale ? "◌ stale " : ""}${rv.staleHost ? "⌁ " : ""}${rv.evidenceErrorCount || rv.diagnosticErrorCount ? "! " : ""}${rv.followUpCount ? `q${rv.followUpCount} ` : ""}${rv.steeringState && rv.steeringState !== "none" ? "π " : ""}`;
 		const refsBadge = rv.refsBadge ? (rv.refsLowConfidence ? t.fg("dim", rv.refsBadge) : rv.refsBadge) : "";
-		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.rowKey) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.worktree ? "⌥ " : ""}${rv.remoteOrigin ? "↗ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
+		const badge = `${this.mode === "select" ? `${this.isSelectedForBatch(rv.rowKey) ? "◉" : "○"} ` : ""}${rv.pinned ? "★ " : ""}${rv.isRemote ? "⇄ " : ""}${rv.worktree ? "⌥ " : ""}${rv.remoteOrigin ? "↗ " : ""}${statusBadges}${refsBadge ? `${refsBadge} ` : ""}`;
 		const ageRaw = ` ${rv.age}`;
 		const nameW = clamp(Math.floor(contentWidth * 0.34), 18, 30);
 		const folderW = opts.showFolder !== false ? (contentWidth >= 72 ? clamp(Math.floor(contentWidth * 0.16), 10, 22) : contentWidth >= 56 ? 10 : 0) : 0;
@@ -1773,7 +1803,8 @@ export class DashboardComponent implements Component {
 		const st = rowState(row);
 		const out: string[] = [];
 		out.push(`${stageFg(st, stateGlyph(st, row.alive, row.hostAlive))} ${t.fg("accent", t.bold(row.meta.name))} ${t.fg("muted", `[${st}${row.alive ? " · alive" : ""}${row.hostAlive ? " · hosted" : ""}]`)}`);
-		out.push(t.fg("dim", `  ${row.meta.repoCwd}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
+		const remoteHost = formatRemoteHostLabel(row.meta.remote);
+		out.push(t.fg("dim", `  ${remoteHost ? `[${remoteHost}] ` : ""}${row.meta.repoCwd}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
 		out.push("");
 		out.push(t.fg("muted", "Summary"));
 		out.push(clip(`  ${normalizeGenericStatusText(st, row.state?.summary)}`, width));
@@ -1857,7 +1888,8 @@ export class DashboardComponent implements Component {
 		const remoteTranscript = this.remoteTranscript?.key === rowKey(row) ? this.remoteTranscript : null;
 		const session = row.meta.remote ? remoteTranscript?.view : loadSessionView(row.meta.sessionFile);
 		out.push(`${stageFg(st, stateGlyph(st, row.alive, row.hostAlive))} ${t.fg("accent", t.bold(row.meta.name))} ${t.fg("muted", `[${archived ? "archived session" : "session view"}${row.alive ? " · live" : ""}${row.hostAlive ? " · hosted" : ""}]`)}`);
-		out.push(t.fg("dim", `  ${row.meta.repoCwd}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
+		const remoteHost = formatRemoteHostLabel(row.meta.remote);
+		out.push(t.fg("dim", `  ${remoteHost ? `[${remoteHost}] ` : ""}${row.meta.repoCwd}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
 		if (session?.header?.cwd && session.header.cwd !== row.meta.repoCwd) {
 			out.push(t.fg("dim", `  session cwd: ${session.header.cwd}`));
 		}
@@ -2008,7 +2040,7 @@ export class DashboardComponent implements Component {
 			["h", "Hold / unhold the selected inactive session (on-hold state)"],
 			["space", "Session: peek; section: fold/unfold; multi-select: toggle row"],
 			["e", "Open evidence / diagnostics panel for selected session"],
-			["/", "Filter in normal mode; use i then / for slash commands"],
+			["/", "Filter in normal mode (s:, pr:, remote:true, local:true); i then / for commands"],
 			["?", "Open the key help overlay (list and multi-select)"],
 			["!", "Open node-pty diagnostics and fix steps"],
 			["ctrl+n", "Open the new-session launch dialog (prompt pre-filled)"],

@@ -35,6 +35,7 @@ test("A01: route table covers the §4 routes with expected kinds and targets", (
 		[{ method: "POST", path: "/v1/sessions/s1/follow-ups", headers: gen, body: { prompt: "next" } }, "follow_up", "s1"],
 		[{ method: "POST", path: "/v1/sessions/s1/stop", headers: gen, body: { runId: "r1" } }, "stop", "s1"],
 		[{ method: "POST", path: "/v1/sessions/s1/archive", headers: gen, body: {} }, "archive", "s1"],
+		[{ method: "POST", path: "/v1/sessions/s1/prewarm", headers: {} }, "prewarm", "s1"],
 		[{ method: "GET", path: "/v1/sessions/s1/attach", headers: {} }, "attach", "s1"],
 	];
 	for (const [input, kind, target] of cases) {

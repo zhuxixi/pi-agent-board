@@ -1321,3 +1321,94 @@ test("Issue #340: host-unified serves >256 archived sessions without 503, keeps 
 	assert.equal(fbRes.body.sessions[0].latestAssistantPreview, "preview-fb_0");
 	assert.ok(peakInFlight > 1 && peakInFlight <= 16, `expected bounded fallback preview concurrency <= 16, got peak=${peakInFlight}`);
 });
+
+test("Issue #343: POST /v1/sessions/:id/prewarm authorizes hostAccess, triggers non-blocking host prewarm with dedup, rejects archived/forbidden, and skips in isolated-worker", async (t) => {
+	const prewarmCalls = [];
+	let releasePrewarm;
+	const prewarmGate = new Promise((resolve) => { releasePrewarm = resolve; });
+
+	const f = await createHostUnifiedFixture(t, {
+		serviceOverrides: () => ({
+			async prewarmHost(viewId) {
+				prewarmCalls.push(viewId);
+				await prewarmGate;
+				return { ok: true };
+			},
+		}),
+	});
+
+	const coldMeta = createView(f.boardRoot, {
+		id: "view_prewarm_cold",
+		name: "Cold Session",
+		cwd: f.unregisteredRepo,
+		repoCwd: f.unregisteredRepo,
+		repoRoot: f.unregisteredRepo,
+	});
+	writeState(f.boardRoot, {
+		version: 1,
+		viewId: coldMeta.id,
+		currentRunId: null,
+		semanticState: "idle",
+		processState: "exited",
+		summary: "Cold idle",
+		lastActivityAt: 1000,
+		updatedAt: 1000,
+		needsInput: false,
+		hasError: false,
+		latestAssistantPreview: "Idle",
+		latestTool: null,
+		question: null,
+		pendingQuestions: [],
+		error: null,
+		lastVisitedAt: null,
+	});
+
+	const archivedMeta = createView(f.boardRoot, {
+		id: "view_prewarm_archived",
+		name: "Archived Session",
+		cwd: f.unregisteredRepo,
+		repoCwd: f.unregisteredRepo,
+		repoRoot: f.unregisteredRepo,
+	});
+	writeMeta(f.boardRoot, { ...archivedMeta, archived: true });
+
+	// 1) Scoped cert without hostAccess is rejected with 403 before touching executor prewarmHost.
+	const forbidden = await f.requestJson("scoped", `/v1/sessions/${coldMeta.id}/prewarm`, { method: "POST", body: {} });
+	assert.equal(forbidden.status, 403);
+	assert.deepEqual(prewarmCalls, []);
+
+	// 2) Archived session is rejected with 403.
+	const archivedRes = await f.requestJson("laptop", `/v1/sessions/${archivedMeta.id}/prewarm`, { method: "POST", body: {} });
+	assert.equal(archivedRes.status, 403);
+	assert.deepEqual(prewarmCalls, []);
+
+	// 3) Authorized hostAccess cert triggers non-blocking prewarm (202) and concurrent duplicate call dedupes.
+	const first = await f.requestJson("laptop", `/v1/sessions/${coldMeta.id}/prewarm`, { method: "POST", body: {} });
+	assert.equal(first.status, 202);
+	assert.deepEqual(first.body, { ok: true, state: "prewarming" });
+	const second = await f.requestJson("laptop", `/v1/sessions/${coldMeta.id}/prewarm`, { method: "POST", body: {} });
+	assert.equal(second.status, 202);
+	assert.deepEqual(second.body, { ok: true, state: "prewarming" });
+	assert.deepEqual(prewarmCalls, [coldMeta.id]);
+	releasePrewarm();
+	await sleep(20);
+
+	// 4) isolated-worker executor skips prewarm cleanly without spawning anything.
+	const isolatedStore = openRequestStore(join(f.dir, "iso-prewarm.sqlite"));
+	const isolatedReceipts = openReceiptStore(join(f.dir, "iso-prewarm-receipts.sqlite"));
+	t.after(() => {
+		isolatedReceipts.close();
+		isolatedStore.close();
+	});
+	const isolatedExecutor = createExecutorAdapter({
+		root: f.boardRoot,
+		service: { prewarmHost: () => { throw new Error("must not run in isolated-worker"); } },
+		receipts: isolatedReceipts,
+		registry: f.registry,
+		workerId: "iso-worker",
+		executorStore: isolatedStore,
+		generation: "iso-gen",
+		mode: "isolated-worker",
+	});
+	assert.deepEqual(await isolatedExecutor.prewarmSession(coldMeta.id), { ok: true, state: "skipped" });
+});

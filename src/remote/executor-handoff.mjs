@@ -25,6 +25,7 @@ const methods = new Map([
 	["getSessionSnapshot", ([sessionId]) => id(sessionId)],
 	["readEventsAfter", ([input]) => session(input) && (typeof input.cursor === "string" || input.cursor === null)],
 	["resolveAllowedRepo", ([repoPath]) => typeof repoPath === "string" && repoPath.length > 0 && repoPath.length <= 4096 && !repoPath.includes("\0")],
+	["prewarmSession", ([sessionId]) => id(sessionId)],
 ]);
 // These calls run inside the API recovery coordinator, including archive-first recovery.
 const recoveryMethods = new Set([

@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DashboardComponent } from "../src/ui/dashboard.ts";
+import { PtyAttachComponent } from "../src/ui/pty-attach.ts";
+import { EventEmitter } from "node:events";
 
 const root = mkdtempSync(join(tmpdir(), "dashboard-remote-ux-"));
 const altCwd = join(root, "alt-cwd");
@@ -36,9 +38,15 @@ const localRemoteOrigin = {
 	alive: true, hostAlive: true, hostActive: true, hostReady: true, host: null,
 };
 const remoteRow = {
-	meta: { id: "sess-1", name: "remote-1", cwd: "ws", repoCwd: "ws", remote: { workerId: "worker-a", workspaceId: "ws" }, sessionFile: "", createdAt: 3 },
+	meta: { id: "sess-1", name: "remote-1", cwd: "ws", repoCwd: "ws", remote: { workerId: "worker-a", workspaceId: "ws", hostLabel: "7700K" }, sessionFile: "", createdAt: 3 },
 	state: { semanticState: "working", summary: "working" },
 	alive: true, hostAlive: true, hostActive: true, hostReady: true, host: null,
+};
+const remoteColdRow = {
+	meta: { id: "sess-cold", name: "remote-cold", cwd: "ws", repoCwd: "ws", remote: { workerId: "worker-a", workspaceId: "ws", hostLabel: "7700K" }, sessionFile: "", createdAt: 5 },
+	state: { semanticState: "idle", summary: "cold idle" },
+	alive: false, hostAlive: false, hostActive: false, hostReady: false, host: null,
+	stale: false,
 };
 
 const service: any = {
@@ -60,8 +68,9 @@ let workspacesResponse: Array<{ workspaceId: string; displayName: string }> = []
 let workspacesDelayMs = 0;
 let remoteConnected = true;
 let remoteLastError: { code: string; status: number | null; message: string } | null = null;
+const remotePrewarmCalls: string[] = [];
 const remoteBackend: any = {
-	rows: () => [remoteRow],
+	rows: () => [remoteRow, remoteColdRow],
 	workspaces: async () => {
 		if (workspacesDelayMs > 0) await sleep(workspacesDelayMs);
 		return workspacesResponse;
@@ -70,6 +79,10 @@ const remoteBackend: any = {
 	reply: async () => ({ ok: true }),
 	stop: async () => ({ ok: true }),
 	archive: async () => ({ ok: true }),
+	prewarmHost: async (id: string) => {
+		remotePrewarmCalls.push(id);
+		return { ok: true, state: "prewarming" };
+	},
 	isConnected: () => remoteConnected,
 	lastError: () => remoteLastError,
 };
@@ -81,9 +94,21 @@ try {
 	const dashboard: any = new DashboardComponent(tui, theme, {} as never, () => {}, {
 		service, remoteBackend, root, defaultCwd: root, availableModels: [], currentModel: null, currentThinkingLevel: "off",
 	});
-	// 0. Render list lines and verify host-side remote-origin badge (↗) alongside worktree glyph (⌥).
+	// 0. Render list lines and verify host-side remote-origin badge (↗), remote client badge (⇄), and remote folder [7700K] tag.
 	const renderedList = dashboard.render(120).join("\n");
 	const remoteOriginRowLine = renderedList.split("\n").find((line: string) => line.includes("from-laptop")) ?? "";
+	const remoteRowLine = renderedList.split("\n").find((line: string) => line.includes("remote-cold")) ?? "";
+	const remoteFolderHeaderLine = renderedList.split("\n").find((line: string) => line.includes("▾ ws") && line.includes("[7700K]")) ?? "";
+
+	// 0b. Hovering on a cold idle remote row triggers remoteBackend.prewarmHost cleanly once; busy/stale remote rows do not.
+	dashboard.selectedId = "remote:worker-a:sess-cold";
+	dashboard.prewarmSelected();
+	dashboard.prewarmSelected(); // same-tick re-entry must dedupe
+	await sleep(20);
+	dashboard.selectedId = "remote:worker-a:sess-1"; // busy/hostActive remote row must skip remote prewarm
+	dashboard.prewarmSelected();
+	await sleep(20);
+	const remotePrewarmCallsAfterHover = [...remotePrewarmCalls];
 
 	// 1. Remote backend configured, but workspaces have not loaded yet -> refuse silent local fallback.
 	dashboard.setInput("run remotely");
@@ -136,6 +161,16 @@ try {
 	remoteLastError = null;
 	const renderedAfterRemoteRecovery = dashboard.render(120).join("\n");
 
+	// 6. PtyAttachComponent renders remote host wake banner & header tag when remoteHostLabel is set.
+	const silentTransport = () => Object.assign(new EventEmitter(), { write: () => true, destroy: () => {}, end: () => {} });
+	const attachComp = new PtyAttachComponent(tui, theme, {} as never, () => {}, {
+		title: "remote-cold",
+		remoteHostLabel: "7700K",
+		transportFactory: silentTransport,
+	});
+	const remoteAttachLoadingFrame = attachComp.render(100).join("\n");
+	attachComp.dispose();
+
 	dashboard.dispose();
 	console.log(JSON.stringify({
 		localDispatchesWhenMissingWorkspace,
@@ -147,6 +182,10 @@ try {
 		explicitLocalDispatchCwd,
 		expectedAltCwd: altCwd,
 		remoteOriginRowLine,
+		remoteRowLine,
+		remoteFolderHeaderLine,
+		remotePrewarmCallsAfterHover,
+		remoteAttachLoadingFrame,
 		mixedDoneConfirmPrompt,
 		renderedWithRemoteError,
 		renderedWithRemoteErrorWhileConnected,

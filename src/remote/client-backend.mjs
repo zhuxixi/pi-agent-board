@@ -17,6 +17,7 @@ export function createRemoteBackend({
 	ca,
 	cacheDir,
 	workerIdFallback = null,
+	remoteLabel = null,
 	requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 	streamIdleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 	mutationTtlMs = DEFAULT_MUTATION_TTL_MS,
@@ -42,6 +43,10 @@ export function createRemoteBackend({
 	let generation = workerCache.generation ?? null;
 	let workerId = workerCache.workerId || workerIdFallback;
 	let workerMode = typeof workerCache.mode === "string" && workerCache.mode ? workerCache.mode : null;
+	const remoteHostLabel = typeof remoteLabel === "string" && remoteLabel.trim()
+		? sanitizeTerminalText(remoteLabel).trim().slice(0, 32) || null
+		: null;
+	let prewarmSupported = true;
 	let connected = false;
 	let lastError = null;
 	let snapshots = readJson(snapshotPath, {});
@@ -66,8 +71,12 @@ export function createRemoteBackend({
 	function save() {
 		if (closed) return;
 		pruneMutations();
-		writeFileSync(snapshotPath, JSON.stringify(snapshots), { mode: 0o600 });
-		writeFileSync(mutationPath, JSON.stringify(mutations), { mode: 0o600 });
+		try {
+			writeFileSync(snapshotPath, JSON.stringify(snapshots), { mode: 0o600 });
+			writeFileSync(mutationPath, JSON.stringify(mutations), { mode: 0o600 });
+		} catch {
+			/* best-effort local cache persistence; never crash the extension host */
+		}
 	}
 	function request(method, path, body, headers = {}) {
 		return new Promise((resolve, reject) => {
@@ -191,7 +200,7 @@ export function createRemoteBackend({
 		return cachedRows();
 	}
 	function cachedRows() {
-		return Object.entries(snapshots).map(([id, entry]) => toRow(entry, workerId, id));
+		return Object.entries(snapshots).map(([id, entry]) => toRow(entry, workerId, id, remoteHostLabel));
 	}
 	function ensureStream(id) {
 		if (streams.has(id)) return;
@@ -237,10 +246,10 @@ export function createRemoteBackend({
 					if (lines.length > 0 && lines.every((line) => line.startsWith(":"))) {
 						// A comment frame (e.g. `: heartbeat`) on a resumed stream confirms the
 						// server verified `after=<cursor>` with no newer events; recover stale
-						// without advancing cursor.
-						if (snapshots[id]?.stale && snapshots[id]?.cursor) {
+						// without advancing cursor (unless a catalog refresh error is active).
+						if (!lastError && snapshots[id]?.stale && snapshots[id]?.cursor) {
 							snapshots[id].stale = false;
-							if (!lastError) connected = true;
+							connected = true;
 							save();
 						}
 						continue;
@@ -334,8 +343,24 @@ export function createRemoteBackend({
 		reply: (id, text) => mutate("follow_up", id, { prompt: text }),
 		stop: (id, expectedRunId) => {
 			const entry = snapshots[id];
-			const runId = expectedRunId ?? (entry && toRow(entry, workerId, id).state.currentRunId);
+			const runId = expectedRunId ?? (entry && toRow(entry, workerId, id, remoteHostLabel).state.currentRunId);
 			return runId ? mutate("stop", id, { runId }) : Promise.resolve({ ok: false, error: "No active remote run to stop" });
+		},
+		prewarmHost: async (id) => {
+			if (closed || !connected || !prewarmSupported || workerMode !== "host-unified") {
+				return { ok: false, skipped: true };
+			}
+			const entry = snapshots[id];
+			if (!entry || isArchived(entry)) return { ok: false, skipped: true };
+			const row = toRow(entry, workerId, id, remoteHostLabel);
+			if (row.hostActive || row.hostAlive || row.alive) return { ok: true, state: "alive" };
+			try {
+				const res = await request("POST", `/v1/sessions/${encodeURIComponent(id)}/prewarm`, {});
+				return { ok: res?.ok !== false, state: res?.state ?? "prewarming" };
+			} catch (error) {
+				if (error?.status === 404 || error?.status === 405) prewarmSupported = false;
+				return { ok: false };
+			}
 		},
 		archive: (id, opts = {}) => mutate("archive", id, opts?.discardQueued === true ? { discardQueued: true } : {}),
 		transcript: async (id) => {
@@ -346,8 +371,27 @@ export function createRemoteBackend({
 			};
 		},
 		attachTarget: async (id) => {
+			const entry = snapshots[id];
+			const cachedWorkspaceId = entry?.snapshot?.workspaceId ?? entry?.catalog?.workspaceId ?? null;
+			if (connected && workerId && generation && cachedWorkspaceId && !entry?.stale && !isArchived(entry)) {
+				return {
+					url: new URL(`/v1/sessions/${encodeURIComponent(id)}/attach`, url).toString(),
+					workerId,
+					sessionId: id,
+					workspaceId: cachedWorkspaceId,
+					generation,
+					...(remoteHostLabel ? { hostLabel: remoteHostLabel } : {}),
+				};
+			}
 			const target = await request("GET", `/v1/sessions/${encodeURIComponent(id)}`);
-			return { url: new URL(`/v1/sessions/${encodeURIComponent(id)}/attach`, url).toString(), workerId, sessionId: id, workspaceId: target.session.workspaceId, generation };
+			return {
+				url: new URL(`/v1/sessions/${encodeURIComponent(id)}/attach`, url).toString(),
+				workerId,
+				sessionId: id,
+				workspaceId: target.session.workspaceId,
+				generation,
+				...(remoteHostLabel ? { hostLabel: remoteHostLabel } : {}),
+			};
 		},
 		attachTls: () => ({ cert: certificate.cert ?? certificate, key: certificate.key, ca, rejectUnauthorized: true, servername: url.hostname }),
 		refresh,
@@ -401,7 +445,7 @@ function isArchived({ snapshot, catalog }) {
 	return catalog?.state === "archived" || snapshot.archive?.state === "archived" || snapshot.state === "archived";
 }
 
-function toRow(entry, workerId, id) {
+function toRow(entry, workerId, id, hostLabel = null) {
 	const { snapshot, catalog, stale } = entry;
 	const archived = isArchived(entry);
 	const state = snapshot.state && typeof snapshot.state === "object" ? snapshot.state : {};
@@ -429,14 +473,13 @@ function toRow(entry, workerId, id) {
 		?? finiteTimestamp(catalog?.updatedAt)
 		?? finiteTimestamp(catalog?.createdAt);
 	const createdAt = finiteTimestamp(snapshot.createdAt)
-		?? finiteTimestamp(catalog?.createdAt)
-		?? updatedAt;
+		?? finiteTimestamp(catalog?.createdAt);
 	return {
 		meta: {
 			id,
 			name: catalog?.name ?? snapshot.name ?? id,
 			archived,
-			remote: { workerId, workspaceId },
+			remote: { workerId, workspaceId, ...(hostLabel ? { hostLabel } : {}) },
 			sessionFile: "",
 			repoCwd,
 			...(worktreeMode ? { worktreeMode } : {}),
