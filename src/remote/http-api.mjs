@@ -12,6 +12,7 @@ const MAX_STREAMS = 64;
 const MAX_SSE_WRITE_BYTES = 256 * 1024;
 const MAX_TRANSCRIPT_ENTRIES = 20;
 const MAX_TRANSCRIPT_TEXT_BYTES = 16 * 1024;
+const MAX_PREVIEW_CONCURRENCY = 16;
 const POLL_MS = 50;
 const HEARTBEAT_MS = 15_000;
 
@@ -112,11 +113,11 @@ export function createRemoteApi({
 			case "list_workspace_sessions": {
 				authorize(context, { workspaceId: request.params.workspaceId });
 				const sessions = await (admission ?? executor).listSessions({ workspaceIds: [request.params.workspaceId] });
-				return sendJson(res, 200, { sessions: await Promise.all(sessions.map(sessionWithPreview)) });
+				return sendJson(res, 200, { sessions: await mapBounded(sessions, MAX_PREVIEW_CONCURRENCY, sessionWithPreview) });
 			}
 			case "list_sessions": {
 				const sessions = await authorizedSessions(context, request.query.includeArchived === "true");
-				return sendJson(res, 200, { sessions: await Promise.all(sessions.map(sessionWithPreview)) });
+				return sendJson(res, 200, { sessions: await mapBounded(sessions, MAX_PREVIEW_CONCURRENCY, sessionWithPreview) });
 			}
 			case "create":
 				return await createSession(context, res);
@@ -287,15 +288,17 @@ export function createRemoteApi({
 	}
 
 	async function sessionWithPreview(session) {
+		if (Object.hasOwn(session, "latestAssistantPreview")) return publicSession(session);
 		const snapshot = (await store.getSessionSnapshot(session.sessionId))?.snapshot;
 		return publicSession({ ...session, latestAssistantPreview: snapshot?.latestAssistantPreview });
 	}
 
-	async function authorizedSessions(context, includeArchived, workspaceIds = authorizer.workspaceIds(context.certificateFingerprint)) {
+	async function authorizedSessions(context, includeArchived, workspaceIds = authorizer.workspaceIds(context.certificateFingerprint), sessionId) {
 		const hostAccess = authorizer.hasHostAccess?.(context.certificateFingerprint) === true;
 		return (await (admission ?? executor).listSessions({
 			includeArchived,
 			...(hostAccess ? { hostAccess: true } : { workspaceIds }),
+			...(sessionId !== undefined ? { sessionId } : {}),
 		})).filter((session) => {
 			authorize(context, { workspaceId: session.workspaceId, sessionId: session.sessionId });
 			return true;
@@ -303,7 +306,9 @@ export function createRemoteApi({
 	}
 
 	async function findAuthorizedSession(context, includeArchived) {
-		const session = (await authorizedSessions(context, includeArchived)).find(({ sessionId }) => sessionId === context.request.params.sessionId);
+		const targetSessionId = context.request.params.sessionId;
+		const session = (await authorizedSessions(context, includeArchived, undefined, targetSessionId))
+			.find(({ sessionId }) => sessionId === targetSessionId);
 		if (!session) throw new ApiProblem(403, "forbidden", "forbidden");
 		authorize(context, { workspaceId: session.workspaceId, sessionId: session.sessionId });
 		return session;
@@ -481,7 +486,7 @@ function publicSession(session) {
 		workspaceId: session.workspaceId,
 		name: sanitizeTerminalText(session.name),
 		state: session.state,
-		...(session.latestAssistantPreview !== undefined && { latestAssistantPreview: sanitizeTerminalText(session.latestAssistantPreview) }),
+		...(typeof session.latestAssistantPreview === "string" && { latestAssistantPreview: sanitizeTerminalText(session.latestAssistantPreview) }),
 		...(typeof session.repoDisplayLabel === "string" && session.repoDisplayLabel && { repoDisplayLabel: sanitizeTerminalText(session.repoDisplayLabel) }),
 		...(session.origin !== undefined && { origin: sanitizeForWire(session.origin) }),
 		...(session.worktreeMode !== undefined && { worktreeMode: session.worktreeMode === "worktree" ? "worktree" : "off" }),
@@ -517,6 +522,20 @@ function sanitizeForWire(value, depth = 0) {
 		return out;
 	}
 	return value;
+}
+
+async function mapBounded(items, concurrency, fn) {
+	if (items.length === 0) return [];
+	const results = new Array(items.length);
+	let next = 0;
+	const workerCount = Math.min(Math.max(1, concurrency), items.length);
+	await Promise.all(Array.from({ length: workerCount }, async () => {
+		while (next < items.length) {
+			const index = next++;
+			results[index] = await fn(items[index], index);
+		}
+	}));
+	return results;
 }
 
 function truncateText(value, maxBytes) {

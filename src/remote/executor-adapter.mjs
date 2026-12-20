@@ -682,11 +682,15 @@ export function createExecutorAdapter({
 		return executorStore.getSessionSnapshot(sessionId);
 	}
 
-	function listSessions({ includeArchived = false, workspaceIds, hostAccess = false } = {}) {
+	function listSessions({ includeArchived = false, workspaceIds, hostAccess = false, sessionId: targetSessionId } = {}) {
 		requireStores();
+		const views = readRoster(root).views;
+		const candidateIds = targetSessionId !== undefined
+			? (views.includes(targetSessionId) ? [targetSessionId] : [])
+			: views;
 		if (isHostUnified) {
 			const allowedWorkspaces = hostAccess === true || workspaceIds === undefined ? null : new Set(workspaceIds);
-			return readRoster(root).views.flatMap((sessionId) => {
+			return candidateIds.flatMap((sessionId) => {
 				const meta = readMeta(root, sessionId);
 				if (!meta) return [];
 				const workspaceId = resolveSessionWorkspaceId(meta, registry);
@@ -703,6 +707,7 @@ export function createExecutorAdapter({
 					state,
 					sessionFile: meta.sessionFile,
 					hostInstanceId: snapshot?.queue?.hostInstanceId ?? null,
+					latestAssistantPreview: snapshot?.latestAssistantPreview ?? null,
 					repoDisplayLabel: snapshot?.repoDisplayLabel,
 					origin: snapshot?.origin,
 					worktreeMode: snapshot?.worktreeMode,
@@ -710,13 +715,21 @@ export function createExecutorAdapter({
 			});
 		}
 		const allowedWorkspaces = workspaceIds === undefined ? null : new Set(workspaceIds);
-		return readRoster(root).views.flatMap((sessionId) => {
+		return candidateIds.flatMap((sessionId) => {
 			const meta = readMeta(root, sessionId);
 			if (meta?.remote?.workerId !== workerId || (allowedWorkspaces && !allowedWorkspaces.has(meta.remote.workspaceId))) return [];
 			const snapshot = executorStore.getSessionSnapshot(sessionId)?.snapshot;
 			const state = snapshot?.archive?.state ?? (readQueue(sessionId).archiveFence ? "archiving" : (meta.archived ? "archived" : "current"));
 			if (state === "archived" && includeArchived !== true) return [];
-			return [{ sessionId, workspaceId: meta.remote.workspaceId, name: meta.name, state, sessionFile: meta.sessionFile, hostInstanceId: snapshot?.queue?.hostInstanceId }];
+			return [{
+				sessionId,
+				workspaceId: meta.remote.workspaceId,
+				name: meta.name,
+				state,
+				sessionFile: meta.sessionFile,
+				hostInstanceId: snapshot?.queue?.hostInstanceId,
+				latestAssistantPreview: snapshot?.latestAssistantPreview ?? null,
+			}];
 		});
 	}
 
@@ -727,7 +740,7 @@ export function createExecutorAdapter({
 			if (!hostAccess && workspaceId !== undefined && resolveSessionWorkspaceId(meta, registry) !== workspaceId) return null;
 			return readBoundedSessionView(meta.sessionFile);
 		}
-		const session = listSessions({ includeArchived: true, ...(workspaceId !== undefined && { workspaceIds: [workspaceId] }) })
+		const session = listSessions({ includeArchived: true, sessionId, ...(workspaceId !== undefined && { workspaceIds: [workspaceId] }) })
 			.find((entry) => entry.sessionId === sessionId);
 		return session ? readBoundedSessionView(session.sessionFile) : null;
 	}

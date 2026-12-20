@@ -21,6 +21,7 @@ export function createAttachRelay({ authorizer, executor }) {
 			const hostAccess = authorizer.hasHostAccess?.(fingerprint) === true;
 			const session = (await executor.listSessions({
 				includeArchived: false,
+				sessionId,
 				...(hostAccess ? { hostAccess: true } : { workspaceIds: authorizer.workspaceIds?.(fingerprint) }),
 			})).find((item) => item.sessionId === sessionId);
 			if (!session || isArchiving(session)) throw new Error("forbidden");

@@ -138,6 +138,8 @@ export interface DashboardDeps {
 		attachTarget?: (id: string) => Promise<unknown>;
 		transcript?: (id: string) => Promise<ReturnType<typeof loadSessionView> & { truncated?: boolean }>;
 		unresolvedOperations?: () => Array<{ requestId: string; notice?: string; sessionId?: string | null }>;
+		isConnected?: () => boolean;
+		lastError?: () => { code: string; status: number | null; message: string; at?: number } | null;
 	};
 	root: string;
 	defaultCwd: string;
@@ -1597,6 +1599,10 @@ export class DashboardComponent implements Component {
 		if (notice) lines.push(clip(t.fg(notice.color, `ⓘ ${notice.text}`), width));
 		const unresolved = this.deps.remoteBackend?.unresolvedOperations?.() ?? [];
 		if (unresolved.length) lines.push(clip(t.fg("warning", `Remote operations unresolved: ${unresolved.map((item) => item.notice ?? "outcome_unknown").join(", ")}`), width));
+		const remoteError = this.deps.remoteBackend?.lastError?.();
+		if (remoteError && this.deps.remoteBackend?.isConnected?.() !== true) {
+			lines.push(clip(t.fg("warning", `Remote sync unavailable: ${remoteError.message}`), width));
+		}
 		lines.push(t.fg(modeColor, "─".repeat(width)));
 		return lines;
 	}

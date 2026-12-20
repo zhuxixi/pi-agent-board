@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import https from "node:https";
+import { sanitizeTerminalText } from "./protocol.mjs";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 45_000;
@@ -40,7 +41,9 @@ export function createRemoteBackend({
 	const workerCache = readJson(join(cacheDir, "worker.json"), {});
 	let generation = workerCache.generation ?? null;
 	let workerId = workerCache.workerId || workerIdFallback;
+	let workerMode = typeof workerCache.mode === "string" && workerCache.mode ? workerCache.mode : null;
 	let connected = false;
+	let lastError = null;
 	let snapshots = readJson(snapshotPath, {});
 	let mutations = readJson(mutationPath, []);
 	let workspacesCache = [];
@@ -121,6 +124,7 @@ export function createRemoteBackend({
 		try {
 			const result = await request("GET", "/v1/workspaces");
 			if (typeof result.workerId === "string" && result.workerId) workerId = result.workerId;
+			workerMode = typeof result.mode === "string" && result.mode ? result.mode : null;
 			if (generation && generation !== result.generation) {
 				for (const id of streams.keys()) closeStream(id);
 				snapshots = {};
@@ -128,7 +132,11 @@ export function createRemoteBackend({
 				save();
 			}
 			generation = result.generation;
-			writeFileSync(join(cacheDir, "worker.json"), JSON.stringify({ generation, workerId }), { mode: 0o600 });
+			writeFileSync(
+				join(cacheDir, "worker.json"),
+				JSON.stringify({ generation, workerId, ...(workerMode ? { mode: workerMode } : {}) }),
+				{ mode: 0o600 },
+			);
 			workspacesCache = result.workspaces ?? [];
 			pruneMutations();
 			for (const mutation of [...mutations]) {
@@ -157,7 +165,8 @@ export function createRemoteBackend({
 				}
 			}
 			save();
-			const list = await request("GET", "/v1/sessions?includeArchived=true");
+			const includeArchived = workerMode !== "host-unified";
+			const list = await request("GET", includeArchived ? "/v1/sessions?includeArchived=true" : "/v1/sessions");
 			const seen = new Set();
 			for (const session of list.sessions ?? []) {
 				const id = session.sessionId;
@@ -168,12 +177,14 @@ export function createRemoteBackend({
 				if (isArchived(entry)) { entry.stale = false; closeStream(id); }
 				else ensureStream(id);
 			}
-			// Only the complete authorized catalog can evict an archived row.
+			// Only the complete authorized catalog can evict a removed or archived row.
 			for (const id of Object.keys(snapshots)) if (!seen.has(id)) { delete snapshots[id]; closeStream(id); }
 			connected = true;
+			lastError = null;
 			save();
 		} catch (error) {
 			connected = false;
+			lastError = formatRefreshError(error, now());
 			for (const entry of Object.values(snapshots)) entry.stale = true;
 			save();
 		}
@@ -224,7 +235,20 @@ export function createRemoteBackend({
 					const event = frame.split("\n").find((line) => line.startsWith("event: "))?.slice(7);
 					const dataLine = frame.split("\n").find((line) => line.startsWith("data: "))?.slice(6);
 					if (!dataLine || !["snapshot", "session_updated"].includes(event)) continue;
-					try { const data = JSON.parse(dataLine); const current = snapshots[id] ?? { snapshot: {} }; current.snapshot = data.snapshot; current.cursor = data.cursor ?? null; current.stale = false; snapshots[id] = current; connected = true; save(); } catch {}
+					try {
+						const data = JSON.parse(dataLine);
+						const current = snapshots[id] ?? { snapshot: {} };
+						current.snapshot = data.snapshot;
+						current.cursor = data.cursor ?? null;
+						current.stale = false;
+						snapshots[id] = current;
+						if (isArchived(current)) {
+							closeStream(id);
+							if (workerMode === "host-unified") delete snapshots[id];
+						}
+						connected = true;
+						save();
+					} catch {}
 				}
 			});
 		});
@@ -315,9 +339,20 @@ export function createRemoteBackend({
 		attachTls: () => ({ cert: certificate.cert ?? certificate, key: certificate.key, ca, rejectUnauthorized: true, servername: url.hostname }),
 		refresh,
 		isConnected: () => connected,
+		lastError: () => (lastError ? { ...lastError } : null),
 		unresolvedOperations: () => mutations.map(({ requestId, kind, sessionId, notice, generation }) => ({ requestId, kind, sessionId, notice, generation })),
 		async close() { closed = true; for (const timer of retryTimers) clearTimeout(timer); retryTimers.clear(); for (const id of [...streams.keys()]) closeStream(id); agent.destroy(); if (refreshing) await refreshing.catch(() => {}); },
 	};
+}
+
+function formatRefreshError(error, at) {
+	const status = Number.isInteger(error?.status) ? error.status : null;
+	const rawCode = typeof error?.code === "string" && error.code ? error.code : null;
+	const code = rawCode ? sanitizeTerminalText(rawCode).slice(0, 80) : null;
+	const message = status !== null
+		? (code && code !== `remote_http_${status}` ? `${code} (HTTP ${status})` : `HTTP ${status}`)
+		: (code ?? "connection_failed");
+	return { code: code ?? (status !== null ? `remote_http_${status}` : "connection_failed"), status, message, at };
 }
 
 function mutationErrorNotice(error) {
