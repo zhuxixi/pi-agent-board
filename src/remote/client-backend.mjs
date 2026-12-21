@@ -43,10 +43,12 @@ export function createRemoteBackend({
 	let generation = workerCache.generation ?? null;
 	let workerId = workerCache.workerId || workerIdFallback;
 	let workerMode = typeof workerCache.mode === "string" && workerCache.mode ? workerCache.mode : null;
+	let workerHostAccess = workerCache.hostAccess === true;
 	const remoteHostLabel = typeof remoteLabel === "string" && remoteLabel.trim()
 		? sanitizeTerminalText(remoteLabel).trim().slice(0, 32) || null
 		: null;
 	let prewarmSupported = true;
+	let hostContextSupported = true;
 	let connected = false;
 	let lastError = null;
 	let snapshots = readJson(snapshotPath, {});
@@ -134,6 +136,7 @@ export function createRemoteBackend({
 			const result = await request("GET", "/v1/workspaces");
 			if (typeof result.workerId === "string" && result.workerId) workerId = result.workerId;
 			workerMode = typeof result.mode === "string" && result.mode ? result.mode : null;
+			workerHostAccess = workerMode === "host-unified" && result.hostAccess === true;
 			if (generation && generation !== result.generation) {
 				for (const id of streams.keys()) closeStream(id);
 				snapshots = {};
@@ -143,7 +146,12 @@ export function createRemoteBackend({
 			generation = result.generation;
 			writeFileSync(
 				join(cacheDir, "worker.json"),
-				JSON.stringify({ generation, workerId, ...(workerMode ? { mode: workerMode } : {}) }),
+				JSON.stringify({
+					generation,
+					workerId,
+					...(workerMode ? { mode: workerMode } : {}),
+					...(workerHostAccess ? { hostAccess: true } : {}),
+				}),
 				{ mode: 0o600 },
 			);
 			workspacesCache = result.workspaces ?? [];
@@ -334,11 +342,67 @@ export function createRemoteBackend({
 	return {
 		rows: () => { void refresh(); return cachedRows(); },
 		workspaces: async () => { await refresh(); return workspacesCache; },
+		mode: () => workerMode,
+		hasHostAccess: () => workerMode === "host-unified" && workerHostAccess === true,
+		hostLabel: () => remoteHostLabel ?? workerId ?? null,
+		hostLaunchContext: async (cwd) => {
+			if (!generation) await refresh();
+			if (closed || workerMode !== "host-unified" || !workerHostAccess || !hostContextSupported) {
+				return { supported: false, context: null };
+			}
+			const query = typeof cwd === "string" && cwd.trim() ? `?cwd=${encodeURIComponent(cwd.trim())}` : "";
+			try {
+				const context = await request("GET", `/v1/host/launch-context${query}`);
+				return { supported: true, context };
+			} catch (error) {
+				if (error?.status === 404 || error?.status === 405 || error?.status === 501) {
+					hostContextSupported = false;
+					return { supported: false, context: null };
+				}
+				if (error?.status === 403) {
+					return { supported: false, context: null };
+				}
+				return { supported: true, context: null, error: formatRefreshError(error, now()).message };
+			}
+		},
+		listHostDirs: async (prefix, limit = 12) => {
+			if (!generation) await refresh();
+			if (closed || workerMode !== "host-unified" || !workerHostAccess || !hostContextSupported) {
+				return { supported: false, suggestions: [] };
+			}
+			const rawPrefix = typeof prefix === "string" ? prefix : "";
+			const cappedLimit = Math.min(32, Math.max(1, Number.isInteger(limit) ? limit : 12));
+			try {
+				const res = await request("GET", `/v1/host/dirs?prefix=${encodeURIComponent(rawPrefix)}&limit=${cappedLimit}`);
+				const suggestions = Array.isArray(res?.suggestions)
+					? res.suggestions.filter((item) => typeof item === "string" && item.length > 0)
+					: [];
+				return { supported: true, suggestions };
+			} catch (error) {
+				if (error?.status === 404 || error?.status === 405 || error?.status === 501) {
+					hostContextSupported = false;
+					return { supported: false, suggestions: [] };
+				}
+				return { supported: error?.status !== 403, suggestions: [] };
+			}
+		},
 		dispatch: async (text, opts = {}) => {
 			if (!generation) await refresh();
-			if (opts.repoPath) return mutate("create", null, { repoPath: opts.repoPath, prompt: text });
+			const prefs = {
+				...(typeof opts.model === "string" && opts.model ? { model: opts.model } : {}),
+				...(typeof opts.thinkingLevel === "string" && opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+			};
+			if (opts.cwd) {
+				return mutate("create", null, {
+					cwd: opts.cwd,
+					prompt: text,
+					...(opts.worktree === true ? { worktree: true } : {}),
+					...prefs,
+				});
+			}
+			if (opts.repoPath) return mutate("create", null, { repoPath: opts.repoPath, prompt: text, ...prefs });
 			if (!opts.workspaceId) return { ok: false, error: "Select a workspace" };
-			return mutate("create", null, { workspaceId: opts.workspaceId, prompt: text });
+			return mutate("create", null, { workspaceId: opts.workspaceId, prompt: text, ...prefs });
 		},
 		reply: (id, text) => mutate("follow_up", id, { prompt: text }),
 		stop: (id, expectedRunId) => {

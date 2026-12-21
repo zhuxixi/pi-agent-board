@@ -162,7 +162,6 @@ export function listAllowedHostDirectories(
 	const resolved = expanded
 		? (isAbsolute(expanded) ? resolve(expanded) : resolve(baseHome, expanded))
 		: baseHome;
-	const trailingSep = raw.endsWith(sep) || raw.endsWith("/");
 
 	const out = [];
 	const seen = new Set();
@@ -195,9 +194,8 @@ export function listAllowedHostDirectories(
 
 	if (targetContainedLexically && isExistingAllowedDir(resolved)) {
 		pushAllowed(resolved);
-		const searchDir = trailingSep ? resolved : resolved;
 		appendChildDirectories({
-			searchDir,
+			searchDir: resolved,
 			fragment: "",
 			realRoots,
 			out,

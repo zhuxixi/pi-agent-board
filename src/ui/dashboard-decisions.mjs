@@ -56,29 +56,39 @@ export function replyNotice(res) {
 
 export const LOCAL_LAUNCH_TARGET = "__local__";
 export const LOCAL_LAUNCH_DISPLAY_NAME = "Local (this machine)";
+export const HOST_UNIFIED_LAUNCH_TARGET = "__remote_host__";
 
 /**
- * Build workspace picker entries for the launch dialog (issue #332).
- * Remote workspaces appear first so index 0 selects the first loaded remote
- * workspace; an explicit local opt-in entry is appended for starting local
- * sessions even when a remote backend is configured.
+ * Build workspace/target picker entries for the launch dialog (issues #332, #346).
+ * When `hostUnified` is true, the remote workstation target appears first so
+ * index 0 targets the remote host directly; registered workspaces follow, and
+ * an explicit local opt-in entry is appended last.
  *
  * @param {Array<{ workspaceId: string, displayName?: string }>} remoteWorkspaces
- * @param {{ hasRemoteBackend?: boolean }} [opts]
- * @returns {Array<{ workspaceId: string, displayName: string, kind: "remote" | "local" }>}
+ * @param {{ hasRemoteBackend?: boolean, hostUnified?: boolean, hostLabel?: string | null }} [opts]
+ * @returns {Array<{ workspaceId: string, displayName: string, kind: "remote-host" | "remote" | "local" }>}
  */
-export function buildLaunchWorkspaceChoices(remoteWorkspaces, { hasRemoteBackend = false } = {}) {
+export function buildLaunchWorkspaceChoices(remoteWorkspaces, { hasRemoteBackend = false, hostUnified = false, hostLabel = null } = {}) {
 	if (!hasRemoteBackend) return [];
 	const remote = Array.isArray(remoteWorkspaces)
 		? remoteWorkspaces
-			.filter((item) => item && typeof item.workspaceId === "string" && item.workspaceId.length > 0 && item.workspaceId !== LOCAL_LAUNCH_TARGET)
+			.filter((item) => item && typeof item.workspaceId === "string" && item.workspaceId.length > 0
+				&& item.workspaceId !== LOCAL_LAUNCH_TARGET && item.workspaceId !== HOST_UNIFIED_LAUNCH_TARGET)
 			.map((item) => ({
 				workspaceId: item.workspaceId,
 				displayName: typeof item.displayName === "string" && item.displayName.length > 0 ? item.displayName : item.workspaceId,
 				kind: /** @type {"remote"} */ ("remote"),
 			}))
 		: [];
+	const hostChoice = hostUnified
+		? [{
+			workspaceId: HOST_UNIFIED_LAUNCH_TARGET,
+			displayName: typeof hostLabel === "string" && hostLabel.trim() ? `${hostLabel.trim()} (remote host)` : "Remote host",
+			kind: /** @type {"remote-host"} */ ("remote-host"),
+		}]
+		: [];
 	return [
+		...hostChoice,
 		...remote,
 		{
 			workspaceId: LOCAL_LAUNCH_TARGET,
@@ -89,18 +99,22 @@ export function buildLaunchWorkspaceChoices(remoteWorkspaces, { hasRemoteBackend
 }
 
 /**
- * Decide whether launch confirmation dispatches remotely, locally, or blocks
- * without silently falling back to local when remote workspaces fail to load.
+ * Decide whether launch confirmation dispatches to a remote host-unified
+ * workstation, a registered remote workspace, locally, or blocks without
+ * silently falling back to local when remote workspaces fail to load.
  *
  * @param {{
  *   hasRemoteBackend: boolean,
- *   selectedChoice?: { workspaceId: string, kind?: "remote" | "local" } | null,
+ *   selectedChoice?: { workspaceId: string, kind?: "remote-host" | "remote" | "local" } | null,
  *   explicitLocal?: boolean,
  * }} input
- * @returns {{ target: "remote", workspaceId: string } | { target: "local" } | { target: "blocked", warning: string }}
+ * @returns {{ target: "remote-host" } | { target: "remote", workspaceId: string } | { target: "local" } | { target: "blocked", warning: string }}
  */
 export function resolveLaunchTarget({ hasRemoteBackend, selectedChoice = null, explicitLocal = false }) {
 	if (!hasRemoteBackend) return { target: "local" };
+	if (selectedChoice?.workspaceId === HOST_UNIFIED_LAUNCH_TARGET) {
+		return { target: "remote-host" };
+	}
 	if (selectedChoice?.workspaceId === LOCAL_LAUNCH_TARGET) {
 		return explicitLocal
 			? { target: "local" }
@@ -110,4 +124,69 @@ export function resolveLaunchTarget({ hasRemoteBackend, selectedChoice = null, e
 		return { target: "remote", workspaceId: selectedChoice.workspaceId };
 	}
 	return { target: "blocked", warning: "Select a workspace" };
+}
+
+/**
+ * Compute the ordered list of interactive fields for the Start session dialog
+ * (issue #346). Index 0 is always the bottom Start button; when a remote
+ * backend is configured, `workspace` is placed first (index 1) so the user
+ * chooses the target machine before cwd/worktree/model/thinking.
+ *
+ * @param {{
+ *   hasRemoteBackend: boolean,
+ *   targetKind: "local" | "remote-host" | "remote" | "blocked",
+ *   hasRemoteModels?: boolean,
+ * }} input
+ * @returns {Array<"start" | "workspace" | "cwd" | "worktree" | "model" | "thinking" | "action">}
+ */
+export function buildLaunchFields({ hasRemoteBackend, targetKind, hasRemoteModels = false }) {
+	if (!hasRemoteBackend) {
+		return ["start", "cwd", "model", "thinking", "action"];
+	}
+	if (targetKind === "local") {
+		return ["start", "workspace", "cwd", "model", "thinking", "action"];
+	}
+	if (targetKind === "remote-host") {
+		return ["start", "workspace", "cwd", "worktree", "model", "thinking", "action"];
+	}
+	if (targetKind === "remote" && hasRemoteModels) {
+		return ["start", "workspace", "model", "thinking", "action"];
+	}
+	return ["start", "workspace", "action"];
+}
+
+/**
+ * Format a path with a leading `~` relative to `homeDir` (host-aware so remote
+ * Linux paths never get formatted against a local macOS/Windows `$HOME`).
+ * @param {string} pathValue
+ * @param {string | null | undefined} homeDir
+ */
+export function formatDisplayPath(pathValue, homeDir) {
+	const raw = String(pathValue ?? "");
+	if (!raw || !homeDir) return raw;
+	const trimmedHome = homeDir.endsWith("/") || homeDir.endsWith("\\") ? homeDir.slice(0, -1) : homeDir;
+	if (!trimmedHome) return raw;
+	if (raw === trimmedHome) return "~";
+	if (raw.startsWith(`${trimmedHome}/`) || raw.startsWith(`${trimmedHome}\\`)) {
+		return `~${raw.slice(trimmedHome.length)}`;
+	}
+	return raw;
+}
+
+/**
+ * Expand a leading `~` or `~/` path against a target host's `homeDir`.
+ * @param {string} input
+ * @param {string | null | undefined} homeDir
+ */
+export function expandPathWithHome(input, homeDir) {
+	const raw = String(input ?? "").trim();
+	if (!raw || !homeDir) return raw;
+	const trimmedHome = homeDir.endsWith("/") || homeDir.endsWith("\\") ? homeDir.slice(0, -1) : homeDir;
+	if (!trimmedHome) return raw;
+	if (raw === "~") return trimmedHome;
+	if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+		const sep = trimmedHome.includes("\\") ? "\\" : "/";
+		return `${trimmedHome}${sep}${raw.slice(2)}`;
+	}
+	return raw;
 }

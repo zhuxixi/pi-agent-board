@@ -7,9 +7,10 @@ import test from "node:test";
 const ROOT_DIR = fileURLToPath(new URL("../", import.meta.url));
 const PROBE = join(ROOT_DIR, "test-support", "launch-field-wrap-probe.ts");
 
-// Issue #314: arrow keys must wrap over the fields the launch dialog actually
-// renders. Local mode has no workspace field, so Down from action returns to
-// the Start button instead of focusing an invisible field.
+// Issues #314, #346: arrow keys must wrap over the fields the launch dialog
+// actually renders as interactive. Local mode has no workspace field; remote
+// mode places workspace first, skips read-only remote placeholders on
+// isolated-worker, and exposes cwd/worktree/model/thinking on host-unified.
 test("launch dialog arrow keys wrap over rendered fields", () => {
 	const out = execFileSync(process.execPath, ["--experimental-transform-types", PROBE], {
 		encoding: "utf8",
@@ -18,6 +19,14 @@ test("launch dialog arrow keys wrap over rendered fields", () => {
 	const result = JSON.parse(out);
 	assert.deepEqual(result.localSequence, [0, 4, 0, 4], "local: action -> Start -> action");
 	assert.equal(result.localRendersWorkspace, false, "local mode renders no workspace field");
-	assert.deepEqual(result.remoteSequence, [0, 5, 0, 5], "remote: action -> workspace -> Start -> workspace");
+	assert.deepEqual(result.remoteSequence, [0, 1, 2, 0, 2], "isolated remote: Start -> workspace -> action -> Start -> action");
 	assert.equal(result.remoteRendersWorkspace, true, "remote mode renders the workspace field");
+	assert.equal(result.remoteWorkspaceBeforeCwd, true, "workspace field appears first, before cwd");
+	assert.equal(result.remoteShowsWorktreePlaceholder, true, "isolated remote shows remote worktree placeholder instead of local cwd");
+	assert.equal(result.remoteShowsModelDefaultPlaceholder, true, "isolated remote shows remote host default instead of local model/thinking");
+	assert.equal(result.remoteLeaksLocalRoot, false, "isolated remote dialog must never display local root cwd");
+	assert.deepEqual(result.hostUnifiedSequence, [0, 6, 0, 6], "host-unified remote: wraps 7 interactive fields (0..6)");
+	assert.equal(result.hostUnifiedRendersWorktree, true, "host-unified renders direct-cwd worktree toggle");
+	assert.equal(result.hostUnifiedRendersRemoteCwd, true, "host-unified formats remote cwd relative to remote homeDir");
+	assert.equal(result.hostUnifiedRendersRemoteModel, true, "host-unified renders remote host model");
 });
