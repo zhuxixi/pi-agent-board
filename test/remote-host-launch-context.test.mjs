@@ -121,6 +121,14 @@ test("Issue #346: listAllowedHostDirectories browses inside bounds, expands ~, a
 		join(realHome, "beta-proj"),
 	]);
 
+	// Trailing slash on an existing directory lists that directory and its children.
+	mkdirSync(join(homeDir, "beta-proj", "nested"), { recursive: true });
+	const withTrailingSlash = listAllowedHostDirectories("~/beta-proj/", { homeDir, allowedRoots: [allowedExtra] });
+	assert.deepEqual(withTrailingSlash, [
+		join(realHome, "beta-proj"),
+		join(realHome, "beta-proj", "nested"),
+	]);
+
 	// Outside prefix leaks nothing.
 	assert.deepEqual(listAllowedHostDirectories(outsideDir, { homeDir, allowedRoots: [allowedExtra] }), []);
 

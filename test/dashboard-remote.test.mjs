@@ -11,7 +11,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createRemoteBackend } from "../src/remote/client-backend.mjs";
 import { groupRowsByFolder, rowView } from "../src/core/rows.mjs";
 import {
+	buildLaunchFields,
 	buildLaunchWorkspaceChoices,
+	expandPathWithHome,
+	formatDisplayPath,
+	HOST_UNIFIED_LAUNCH_TARGET,
 	LOCAL_LAUNCH_DISPLAY_NAME,
 	LOCAL_LAUNCH_TARGET,
 	resolveLaunchTarget,
@@ -352,6 +356,9 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.equal(result.localDispatchesWhenMissingWorkspace, 0, "remote mode must not silently fall back to local dispatch");
 	assert.equal(result.missingWorkspaceWarning, "Select a workspace");
 	assert.equal(result.selectedAfterRemoteDispatch, "remote:worker-a:sess-1");
+	assert.equal(result.localCwdStatsCountAfterRemoteDispatch, 0, "remote dispatch must not pollute local cwd-stats");
+	assert.match(result.isolatedLaunchRendered, /\(remote worktree: Workspace\)/);
+	assert.match(result.isolatedLaunchRendered, /model\s+\(remote host default\)/);
 	assert.equal(result.selectedWorkspaceAfterAsyncLoad, LOCAL_LAUNCH_TARGET, "explicit local choice survives async workspaces resolution");
 	assert.equal(result.explicitLocalAfterCwdChange, true, "explicit local choice survives selectLaunchCwd");
 	assert.equal(result.localDispatchesAfterExplicitOptIn, 1);
@@ -367,6 +374,39 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.match(result.renderedWithRemoteError, /Remote sync unavailable: executor_unavailable \(HTTP 503\)/);
 	assert.match(result.renderedWithRemoteErrorWhileConnected, /Remote sync unavailable: executor_unavailable \(HTTP 503\)/);
 	assert.doesNotMatch(result.renderedAfterRemoteRecovery, /Remote sync unavailable:/);
+
+	// Issue #346 host-unified launch dialog UX assertions.
+	assert.match(result.hostDialogInitial, /workspace 7700K \(remote host\)/);
+	assert.match(result.hostDialogInitial, /cwd\s+~\/notes/);
+	assert.match(result.hostDialogInitial, /worktree\s+off \(direct cwd\)/);
+	assert.match(result.hostDialogInitial, /model\s+deepseek\/deepseek-flash/);
+	assert.match(result.hostDialogInitial, /thinking\s+max/);
+	assert.match(result.hostCwdFavoritesRender, /远端常用目录/);
+	assert.match(result.hostCwdFavoritesRender, /~\/notes\s+5×/);
+	assert.deepEqual(result.hostDirPrefixes, ["~/git-repo/z"]);
+	assert.deepEqual(result.hostContextCwds, [null, "/home/elling/git-repo/zima", null]);
+	assert.match(result.hostDialogAfterRemoteCwd, /cwd\s+~\/git-repo\/zima/);
+	assert.match(result.hostDialogAfterRemoteCwd, /model\s+zai-coding-cn\/glm-5\.4/);
+	assert.match(result.hostDialogAfterRemoteCwd, /thinking\s+medium/);
+	assert.deepEqual(result.hostDispatches, [{
+		text: "run on 7700k",
+		opts: {
+			cwd: "/home/elling/git-repo/zima",
+			worktree: true,
+			model: "zai-coding-cn/glm-5.4",
+			thinkingLevel: "medium",
+		},
+	}]);
+	assert.deepEqual(result.hostDoneResults, [{
+		action: "attach",
+		viewId: "host-new-1",
+		stopFirst: false,
+		remote: true,
+		rowKey: "remote:7700k:host-new-1",
+	}]);
+	assert.match(result.hostDialogSwitchedLocal, /workspace Local \(this machine\)/);
+	assert.match(result.hostDialogSwitchedLocal, /model\s+local-prov\/local-model/);
+	assert.doesNotMatch(result.hostDialogSwitchedLocal, /worktree/);
 });
 
 test("Issue #340: host-unified client requests active sessions only, surfaces 503 lastError, and clears it on recovery", async (t) => {
@@ -654,4 +694,125 @@ test("Issue #343: attachTarget skips GET /v1/sessions/:id when cached, prewarmHo
 	assert.equal(f.backend.lastError(), null);
 	streamRes.write(": heartbeat\n\n");
 	await waitFor(() => readCache(f.cacheDir)["cold-1"]?.stale === false);
+});
+
+test("Issue #346: dashboard-decisions pure helpers for host-unified targets, field ordering, and host-aware path formatting", () => {
+	const hostChoices = buildLaunchWorkspaceChoices([{ workspaceId: "ws1", displayName: "WS 1" }], {
+		hasRemoteBackend: true,
+		hostUnified: true,
+		hostLabel: "7700K",
+	});
+	assert.deepEqual(hostChoices, [
+		{ workspaceId: HOST_UNIFIED_LAUNCH_TARGET, displayName: "7700K (remote host)", kind: "remote-host" },
+		{ workspaceId: "ws1", displayName: "WS 1", kind: "remote" },
+		{ workspaceId: LOCAL_LAUNCH_TARGET, displayName: LOCAL_LAUNCH_DISPLAY_NAME, kind: "local" },
+	]);
+	assert.deepEqual(
+		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: hostChoices[0], explicitLocal: false }),
+		{ target: "remote-host" },
+	);
+	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: false, targetKind: "local" }), ["start", "cwd", "model", "thinking", "action"]);
+	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "local" }), ["start", "workspace", "cwd", "model", "thinking", "action"]);
+	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "remote-host" }), ["start", "workspace", "cwd", "worktree", "model", "thinking", "action"]);
+	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "remote", hasRemoteModels: true }), ["start", "workspace", "model", "thinking", "action"]);
+	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "remote", hasRemoteModels: false }), ["start", "workspace", "action"]);
+	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "blocked" }), ["start", "workspace", "action"]);
+
+	assert.equal(formatDisplayPath("/home/elling", "/home/elling"), "~");
+	assert.equal(formatDisplayPath("/home/elling/proj", "/home/elling"), "~/proj");
+	assert.equal(formatDisplayPath("/home/elling2/proj", "/home/elling"), "/home/elling2/proj");
+	assert.equal(expandPathWithHome("~", "/home/elling"), "/home/elling");
+	assert.equal(expandPathWithHome("~/proj", "/home/elling"), "/home/elling/proj");
+	assert.equal(expandPathWithHome("/srv/repos", "/home/elling"), "/srv/repos");
+});
+
+test("Issue #346: client-backend hostLaunchContext, listHostDirs, extended dispatch, and 404 fallback on older servers", async (t) => {
+	const seenRequests = [];
+	const postedBodies = [];
+	let hostEndpointsStatus = 200;
+	const f = await fakeRemote(t, (req, res) => {
+		seenRequests.push(`${req.method} ${req.url}`);
+		if (req.url === "/v1/workspaces") {
+			return json(res, { workerId: "7700k", generation: "g1", mode: "host-unified", hostAccess: true, workspaces: [] });
+		}
+		if (req.method === "GET" && req.url === "/v1/sessions") {
+			return json(res, { sessions: [] });
+		}
+		if (req.url.startsWith("/v1/host/launch-context")) {
+			if (hostEndpointsStatus === 404) {
+				res.writeHead(404, { "content-type": "application/json" });
+				res.end(JSON.stringify({ code: "unknown_route" }));
+				return;
+			}
+			return json(res, {
+				homeDir: "/home/elling",
+				defaultCwd: "/home/elling/app",
+				allowedRoots: ["/home/elling"],
+				favorites: [{ path: "/home/elling/app", count: 4 }],
+				defaultModel: "deepseek/deepseek-flash",
+				defaultThinking: "max",
+				scopeSource: "scoped",
+				choices: [{ model: { provider: "deepseek", id: "deepseek-flash", reasoning: true } }],
+				thinkingOptions: ["off", "max"],
+			});
+		}
+		if (req.url.startsWith("/v1/host/dirs")) {
+			if (hostEndpointsStatus === 404) {
+				res.writeHead(404, { "content-type": "application/json" });
+				res.end(JSON.stringify({ code: "unknown_route" }));
+				return;
+			}
+			return json(res, { suggestions: ["/home/elling/app", "/home/elling/app-2"] });
+		}
+		if (req.method === "POST" && req.url === "/v1/sessions") {
+			let body = "";
+			req.on("data", (chunk) => { body += chunk; });
+			req.on("end", () => {
+				postedBodies.push(JSON.parse(body));
+				json(res, { sessionId: "s-host-1", state: "observed", requestId: req.headers["idempotency-key"] });
+			});
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	}, { remoteLabel: "7700K" });
+
+	await f.backend.refresh();
+	assert.equal(f.backend.mode(), "host-unified");
+	assert.equal(f.backend.hasHostAccess(), true);
+	assert.equal(f.backend.hostLabel(), "7700K");
+
+	const ctx = await f.backend.hostLaunchContext("/home/elling/app");
+	assert.equal(ctx.supported, true);
+	assert.equal(ctx.context.defaultCwd, "/home/elling/app");
+	assert.ok(seenRequests.includes("GET /v1/host/launch-context?cwd=%2Fhome%2Felling%2Fapp"));
+
+	const dirs = await f.backend.listHostDirs("~/app", 8);
+	assert.equal(dirs.supported, true);
+	assert.deepEqual(dirs.suggestions, ["/home/elling/app", "/home/elling/app-2"]);
+	assert.ok(seenRequests.includes("GET /v1/host/dirs?prefix=~%2Fapp&limit=8"));
+
+	const created = await f.backend.dispatch("do work", {
+		cwd: "/home/elling/app",
+		worktree: true,
+		model: "deepseek/deepseek-flash",
+		thinkingLevel: "max",
+	});
+	assert.equal(created.ok, true);
+	assert.equal(created.rowKey, "remote:7700k:s-host-1");
+	assert.deepEqual(postedBodies, [{
+		cwd: "/home/elling/app",
+		prompt: "do work",
+		worktree: true,
+		model: "deepseek/deepseek-flash",
+		thinkingLevel: "max",
+	}]);
+
+	// Older server returning 404 permanently disables further /v1/host/* requests cleanly.
+	hostEndpointsStatus = 404;
+	const fallbackCtx = await f.backend.hostLaunchContext();
+	assert.deepEqual(fallbackCtx, { supported: false, context: null });
+	const countBeforeSkip = seenRequests.length;
+	assert.deepEqual(await f.backend.listHostDirs("~"), { supported: false, suggestions: [] });
+	assert.equal(seenRequests.length, countBeforeSkip, "cached unsupported flag skips redundant 404 calls");
 });

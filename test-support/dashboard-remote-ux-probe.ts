@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { readCwdStats } from "../src/core/cwd-stats.mjs";
 import { DashboardComponent } from "../src/ui/dashboard.ts";
 import { PtyAttachComponent } from "../src/ui/pty-attach.ts";
 import { EventEmitter } from "node:events";
@@ -69,13 +70,17 @@ let workspacesDelayMs = 0;
 let remoteConnected = true;
 let remoteLastError: { code: string; status: number | null; message: string } | null = null;
 const remotePrewarmCalls: string[] = [];
+const remoteDispatchCalls: Array<{ text: string; opts: any }> = [];
 const remoteBackend: any = {
 	rows: () => [remoteRow, remoteColdRow],
 	workspaces: async () => {
 		if (workspacesDelayMs > 0) await sleep(workspacesDelayMs);
 		return workspacesResponse;
 	},
-	dispatch: async () => ({ ok: true, viewId: "sess-1", rowKey: "remote:worker-a:sess-1" }),
+	dispatch: async (text: string, opts: any) => {
+		remoteDispatchCalls.push({ text, opts });
+		return { ok: true, viewId: "sess-1", rowKey: "remote:worker-a:sess-1" };
+	},
 	reply: async () => ({ ok: true }),
 	stop: async () => ({ ok: true }),
 	archive: async () => ({ ok: true }),
@@ -117,20 +122,22 @@ try {
 	const missingWorkspaceWarning = dashboard.flash?.text ?? "";
 	const localDispatchesWhenMissingWorkspace = localDispatches;
 
-	// 2. Once a workspace is selected, remote dispatch focuses the remote rowKey.
+	// 2. Once a workspace is selected, remote dispatch focuses the remote rowKey and never pollutes local cwd-stats.
 	workspacesResponse = [{ workspaceId: "ws", displayName: "Workspace" }];
 	dashboard.openLaunchDialog();
 	await sleep(20);
+	const isolatedLaunchRendered = dashboard.renderLaunch(120).join("\n");
 	dashboard.confirmLaunch();
 	await sleep(20);
 	const selectedAfterRemoteDispatch = dashboard.selectedId;
+	const localCwdStatsCountAfterRemoteDispatch = Object.keys(readCwdStats(root).entries).length;
 
 	// 3. Explicit "Local (this machine)" opt-in survives delayed remote workspaces resolution and selectLaunchCwd.
 	workspacesDelayMs = 30;
 	dashboard.setInput("run locally on purpose");
 	dashboard.openLaunchDialog();
-	// Before workspaces resolve, open workspace picker (field 5) and press Enter to pick Local (this machine).
-	dashboard.launch.fieldIndex = 5;
+	// Before workspaces resolve, open workspace picker (now field 1, first field!) and press Enter to pick Local (this machine).
+	dashboard.launch.fieldIndex = 1;
 	dashboard.activateLaunchField();
 	dashboard.handleLaunchKey("\r");
 	// Wait for delayed workspaces() promise to settle; explicitLocal choice must stay selected.
@@ -172,10 +179,124 @@ try {
 	attachComp.dispose();
 
 	dashboard.dispose();
+
+	// 7. Host-unified remote launch dialog (issue #346): remote target first, remote favorites & live dir browse,
+	// project-scoped remote models/thinking, worktree toggle, local target switch, and remote start & attach.
+	const hostContextCwds: Array<string | undefined> = [];
+	const hostDirPrefixes: string[] = [];
+	const hostDispatches: Array<{ text: string; opts: any }> = [];
+	const doneResults: any[] = [];
+	const hostUnifiedBackend: any = {
+		rows: () => [],
+		workspaces: async () => [],
+		hasHostAccess: () => true,
+		hostLabel: () => "7700K",
+		hostLaunchContext: async (cwd?: string) => {
+			hostContextCwds.push(cwd);
+			if (cwd === "/home/elling/git-repo/zima") {
+				return {
+					supported: true,
+					context: {
+						homeDir: "/home/elling",
+						defaultCwd: "/home/elling/git-repo/zima",
+						favorites: [
+							{ path: "/home/elling/notes", count: 5 },
+							{ path: "/home/elling", count: 1 },
+						],
+						defaultModel: "zai-coding-cn/glm-5.4",
+						defaultThinking: "medium",
+						scopeSource: "scoped",
+						choices: [
+							{ model: { provider: "zai-coding-cn", id: "glm-5.4", reasoning: true }, thinkingLevel: "medium" },
+							{ model: { provider: "deepseek", id: "deepseek-flash", reasoning: true } },
+						],
+						thinkingOptions: ["off", "low", "medium", "high", "max"],
+					},
+				};
+			}
+			return {
+				supported: true,
+				context: {
+					homeDir: "/home/elling",
+					defaultCwd: "/home/elling/notes",
+					favorites: [
+						{ path: "/home/elling/notes", count: 5 },
+						{ path: "/home/elling", count: 1 },
+					],
+					defaultModel: "deepseek/deepseek-flash",
+					defaultThinking: "max",
+					scopeSource: "scoped",
+					choices: [
+						{ model: { provider: "deepseek", id: "deepseek-flash", reasoning: true } },
+						{ model: { provider: "zai-coding-cn", id: "glm-5.4", reasoning: true } },
+					],
+					thinkingOptions: ["off", "low", "medium", "high", "max"],
+				},
+			};
+		},
+		listHostDirs: async (prefix: string) => {
+			hostDirPrefixes.push(prefix);
+			return { supported: true, suggestions: ["/home/elling/git-repo/zima"] };
+		},
+		dispatch: async (text: string, opts: any) => {
+			hostDispatches.push({ text, opts });
+			return { ok: true, viewId: "host-new-1", rowKey: "remote:7700k:host-new-1" };
+		},
+		reply: async () => ({ ok: true }),
+		stop: async () => ({ ok: true }),
+		archive: async () => ({ ok: true }),
+		isConnected: () => true,
+		lastError: () => null,
+	};
+	const hostDash: any = new DashboardComponent(tui, theme, {} as never, (result) => { doneResults.push(result); }, {
+		service,
+		remoteBackend: hostUnifiedBackend,
+		root,
+		defaultCwd: root,
+		availableModels: [{ provider: "local-prov", id: "local-model", reasoning: false }],
+		currentModel: { provider: "local-prov", id: "local-model", reasoning: false },
+		currentThinkingLevel: "off",
+	});
+	hostDash.setInput("run on 7700k");
+	hostDash.openLaunchDialog();
+	await sleep(30);
+	const hostDialogInitial = hostDash.renderLaunch(120).join("\n");
+
+	// Open cwd picker (field 2), type a non-favorite path to trigger remote dir browse, then select it.
+	hostDash.launch.fieldIndex = 2;
+	hostDash.activateLaunchField();
+	const hostCwdFavoritesRender = hostDash.renderLaunch(120).join("\n");
+	for (const ch of "~/git-repo/z") hostDash.handleLaunchKey(ch);
+	await sleep(140);
+	hostDash.handleLaunchKey("\r"); // select /home/elling/git-repo/zima
+	await sleep(30);
+	const hostDialogAfterRemoteCwd = hostDash.renderLaunch(120).join("\n");
+
+	// Toggle worktree (field 3) -> on, and toggle action (field 6) -> start & attach, then launch!
+	hostDash.launch.fieldIndex = 3;
+	hostDash.activateLaunchField();
+	hostDash.launch.fieldIndex = 6;
+	hostDash.activateLaunchField();
+	hostDash.confirmLaunch();
+	await sleep(20);
+
+	// Re-open dialog, switch workspace (field 1) to Local (this machine), verify local values appear!
+	hostDash.setInput("run on laptop");
+	hostDash.openLaunchDialog();
+	await sleep(30);
+	hostDash.launch.fieldIndex = 1;
+	hostDash.activateLaunchField();
+	hostDash.handleLaunchKey("\x1b[B"); // down to Local (this machine)
+	hostDash.handleLaunchKey("\r");
+	const hostDialogSwitchedLocal = hostDash.renderLaunch(120).join("\n");
+	hostDash.dispose();
+
 	console.log(JSON.stringify({
 		localDispatchesWhenMissingWorkspace,
 		missingWorkspaceWarning,
 		selectedAfterRemoteDispatch,
+		localCwdStatsCountAfterRemoteDispatch,
+		isolatedLaunchRendered,
 		selectedWorkspaceAfterAsyncLoad,
 		explicitLocalAfterCwdChange,
 		localDispatchesAfterExplicitOptIn,
@@ -190,6 +311,14 @@ try {
 		renderedWithRemoteError,
 		renderedWithRemoteErrorWhileConnected,
 		renderedAfterRemoteRecovery,
+		hostDialogInitial,
+		hostCwdFavoritesRender,
+		hostDialogAfterRemoteCwd,
+		hostDialogSwitchedLocal,
+		hostContextCwds,
+		hostDirPrefixes,
+		hostDispatches,
+		hostDoneResults: doneResults,
 	}));
 } finally {
 	rmSync(root, { recursive: true, force: true });

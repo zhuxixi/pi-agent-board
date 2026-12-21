@@ -19,6 +19,7 @@ import {
 	browseTabCompletion,
 	canonicalModelRef,
 	clampThinkingLevel,
+	filterCwdCandidates,
 	listDirectorySuggestions,
 	existingCwdCandidates,
 	modelRefAvailable,
@@ -30,7 +31,11 @@ import {
 } from "../core/launch-options.mjs";
 import { createPrewarmScheduler } from "../core/prewarm-schedule.mjs";
 import {
+	buildLaunchFields,
 	buildLaunchWorkspaceChoices,
+	expandPathWithHome,
+	formatDisplayPath,
+	HOST_UNIFIED_LAUNCH_TARGET,
 	LOCAL_LAUNCH_TARGET,
 	planDashboardAttach,
 	planPrewarm,
@@ -81,6 +86,19 @@ type LaunchModel = {
 };
 type LaunchChoice = { model: LaunchModel; thinkingLevel?: ThinkingLevel };
 type LaunchPicker = "cwd" | "model" | "thinking" | "workspace" | null;
+type LaunchField = "start" | "workspace" | "cwd" | "worktree" | "model" | "thinking" | "action";
+
+interface RemoteHostLaunchContext {
+	homeDir?: string;
+	defaultCwd?: string;
+	allowedRoots?: string[];
+	favorites?: CwdCandidate[];
+	defaultModel?: string | null;
+	defaultThinking?: ThinkingLevel;
+	scopeSource?: "scoped" | "all";
+	choices?: LaunchChoice[];
+	thinkingOptions?: ThinkingLevel[];
+}
 
 type Mode = "list" | "select" | "dispatch" | "filter" | "peek" | "reply" | "rename" | "confirm" | "help" | "ptyHelp" | "session" | "evidence" | "launch";
 
@@ -125,17 +143,50 @@ interface LaunchState {
 	thinking: ThinkingLevel;
 	thinkingOptions: ThinkingLevel[];
 	thinkingIndex: number;
-	workspaces: Array<{ workspaceId: string; displayName?: string; kind?: "remote" | "local" }>;
+	workspaces: Array<{ workspaceId: string; displayName?: string; kind?: "remote-host" | "remote" | "local" }>;
 	workspaceIndex: number;
 	explicitLocal: boolean;
+	remoteLoading: boolean;
+	remoteHostSupported: boolean;
+	remoteHostError: string | null;
+	remoteHomeDir: string | null;
+	remoteCwd: string;
+	remoteWorktree: boolean;
+	remoteFavorites: CwdCandidate[];
+	remoteChoices: LaunchChoice[];
+	remoteScopeSource: "scoped" | "all";
+	remoteModel: LaunchModel | null;
+	remoteThinking: ThinkingLevel;
+	remoteThinkingOptions: ThinkingLevel[];
+	remoteModelOverridden: boolean;
+	remoteDirSeq: number;
+	remoteContextSeq: number;
+	remoteDirsLoading: boolean;
+	remoteDirDebounceTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface DashboardDeps {
 	service: Service;
-	remoteBackend?: Pick<Service, "rows" | "dispatch" | "reply" | "archive"> & {
+	remoteBackend?: Pick<Service, "rows" | "reply" | "archive"> & {
+		dispatch: (
+			text: string,
+			opts?: {
+				cwd?: string;
+				worktree?: boolean;
+				workspaceId?: string;
+				repoPath?: string;
+				model?: string | null;
+				thinkingLevel?: ThinkingLevel | null;
+			},
+		) => Promise<{ ok: boolean; viewId?: string; rowKey?: string; error?: string; hostMode?: "pty" | "json-runner"; fallbackReason?: string }> | { ok: boolean; viewId?: string; rowKey?: string; error?: string; hostMode?: "pty" | "json-runner"; fallbackReason?: string };
 		stop: (id: string, expectedRunId?: string) => ReturnType<Service["stop"]>;
 		prewarmHost?: (id: string) => Promise<{ ok?: boolean } | null> | { ok?: boolean } | null;
 		workspaces?: () => Promise<unknown[]>;
+		mode?: () => string | null;
+		hasHostAccess?: () => boolean;
+		hostLabel?: () => string | null;
+		hostLaunchContext?: (cwd?: string) => Promise<{ supported: boolean; context: RemoteHostLaunchContext | null; error?: string }>;
+		listHostDirs?: (prefix: string, limit?: number) => Promise<{ supported: boolean; suggestions: string[] }>;
 		attachTarget?: (id: string) => Promise<unknown>;
 		transcript?: (id: string) => Promise<ReturnType<typeof loadSessionView> & { truncated?: boolean }>;
 		unresolvedOperations?: () => Array<{ requestId: string; notice?: string; sessionId?: string | null }>;
@@ -699,6 +750,37 @@ export class DashboardComponent implements Component {
 		this.mode = returnMode;
 	}
 
+	private currentLaunchTarget(launch: LaunchState): ReturnType<typeof resolveLaunchTarget> {
+		return resolveLaunchTarget({
+			hasRemoteBackend: Boolean(this.deps.remoteBackend),
+			selectedChoice: launch.workspaces[launch.workspaceIndex] ?? null,
+			explicitLocal: launch.explicitLocal === true,
+		});
+	}
+
+	private activeLaunchFields(launch: LaunchState): LaunchField[] {
+		const target = this.currentLaunchTarget(launch);
+		return buildLaunchFields({
+			hasRemoteBackend: Boolean(this.deps.remoteBackend),
+			targetKind: target.target,
+			hasRemoteModels: launch.remoteHostSupported && launch.remoteChoices.length > 0,
+		}) as LaunchField[];
+	}
+
+	private clampLaunchFieldIndex(launch: LaunchState): void {
+		const fields = this.activeLaunchFields(launch);
+		if (launch.fieldIndex < 0 || launch.fieldIndex >= fields.length) {
+			launch.fieldIndex = 0;
+		}
+	}
+
+	private clearRemoteDirTimer(launch: LaunchState | null): void {
+		if (launch?.remoteDirDebounceTimer) {
+			clearTimeout(launch.remoteDirDebounceTimer);
+			launch.remoteDirDebounceTimer = null;
+		}
+	}
+
 	private handleLaunchKey(data: string): void {
 		const launch = this.launch;
 		if (!launch) {
@@ -709,12 +791,14 @@ export class DashboardComponent implements Component {
 			this.handleLaunchPickerKey(data, launch);
 			return;
 		}
+		const fields = this.activeLaunchFields(launch);
+		this.clampLaunchFieldIndex(launch);
 		if (matchesKey(data, Key.up)) {
-			launch.fieldIndex = nextLaunchFieldIndex(launch.fieldIndex, -1, this.launchFieldCount());
+			launch.fieldIndex = nextLaunchFieldIndex(launch.fieldIndex, -1, fields.length);
 			return;
 		}
 		if (matchesKey(data, Key.down)) {
-			launch.fieldIndex = nextLaunchFieldIndex(launch.fieldIndex, 1, this.launchFieldCount());
+			launch.fieldIndex = nextLaunchFieldIndex(launch.fieldIndex, 1, fields.length);
 			return;
 		}
 		if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
@@ -725,21 +809,28 @@ export class DashboardComponent implements Component {
 			this.activateLaunchField();
 			return;
 		}
-		if (launch.fieldIndex === 1 || launch.fieldIndex === 2) {
+		const activeField = fields[launch.fieldIndex];
+		if (activeField === "cwd" || activeField === "model") {
 			const seeded = this.applyLaunchQueryInput("", data);
 			if (seeded !== null) {
-				this.openLaunchPicker(launch.fieldIndex === 1 ? "cwd" : "model", seeded);
+				this.openLaunchPicker(activeField, seeded);
 			}
 		}
 	}
 
 	private launchFieldCount(): number {
-		// Field 5 (workspace) is rendered only when a remote backend is present.
-		return this.deps.remoteBackend ? 6 : 5;
+		if (!this.launch) return this.deps.remoteBackend ? 6 : 5;
+		return this.activeLaunchFields(this.launch).length;
 	}
 
 	private handleLaunchPickerKey(data: string, launch: LaunchState): void {
+		const target = this.currentLaunchTarget(launch);
+		const isRemoteHost = target.target === "remote-host";
+		const usesRemoteModels = target.target === "remote-host" || (target.target === "remote" && launch.remoteHostSupported && launch.remoteChoices.length > 0);
+
 		if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+			this.clearRemoteDirTimer(launch);
+			launch.remoteDirsLoading = false;
 			launch.picker = null;
 			return;
 		}
@@ -754,7 +845,10 @@ export class DashboardComponent implements Component {
 			if (launch.picker === "cwd") launch.cwdSuggestionIndex = Math.min(Math.max(0, launch.cwdSuggestions.length - 1), launch.cwdSuggestionIndex + 1);
 			else if (launch.picker === "model") launch.modelIndex = Math.min(Math.max(0, launch.modelFiltered.length - 1), launch.modelIndex + 1);
 			else if (launch.picker === "workspace") launch.workspaceIndex = Math.min(Math.max(0, launch.workspaces.length - 1), launch.workspaceIndex + 1);
-			else launch.thinkingIndex = Math.min(Math.max(0, launch.thinkingOptions.length - 1), launch.thinkingIndex + 1);
+			else {
+				const opts = usesRemoteModels ? launch.remoteThinkingOptions : launch.thinkingOptions;
+				launch.thinkingIndex = Math.min(Math.max(0, opts.length - 1), launch.thinkingIndex + 1);
+			}
 			return;
 		}
 		if (matchesKey(data, Key.enter)) {
@@ -762,9 +856,26 @@ export class DashboardComponent implements Component {
 				const selected = launch.workspaces[launch.workspaceIndex];
 				launch.explicitLocal = selected?.workspaceId === LOCAL_LAUNCH_TARGET;
 				launch.picker = null;
+				const nextFields = this.activeLaunchFields(launch);
+				const wsIdx = nextFields.indexOf("workspace");
+				launch.fieldIndex = wsIdx >= 0 ? wsIdx : 0;
 				return;
 			}
 			if (launch.picker === "cwd") {
+				this.clearRemoteDirTimer(launch);
+				launch.remoteDirsLoading = false;
+				if (isRemoteHost) {
+					const highlighted = launch.cwdSuggestions[launch.cwdSuggestionIndex];
+					const typed = expandPathWithHome(launch.cwdQuery, launch.remoteHomeDir);
+					const selected = highlighted ?? (isAbsoluteLike(typed) ? typed : null);
+					if (!selected) {
+						this.notice("Select a remote folder", "warn");
+						return;
+					}
+					this.selectRemoteLaunchCwd(selected);
+					if (this.launch) this.launch.picker = null;
+					return;
+				}
 				const selected = launch.cwdSuggestions[launch.cwdSuggestionIndex] ?? resolveDirectoryValue(launch.cwdQuery, launch.cwd);
 				if (!selected) {
 					this.notice("Select an existing folder", "warn");
@@ -780,16 +891,50 @@ export class DashboardComponent implements Component {
 					this.notice("Select a model", "warn");
 					return;
 				}
-				this.selectLaunchModel(selected);
+				if (usesRemoteModels) this.selectRemoteLaunchModel(selected);
+				else this.selectLaunchModel(selected);
 				launch.picker = null;
 				return;
 			}
-			const selectedThinking = launch.thinkingOptions[launch.thinkingIndex];
-			if (selectedThinking) launch.thinking = selectedThinking;
+			const options = usesRemoteModels ? launch.remoteThinkingOptions : launch.thinkingOptions;
+			const selectedThinking = options[launch.thinkingIndex];
+			if (selectedThinking) {
+				if (usesRemoteModels) {
+					launch.remoteThinking = selectedThinking;
+					launch.remoteModelOverridden = true;
+				} else {
+					launch.thinking = selectedThinking;
+				}
+			}
 			launch.picker = null;
 			return;
 		}
 		if (launch.picker === "cwd" && matchesKey(data, Key.tab)) {
+			if (isRemoteHost) {
+				if (launch.cwdSuggestions.length > 0) {
+					const sep = launch.remoteHomeDir?.includes("\\") ? "\\" : "/";
+					if (launch.cwdPickerMode === "browse") {
+						const current = launch.cwdSuggestions[launch.cwdSuggestionIndex] ?? launch.cwdSuggestions[0];
+						const trimmedQuery = expandPathWithHome(launch.cwdQuery, launch.remoteHomeDir).replace(/[\\/]+$/, "");
+						let usedIndex = launch.cwdSuggestionIndex;
+						let completed = current;
+						if (launch.cwdSuggestions.length > 1 && completed.replace(/[\\/]+$/, "") === trimmedQuery) {
+							usedIndex = (usedIndex + 1) % launch.cwdSuggestions.length;
+							completed = launch.cwdSuggestions[usedIndex];
+						}
+						launch.cwdQuery = completed.endsWith(sep) ? completed : `${completed}${sep}`;
+						launch.cwdSuggestionIndex = usedIndex;
+						this.fetchRemoteDirs(launch, launch.cwdQuery);
+					} else {
+						const completed = launch.cwdSuggestions[launch.cwdSuggestionIndex] ?? launch.cwdSuggestions[0];
+						launch.cwdQuery = completed.endsWith(sep) ? completed : `${completed}${sep}`;
+						launch.cwdPickerMode = "browse";
+						launch.cwdSuggestionIndex = 0;
+						this.fetchRemoteDirs(launch, launch.cwdQuery);
+					}
+				}
+				return;
+			}
 			if (launch.cwdSuggestions.length > 0) {
 				if (launch.cwdPickerMode === "browse") {
 					const completion = browseTabCompletion(launch.cwdQuery, launch.cwdSuggestions, launch.cwdSuggestionIndex);
@@ -815,10 +960,14 @@ export class DashboardComponent implements Component {
 			const next = this.applyLaunchQueryInput(launch.cwdQuery, data);
 			if (next !== null) {
 				launch.cwdQuery = next;
-				const state = nextCwdPickerState(next, launch.cwdRanked, launch.cwd);
-				launch.cwdPickerMode = state.mode;
-				launch.cwdSuggestions = state.suggestions;
-				launch.cwdSuggestionIndex = 0;
+				if (isRemoteHost) {
+					this.updateRemoteCwdPickerSuggestions(launch, next);
+				} else {
+					const state = nextCwdPickerState(next, launch.cwdRanked, launch.cwd);
+					launch.cwdPickerMode = state.mode;
+					launch.cwdSuggestions = state.suggestions;
+					launch.cwdSuggestionIndex = 0;
+				}
 			}
 			return;
 		}
@@ -826,7 +975,8 @@ export class DashboardComponent implements Component {
 			const next = this.applyLaunchQueryInput(launch.modelQuery, data);
 			if (next !== null) {
 				launch.modelQuery = next;
-				launch.modelFiltered = filterLaunchChoices(launch.choices, next);
+				const sourceChoices = usesRemoteModels ? launch.remoteChoices : launch.choices;
+				launch.modelFiltered = filterLaunchChoices(sourceChoices, next);
 				launch.modelIndex = 0;
 			}
 		}
@@ -840,24 +990,35 @@ export class DashboardComponent implements Component {
 	}
 
 	private activateLaunchField(): void {
-		if (!this.launch) return;
-		if (this.launch.fieldIndex === 0) {
+		const launch = this.launch;
+		if (!launch) return;
+		const fields = this.activeLaunchFields(launch);
+		this.clampLaunchFieldIndex(launch);
+		const field = fields[launch.fieldIndex];
+		if (field === "start") {
 			this.confirmLaunch();
 			return;
 		}
-		if (this.launch.fieldIndex === 1) return this.openLaunchPicker("cwd");
-		if (this.launch.fieldIndex === 2) return this.openLaunchPicker("model", "");
-		if (this.launch.fieldIndex === 3) {
-			if (this.launch.thinkingOptions.length <= 1) return;
+		if (field === "workspace" && this.deps.remoteBackend?.workspaces) {
+			this.openLaunchPicker("workspace");
+			return;
+		}
+		if (field === "cwd") return this.openLaunchPicker("cwd");
+		if (field === "worktree") {
+			launch.remoteWorktree = !launch.remoteWorktree;
+			return;
+		}
+		if (field === "model") return this.openLaunchPicker("model", "");
+		if (field === "thinking") {
+			const target = this.currentLaunchTarget(launch);
+			const usesRemote = target.target === "remote-host" || (target.target === "remote" && launch.remoteHostSupported && launch.remoteChoices.length > 0);
+			const opts = usesRemote ? launch.remoteThinkingOptions : launch.thinkingOptions;
+			if (opts.length <= 1) return;
 			this.openLaunchPicker("thinking");
 			return;
 		}
-		if (this.launch.fieldIndex === 4) {
-			this.launch.action = this.launch.action === "attach" ? "background" : "attach";
-			return;
-		}
-		if (this.launch.fieldIndex === 5 && this.deps.remoteBackend?.workspaces) {
-			this.openLaunchPicker("workspace");
+		if (field === "action") {
+			launch.action = launch.action === "attach" ? "background" : "attach";
 			return;
 		}
 	}
@@ -871,21 +1032,182 @@ export class DashboardComponent implements Component {
 		} catch {
 			/* best effort: favorites degrade to browse mode */
 		}
-		this.launch = this.buildLaunchState(defaults.cwd, defaults.model, defaults.thinking);
+		const launch = this.buildLaunchState(defaults.cwd, defaults.model, defaults.thinking);
+		this.launch = launch;
 		this.mode = "launch";
-		if (this.deps.remoteBackend?.workspaces) void this.deps.remoteBackend.workspaces().then((items) => {
-			if (!this.launch) return;
-			const choices = buildLaunchWorkspaceChoices(items as Array<{ workspaceId: string; displayName?: string }>, { hasRemoteBackend: true });
-			this.launch.workspaces = choices;
-			if (this.launch.explicitLocal) {
-				const localIdx = choices.findIndex((item) => item.workspaceId === LOCAL_LAUNCH_TARGET);
-				this.launch.workspaceIndex = localIdx >= 0 ? localIdx : 0;
-			} else {
-				this.launch.workspaceIndex = 0;
-			}
-			this.tui.requestRender();
-		}).catch(() => {});
+		const backend = this.deps.remoteBackend;
+		if (backend?.workspaces) {
+			launch.remoteLoading = true;
+			void backend.workspaces().then(async (items) => {
+				if (this.launch !== launch || this.disposed) return;
+				const rawWorkspaces = items as Array<{ workspaceId: string; displayName?: string }>;
+				const hostAccess = backend.hasHostAccess?.() === true;
+				const hostLabel = backend.hostLabel?.() ?? null;
+				const wantsHostContext = hostAccess && typeof backend.hostLaunchContext === "function";
+				const applyWorkspaceChoices = (hostUnified: boolean) => {
+					const choices = buildLaunchWorkspaceChoices(rawWorkspaces, {
+						hasRemoteBackend: true,
+						hostUnified,
+						hostLabel,
+					});
+					launch.workspaces = choices;
+					if (launch.explicitLocal) {
+						const localIdx = choices.findIndex((item) => item.workspaceId === LOCAL_LAUNCH_TARGET);
+						launch.workspaceIndex = localIdx >= 0 ? localIdx : 0;
+					} else {
+						launch.workspaceIndex = 0;
+					}
+					this.clampLaunchFieldIndex(launch);
+				};
+				applyWorkspaceChoices(wantsHostContext);
+				this.tui.requestRender();
+
+				if (wantsHostContext) {
+					const reqSeq = ++launch.remoteContextSeq;
+					try {
+						const res = await backend.hostLaunchContext!();
+						if (this.launch !== launch || this.disposed || launch.remoteContextSeq !== reqSeq) return;
+						if (res?.supported && res.context) {
+							this.applyRemoteLaunchContext(launch, res.context, { preserveSelection: false });
+						} else if (res && res.supported === false) {
+							// Older server without /v1/host/launch-context: degrade gracefully to workspace-only choices.
+							launch.remoteHostSupported = false;
+							applyWorkspaceChoices(false);
+						} else {
+							launch.remoteHostSupported = false;
+							launch.remoteHostError = res?.error ?? "Remote host context unavailable";
+						}
+					} catch {
+						if (this.launch !== launch || this.disposed) return;
+						launch.remoteHostSupported = false;
+						launch.remoteHostError = "Remote host context unavailable";
+					}
+				}
+				launch.remoteLoading = false;
+				this.clampLaunchFieldIndex(launch);
+				this.tui.requestRender();
+			}).catch(() => {
+				if (this.launch !== launch || this.disposed) return;
+				launch.remoteLoading = false;
+				this.tui.requestRender();
+			});
+		}
 		this.inputNotice = null;
+	}
+
+	private applyRemoteLaunchContext(
+		launch: LaunchState,
+		context: RemoteHostLaunchContext,
+		opts: { preserveSelection?: boolean } = {},
+	): void {
+		launch.remoteHostSupported = true;
+		launch.remoteHostError = null;
+		launch.remoteHomeDir = typeof context.homeDir === "string" && context.homeDir ? context.homeDir : null;
+		if (!opts.preserveSelection || !launch.remoteCwd) {
+			launch.remoteCwd = typeof context.defaultCwd === "string" && context.defaultCwd
+				? context.defaultCwd
+				: (launch.remoteHomeDir ?? "");
+		}
+		launch.remoteFavorites = Array.isArray(context.favorites) ? context.favorites : [];
+		launch.remoteChoices = Array.isArray(context.choices) ? context.choices : [];
+		launch.remoteScopeSource = context.scopeSource === "scoped" ? "scoped" : "all";
+
+		const keepManual = opts.preserveSelection === true && launch.remoteModelOverridden;
+		const preferredRef = keepManual && launch.remoteModel
+			? canonicalModelRef(launch.remoteModel)
+			: (context.defaultModel ?? null);
+		const matchedChoice = preferredRef
+			? launch.remoteChoices.find((choice) => `${choice.model.provider}/${choice.model.id}`.toLowerCase() === preferredRef.toLowerCase())
+			: undefined;
+		const selectedChoice = matchedChoice ?? launch.remoteChoices[0] ?? null;
+		launch.remoteModel = selectedChoice?.model ?? null;
+		const fallbackThinking = context.defaultThinking ?? "off";
+		const thinkingBase = keepManual
+			? (matchedChoice?.thinkingLevel ?? launch.remoteThinking ?? fallbackThinking)
+			: (matchedChoice?.thinkingLevel ?? fallbackThinking);
+		launch.remoteThinkingOptions = supportedThinkingLevels(launch.remoteModel) as ThinkingLevel[];
+		launch.remoteThinking = clampThinkingLevel(launch.remoteModel, thinkingBase, fallbackThinking);
+	}
+
+	private updateRemoteCwdPickerSuggestions(launch: LaunchState, query: string): void {
+		const trimmed = query.trim();
+		const matches = filterCwdCandidates(launch.remoteFavorites, trimmed);
+		if (trimmed === "" || matches.length > 0) {
+			this.clearRemoteDirTimer(launch);
+			launch.remoteDirsLoading = false;
+			launch.cwdPickerMode = "favorites";
+			launch.cwdSuggestions = matches.map((entry) => entry.path);
+			launch.cwdSuggestionIndex = 0;
+			return;
+		}
+		launch.cwdPickerMode = "browse";
+		launch.cwdSuggestionIndex = 0;
+		this.scheduleRemoteDirSearch(launch, query);
+	}
+
+	private scheduleRemoteDirSearch(launch: LaunchState, query: string): void {
+		this.clearRemoteDirTimer(launch);
+		launch.remoteDirsLoading = true;
+		launch.remoteDirDebounceTimer = setTimeout(() => {
+			launch.remoteDirDebounceTimer = null;
+			this.fetchRemoteDirs(launch, query);
+		}, 100);
+		launch.remoteDirDebounceTimer.unref?.();
+	}
+
+	private fetchRemoteDirs(launch: LaunchState, query: string): void {
+		const backend = this.deps.remoteBackend;
+		if (!backend?.listHostDirs) {
+			launch.remoteDirsLoading = false;
+			launch.cwdSuggestions = [];
+			return;
+		}
+		const seq = ++launch.remoteDirSeq;
+		launch.remoteDirsLoading = true;
+		void backend.listHostDirs(query, 12).then((res) => {
+			if (this.launch !== launch || this.disposed || launch.remoteDirSeq !== seq || launch.picker !== "cwd") return;
+			launch.remoteDirsLoading = false;
+			launch.cwdPickerMode = "browse";
+			launch.cwdSuggestions = Array.isArray(res?.suggestions) ? res.suggestions : [];
+			launch.cwdSuggestionIndex = Math.min(launch.cwdSuggestionIndex, Math.max(0, launch.cwdSuggestions.length - 1));
+			this.tui.requestRender();
+		}).catch(() => {
+			if (this.launch !== launch || this.disposed || launch.remoteDirSeq !== seq) return;
+			launch.remoteDirsLoading = false;
+			this.tui.requestRender();
+		});
+	}
+
+	private selectRemoteLaunchCwd(cwd: string): void {
+		const launch = this.launch;
+		if (!launch) return;
+		launch.remoteCwd = cwd;
+		const fields = this.activeLaunchFields(launch);
+		const cwdIdx = fields.indexOf("cwd");
+		if (cwdIdx >= 0) launch.fieldIndex = cwdIdx;
+		const backend = this.deps.remoteBackend;
+		if (!backend?.hostLaunchContext) return;
+		const seq = ++launch.remoteContextSeq;
+		void backend.hostLaunchContext(cwd).then((res) => {
+			if (this.launch !== launch || this.disposed || launch.remoteContextSeq !== seq) return;
+			if (res?.supported && res.context) {
+				this.applyRemoteLaunchContext(launch, res.context, { preserveSelection: true });
+				this.tui.requestRender();
+			}
+		}).catch(() => {});
+	}
+
+	private selectRemoteLaunchModel(choice: LaunchChoice): void {
+		const launch = this.launch;
+		if (!launch) return;
+		launch.remoteModel = choice.model;
+		launch.remoteModelOverridden = true;
+		launch.modelQuery = "";
+		launch.modelFiltered = filterLaunchChoices(launch.remoteChoices, "");
+		launch.modelIndex = Math.max(0, launch.modelFiltered.findIndex((entry) => sameLaunchModel(entry.model, choice.model)));
+		launch.remoteThinkingOptions = supportedThinkingLevels(choice.model) as ThinkingLevel[];
+		launch.remoteThinking = clampThinkingLevel(choice.model, choice.thinkingLevel ?? launch.remoteThinking, launch.remoteThinking);
+		launch.thinkingIndex = Math.max(0, launch.remoteThinkingOptions.indexOf(launch.remoteThinking));
 	}
 
 	private launchDefaults(): { cwd: string; model: LaunchModel | null; thinking: ThinkingLevel } {
@@ -897,17 +1219,39 @@ export class DashboardComponent implements Component {
 	}
 
 	private closeLaunchDialog(): void {
+		this.clearRemoteDirTimer(this.launch);
 		this.launch = null;
 		this.mode = "list";
 	}
 
 	private confirmLaunch(): void {
-		if (!this.launch) return;
+		const launch = this.launch;
+		if (!launch) return;
+		const target = this.currentLaunchTarget(launch);
+		if (target.target === "remote-host") {
+			this.submitDispatch({
+				cwd: launch.remoteCwd,
+				worktree: launch.remoteWorktree,
+				model: launch.remoteModel ? canonicalModelRef(launch.remoteModel) : null,
+				thinkingLevel: launch.remoteThinking,
+				attach: launch.action === "attach",
+			});
+			return;
+		}
+		if (target.target === "remote") {
+			const hasRemoteModels = launch.remoteHostSupported && launch.remoteChoices.length > 0;
+			this.submitDispatch({
+				model: hasRemoteModels && launch.remoteModel ? canonicalModelRef(launch.remoteModel) : null,
+				thinkingLevel: hasRemoteModels ? launch.remoteThinking : null,
+				attach: launch.action === "attach",
+			});
+			return;
+		}
 		this.submitDispatch({
-			cwd: this.launch.cwd,
-			model: this.launch.model ? canonicalModelRef(this.launch.model) : null,
-			thinkingLevel: this.launch.thinking,
-			attach: this.launch.action === "attach",
+			cwd: launch.cwd,
+			model: launch.model ? canonicalModelRef(launch.model) : null,
+			thinkingLevel: launch.thinking,
+			attach: launch.action === "attach",
 		});
 	}
 
@@ -924,6 +1268,8 @@ export class DashboardComponent implements Component {
 		const thinkingOptions = supportedThinkingLevels(context.selectedModel) as ThinkingLevel[];
 		const thinking = clampThinkingLevel(context.selectedModel, context.thinking, context.thinking);
 		const thinkingIndex = Math.max(0, thinkingOptions.indexOf(thinking));
+		const initialHostUnified = this.deps.remoteBackend?.hasHostAccess?.() === true
+			&& typeof this.deps.remoteBackend?.hostLaunchContext === "function";
 		return {
 			fieldIndex: 0,
 			picker: null,
@@ -943,24 +1289,60 @@ export class DashboardComponent implements Component {
 			thinking,
 			thinkingOptions,
 			thinkingIndex,
-			workspaces: buildLaunchWorkspaceChoices([], { hasRemoteBackend: Boolean(this.deps.remoteBackend) }),
+			workspaces: buildLaunchWorkspaceChoices([], {
+				hasRemoteBackend: Boolean(this.deps.remoteBackend),
+				hostUnified: initialHostUnified,
+				hostLabel: this.deps.remoteBackend?.hostLabel?.() ?? null,
+			}),
 			workspaceIndex: 0,
 			explicitLocal: false,
+			remoteLoading: false,
+			remoteHostSupported: false,
+			remoteHostError: null,
+			remoteHomeDir: null,
+			remoteCwd: "",
+			remoteWorktree: false,
+			remoteFavorites: [],
+			remoteChoices: [],
+			remoteScopeSource: "all",
+			remoteModel: null,
+			remoteThinking: "off",
+			remoteThinkingOptions: ["off"],
+			remoteModelOverridden: false,
+			remoteDirSeq: 0,
+			remoteContextSeq: 0,
+			remoteDirsLoading: false,
+			remoteDirDebounceTimer: null,
 		};
 	}
 
 	private openLaunchPicker(picker: Exclude<LaunchPicker, null>, seed?: string): void {
 		const launch = this.launch;
 		if (!launch) return;
+		const target = this.currentLaunchTarget(launch);
+		const isRemoteHost = target.target === "remote-host";
+		const usesRemoteModels = target.target === "remote-host" || (target.target === "remote" && launch.remoteHostSupported && launch.remoteChoices.length > 0);
 		launch.picker = picker;
 		if (picker === "cwd") {
+			launch.cwdQuery = seed ?? "";
+			if (isRemoteHost) {
+				launch.cwdRanked = launch.remoteFavorites;
+				if (launch.remoteFavorites.length > 0) {
+					this.updateRemoteCwdPickerSuggestions(launch, launch.cwdQuery);
+				} else {
+					launch.cwdPickerMode = "browse";
+					launch.cwdSuggestions = launch.remoteCwd ? [launch.remoteCwd] : [];
+					launch.cwdSuggestionIndex = 0;
+					this.fetchRemoteDirs(launch, launch.cwdQuery || launch.remoteCwd || "~");
+				}
+				return;
+			}
 			try {
 				ensureCwdStatsSeeded(this.deps.root);
 				launch.cwdRanked = existingCwdCandidates(rankedCwdCandidates(this.deps.root));
 			} catch {
 				launch.cwdRanked = [];
 			}
-			launch.cwdQuery = seed ?? "";
 			const state = nextCwdPickerState(launch.cwdQuery, launch.cwdRanked, launch.cwd);
 			launch.cwdPickerMode = state.mode;
 			launch.cwdSuggestions = state.suggestions;
@@ -969,25 +1351,51 @@ export class DashboardComponent implements Component {
 		}
 		if (picker === "model") {
 			launch.modelQuery = seed ?? "";
-			launch.modelFiltered = filterLaunchChoices(launch.choices, launch.modelQuery);
-			const selected = launch.modelFiltered.findIndex((choice) => sameLaunchModel(choice.model, launch.model));
+			const sourceChoices = usesRemoteModels ? launch.remoteChoices : launch.choices;
+			const activeModel = usesRemoteModels ? launch.remoteModel : launch.model;
+			launch.modelFiltered = filterLaunchChoices(sourceChoices, launch.modelQuery);
+			const selected = launch.modelFiltered.findIndex((choice) => sameLaunchModel(choice.model, activeModel));
 			launch.modelIndex = selected >= 0 ? selected : 0;
 			return;
 		}
-		launch.thinkingOptions = supportedThinkingLevels(launch.model) as ThinkingLevel[];
-		launch.thinkingIndex = Math.max(0, launch.thinkingOptions.indexOf(launch.thinking));
+		if (picker === "thinking") {
+			const activeModel = usesRemoteModels ? launch.remoteModel : launch.model;
+			const activeThinking = usesRemoteModels ? launch.remoteThinking : launch.thinking;
+			const options = supportedThinkingLevels(activeModel) as ThinkingLevel[];
+			if (usesRemoteModels) launch.remoteThinkingOptions = options;
+			else launch.thinkingOptions = options;
+			launch.thinkingIndex = Math.max(0, options.indexOf(activeThinking));
+		}
 	}
 
 	private selectLaunchCwd(cwd: string): void {
-		if (!this.launch) return;
-		const next = this.buildLaunchState(cwd, this.launch.model, this.launch.thinking);
-		next.action = this.launch.action;
-		next.fieldIndex = 1;
+		const prev = this.launch;
+		if (!prev) return;
+		const next = this.buildLaunchState(cwd, prev.model, prev.thinking);
+		next.action = prev.action;
 		next.cwdQuery = cwd;
 		next.cwdSuggestions = listDirectorySuggestions(cwd, cwd);
-		next.workspaces = this.launch.workspaces;
-		next.workspaceIndex = this.launch.workspaceIndex;
-		next.explicitLocal = this.launch.explicitLocal;
+		next.workspaces = prev.workspaces;
+		next.workspaceIndex = prev.workspaceIndex;
+		next.explicitLocal = prev.explicitLocal;
+		next.remoteLoading = prev.remoteLoading;
+		next.remoteHostSupported = prev.remoteHostSupported;
+		next.remoteHostError = prev.remoteHostError;
+		next.remoteHomeDir = prev.remoteHomeDir;
+		next.remoteCwd = prev.remoteCwd;
+		next.remoteWorktree = prev.remoteWorktree;
+		next.remoteFavorites = prev.remoteFavorites;
+		next.remoteChoices = prev.remoteChoices;
+		next.remoteScopeSource = prev.remoteScopeSource;
+		next.remoteModel = prev.remoteModel;
+		next.remoteThinking = prev.remoteThinking;
+		next.remoteThinkingOptions = prev.remoteThinkingOptions;
+		next.remoteModelOverridden = prev.remoteModelOverridden;
+		next.remoteDirSeq = prev.remoteDirSeq;
+		next.remoteContextSeq = prev.remoteContextSeq;
+		const fields = this.activeLaunchFields(next);
+		const cwdIdx = fields.indexOf("cwd");
+		next.fieldIndex = cwdIdx >= 0 ? cwdIdx : 1;
 		this.launch = next;
 	}
 
@@ -1068,12 +1476,15 @@ export class DashboardComponent implements Component {
 		this.notifyInputState("Filter cleared — NORMAL mode", "muted");
 	}
 
-	private submitDispatch(launchOpts?: { cwd?: string; model?: string | null; thinkingLevel?: ThinkingLevel | null; attach?: boolean }): void {
+	private submitDispatch(launchOpts?: {
+		cwd?: string;
+		worktree?: boolean;
+		model?: string | null;
+		thinkingLevel?: ThinkingLevel | null;
+		attach?: boolean;
+	}): void {
 		const text = this.input.trim();
 		if (!text) return this.toListMode();
-		const launchCwd = launchOpts?.cwd ?? this.deps.defaultCwd;
-		const launchModel = launchOpts?.model ?? (this.launch?.model ? canonicalModelRef(this.launch.model) : null);
-		const launchThinking = launchOpts?.thinkingLevel ?? this.launch?.thinking ?? this.deps.currentThinkingLevel;
 		const selectedWorkspace = this.launch?.workspaces[this.launch.workspaceIndex] ?? null;
 		const launchTarget = resolveLaunchTarget({
 			hasRemoteBackend: Boolean(this.deps.remoteBackend),
@@ -1085,10 +1496,31 @@ export class DashboardComponent implements Component {
 			this.refresh();
 			return;
 		}
-		const remoteWorkspaceId = launchTarget.target === "remote" ? launchTarget.workspaceId : undefined;
+		const isRemoteDispatch = launchTarget.target === "remote-host" || launchTarget.target === "remote";
+		if (launchTarget.target === "remote-host") {
+			const remoteCwd = (launchOpts?.cwd ?? this.launch?.remoteCwd ?? "").trim();
+			if (!remoteCwd) {
+				this.notice(this.launch?.remoteHostError ?? "Remote host directory not loaded yet", "warn");
+				this.refresh();
+				return;
+			}
+		}
+		const launchCwd = isRemoteDispatch
+			? (launchOpts?.cwd ?? this.launch?.remoteCwd ?? "")
+			: (launchOpts?.cwd ?? this.deps.defaultCwd);
+		const launchModel = launchOpts?.model !== undefined
+			? launchOpts.model
+			: (isRemoteDispatch
+				? (this.launch?.remoteModel ? canonicalModelRef(this.launch.remoteModel) : null)
+				: (this.launch?.model ? canonicalModelRef(this.launch.model) : null));
+		const launchThinking = launchOpts?.thinkingLevel !== undefined
+			? launchOpts.thinkingLevel
+			: (isRemoteDispatch ? (this.launch?.remoteThinking ?? null) : (this.launch?.thinking ?? this.deps.currentThinkingLevel));
+		const launchWorktree = launchOpts?.worktree === true;
 		// Clear synchronously, BEFORE the async dispatch: closes the double-submit
 		// window — a second Enter during the coordinator round-trip (mark_queued
 		// lands before the runner spawns, issue #91) must not re-dispatch.
+		this.clearRemoteDirTimer(this.launch);
 		this.setInput("");
 		this.launch = null;
 		this.mode = "list";
@@ -1096,34 +1528,58 @@ export class DashboardComponent implements Component {
 		this.refresh();
 		// dispatch is async (mark_queued routes through the view-state coordinator
 		// before the runner spawns, issue #91); notices/attach land when it settles.
-		void Promise.resolve(
-			(remoteWorkspaceId && this.deps.remoteBackend ? this.deps.remoteBackend : this.deps.service).dispatch(text, {
+		const dispatchPromise = (() => {
+			if (launchTarget.target === "remote-host" && this.deps.remoteBackend) {
+				return this.deps.remoteBackend.dispatch(text, {
+					cwd: launchCwd,
+					...(launchWorktree ? { worktree: true } : {}),
+					...(launchModel ? { model: launchModel } : {}),
+					...(launchThinking ? { thinkingLevel: launchThinking } : {}),
+				});
+			}
+			if (launchTarget.target === "remote" && this.deps.remoteBackend) {
+				return this.deps.remoteBackend.dispatch(text, {
+					workspaceId: launchTarget.workspaceId,
+					...(launchModel ? { model: launchModel } : {}),
+					...(launchThinking ? { thinkingLevel: launchThinking } : {}),
+				});
+			}
+			return this.deps.service.dispatch(text, {
 				cwd: launchCwd,
 				model: launchModel,
 				thinkingLevel: launchThinking,
-				...(remoteWorkspaceId ? { workspaceId: remoteWorkspaceId } : {}),
-			}),
-		).then((res) => {
+			});
+		})();
+		void Promise.resolve(dispatchPromise).then((res) => {
 			if (!res.ok) {
 				this.notice(res.error ?? "Dispatch failed", "error");
 				this.refresh();
 				return;
 			}
-			this.lastLaunchPrefs = { ...this.deps.service.getLaunchPrefs?.(), cwd: launchCwd, model: launchModel, thinkingLevel: launchThinking };
-			try {
-				recordCwdLaunch(this.deps.root, launchCwd);
-			} catch {
-				/* best effort: stats must never block dispatch */
+			if (!isRemoteDispatch) {
+				this.lastLaunchPrefs = { ...this.deps.service.getLaunchPrefs?.(), cwd: launchCwd, model: launchModel, thinkingLevel: launchThinking };
+				try {
+					recordCwdLaunch(this.deps.root, launchCwd);
+				} catch {
+					/* best effort: stats must never block dispatch */
+				}
+				try {
+					this.deps.service.saveLaunchPrefs?.(this.lastLaunchPrefs);
+				} catch {
+					/* best effort */
+				}
 			}
-			try {
-				this.deps.service.saveLaunchPrefs?.(this.lastLaunchPrefs);
-			} catch {
-				/* best effort */
-			}
-			this.selectedId = ("rowKey" in res && typeof res.rowKey === "string" ? res.rowKey : res.viewId) ?? this.selectedId;
-			if (launchOpts?.attach && res.hostMode === "pty" && res.viewId) {
-				this.done({ action: "attach", viewId: res.viewId, stopFirst: false });
-				return;
+			const nextRowKey = "rowKey" in res && typeof res.rowKey === "string" ? res.rowKey : undefined;
+			this.selectedId = (nextRowKey ?? res.viewId) ?? this.selectedId;
+			if (launchOpts?.attach && res.viewId) {
+				if (isRemoteDispatch) {
+					this.done({ action: "attach", viewId: res.viewId, stopFirst: false, remote: true, ...(nextRowKey ? { rowKey: nextRowKey } : {}) });
+					return;
+				}
+				if (res.hostMode === "pty") {
+					this.done({ action: "attach", viewId: res.viewId, stopFirst: false });
+					return;
+				}
 			}
 			if (res.hostMode === "json-runner") {
 				this.notice(launchOpts?.attach ? `Start & attach needs PTY; launched in background: ${res.fallbackReason ?? "PTY unavailable"}` : `Dispatched with non-live fallback: ${res.fallbackReason ?? "PTY unavailable"}`, "warn");
@@ -1493,6 +1949,7 @@ export class DashboardComponent implements Component {
 	dispose(): void {
 		/* poll interval is owned by the factory */
 		this.disposed = true;
+		this.clearRemoteDirTimer(this.launch);
 		this.cancelPrewarm();
 	}
 
@@ -1940,57 +2397,108 @@ export class DashboardComponent implements Component {
 		if (!launch) return [t.fg("muted", "  Launch dialog unavailable.")];
 		const boxWidth = clamp(Math.min(width - 4, 88), 48, Math.max(48, width - 2));
 		const inner = Math.max(20, boxWidth - 4);
+		const target = this.currentLaunchTarget(launch);
+		const fields = this.activeLaunchFields(launch);
+		const activeField = launch.picker === null ? (fields[launch.fieldIndex] ?? "start") : null;
+		const isRemoteHost = target.target === "remote-host";
+		const isRemoteWorkspace = target.target === "remote";
+		const usesRemoteModels = isRemoteHost || (isRemoteWorkspace && launch.remoteHostSupported && launch.remoteChoices.length > 0);
+		const selectedWs = launch.workspaces[launch.workspaceIndex];
+
 		const lines: string[] = [];
 		lines.push(t.fg("accent", t.bold("Start session")));
 		lines.push("");
 		for (const line of wrap(`Prompt: ${this.input.trim()}`, inner, 3)) lines.push(line);
 		lines.push("");
-		lines.push(this.renderLaunchField(inner, 1, `cwd      ${displayPath(launch.cwd)}`, launch.picker === null && launch.fieldIndex === 1));
-		lines.push(this.renderLaunchField(inner, 2, `model    ${launch.model ? formatLaunchModel(launch.model) : "default"}`, launch.picker === null && launch.fieldIndex === 2));
-		lines.push(this.renderLaunchField(inner, 3, `thinking ${launch.thinking}`, launch.picker === null && launch.fieldIndex === 3));
-		lines.push(this.renderLaunchField(inner, 4, `action   ${launch.action === "attach" ? "start & attach" : "start in background"}`, launch.picker === null && launch.fieldIndex === 4));
+
 		if (this.deps.remoteBackend) {
-			const selected = launch.workspaces[launch.workspaceIndex];
-			const workspaceLabel = selected && (selected.workspaceId !== LOCAL_LAUNCH_TARGET || launch.explicitLocal)
-				? (selected.displayName ?? selected.workspaceId)
-				: "select workspace";
-			lines.push(this.renderLaunchField(inner, 5, `workspace ${workspaceLabel}`, launch.picker === null && launch.fieldIndex === 5));
+			const workspaceLabel = selectedWs && (selectedWs.workspaceId !== LOCAL_LAUNCH_TARGET || launch.explicitLocal)
+				? (selectedWs.displayName ?? selectedWs.workspaceId)
+				: (launch.remoteLoading ? "loading remote…" : "select workspace");
+			lines.push(this.renderLaunchField(inner, 1, `workspace ${workspaceLabel}`, activeField === "workspace"));
 		}
+
+		if (target.target === "local") {
+			lines.push(this.renderLaunchField(inner, 1, `cwd       ${displayPath(launch.cwd)}`, activeField === "cwd"));
+			lines.push(this.renderLaunchField(inner, 2, `model     ${launch.model ? formatLaunchModel(launch.model) : "default"}`, activeField === "model"));
+			lines.push(this.renderLaunchField(inner, 3, `thinking  ${launch.thinking}`, activeField === "thinking"));
+		} else if (isRemoteHost) {
+			const remoteCwdLabel = launch.remoteCwd
+				? formatDisplayPath(launch.remoteCwd, launch.remoteHomeDir)
+				: (launch.remoteLoading ? "(loading remote host…)" : (launch.remoteHostError ?? "(unavailable)"));
+			const remoteModelLabel = launch.remoteModel
+				? formatLaunchModel(launch.remoteModel)
+				: (launch.remoteLoading ? "(loading…)" : "default");
+			const remoteThinkingLabel = launch.remoteLoading && !launch.remoteHostSupported ? "(loading…)" : launch.remoteThinking;
+			lines.push(this.renderLaunchField(inner, 2, `cwd       ${remoteCwdLabel}`, activeField === "cwd"));
+			lines.push(this.renderLaunchField(inner, 3, `worktree  ${launch.remoteWorktree ? "on (isolated git worktree)" : "off (direct cwd)"}`, activeField === "worktree"));
+			lines.push(this.renderLaunchField(inner, 4, `model     ${remoteModelLabel}`, activeField === "model"));
+			lines.push(this.renderLaunchField(inner, 5, `thinking  ${remoteThinkingLabel}`, activeField === "thinking"));
+		} else {
+			const wsDisplay = selectedWs?.displayName ?? (isRemoteWorkspace ? target.workspaceId : "workspace");
+			const readonlyCwd = isRemoteWorkspace
+				? `(remote worktree: ${wsDisplay})`
+				: (launch.remoteLoading ? "(loading remote target…)" : "(select workspace)");
+			lines.push(this.renderReadOnlyLaunchField(inner, `cwd       ${readonlyCwd}`));
+			if (usesRemoteModels) {
+				const remoteModelLabel = launch.remoteModel ? formatLaunchModel(launch.remoteModel) : "default";
+				lines.push(this.renderLaunchField(inner, 2, `model     ${remoteModelLabel}`, activeField === "model"));
+				lines.push(this.renderLaunchField(inner, 3, `thinking  ${launch.remoteThinking}`, activeField === "thinking"));
+			} else {
+				lines.push(this.renderReadOnlyLaunchField(inner, "model     (remote host default)"));
+				lines.push(this.renderReadOnlyLaunchField(inner, "thinking  (remote host default)"));
+			}
+		}
+
+		lines.push(this.renderLaunchField(inner, 4, `action    ${launch.action === "attach" ? "start & attach" : "start in background"}`, activeField === "action"));
 		lines.push("");
+
 		if (launch.picker === "workspace") {
 			lines.push(t.fg("warning", "workspace›"));
 			lines.push(...this.renderLaunchSuggestions(inner, launch.workspaces, launch.workspaceIndex, (item) => item.displayName ?? item.workspaceId));
 		} else if (launch.picker === "cwd") {
 			lines.push(t.fg("warning", `cwd› ${singleLineInput(launch.cwdQuery)}${cursor()}`));
+			const formatPath = (value: string) => isRemoteHost ? formatDisplayPath(value, launch.remoteHomeDir) : displayPath(value);
 			if (launch.cwdPickerMode === "favorites") {
 				const counts = new Map(launch.cwdRanked.map((entry) => [entry.path, entry.count]));
 				lines.push(...this.renderLaunchSuggestions(inner, launch.cwdSuggestions, launch.cwdSuggestionIndex, (value) => {
 					const count = counts.get(value) ?? 0;
-					return `${displayPath(value)}${count > 0 ? `  ${count}×` : ""}`;
+					return `${formatPath(value)}${count > 0 ? `  ${count}×` : ""}`;
 				}));
 				lines.push("");
-				lines.push(t.fg("dim", "常用目录 · type to search · tab complete · enter choose · esc back"));
+				lines.push(t.fg("dim", `${isRemoteHost ? "远端常用目录" : "常用目录"} · type to search · tab complete · enter choose · esc back`));
 			} else {
-				lines.push(...this.renderLaunchSuggestions(inner, launch.cwdSuggestions, launch.cwdSuggestionIndex, (value) => displayPath(value)));
+				if (isRemoteHost && launch.remoteDirsLoading && launch.cwdSuggestions.length === 0) {
+					lines.push(t.fg("muted", "  searching remote folders…"));
+				} else {
+					lines.push(...this.renderLaunchSuggestions(inner, launch.cwdSuggestions, launch.cwdSuggestionIndex, formatPath));
+				}
 				lines.push("");
-				lines.push(t.fg("dim", "type to filter folders · tab complete · enter choose · esc back"));
+				lines.push(t.fg("dim", `type to filter ${isRemoteHost ? "remote " : ""}folders · tab complete · enter choose · esc back`));
 			}
 		} else if (launch.picker === "model") {
+			const scopeSource = usesRemoteModels ? launch.remoteScopeSource : launch.scopeSource;
 			lines.push(t.fg("warning", `model› ${singleLineInput(launch.modelQuery)}${cursor()}`));
 			lines.push(...this.renderLaunchSuggestions(inner, launch.modelFiltered, launch.modelIndex, (choice) => `${formatLaunchModel(choice.model)}${choice.thinkingLevel ? ` · ${choice.thinkingLevel}` : ""}`));
 			lines.push("");
-			lines.push(t.fg("dim", `showing ${launch.scopeSource === "scoped" ? "scoped" : "available"} models · type to filter · enter choose · esc back`));
+			lines.push(t.fg("dim", `showing ${isRemoteHost ? "remote " : ""}${scopeSource === "scoped" ? "scoped" : "available"} models · type to filter · enter choose · esc back`));
 		} else if (launch.picker === "thinking") {
+			const options = usesRemoteModels ? launch.remoteThinkingOptions : launch.thinkingOptions;
 			lines.push(t.fg("warning", "thinking"));
-			lines.push(...this.renderLaunchSuggestions(inner, launch.thinkingOptions, launch.thinkingIndex, (value) => value));
+			lines.push(...this.renderLaunchSuggestions(inner, options, launch.thinkingIndex, (value) => value));
 			lines.push("");
 			lines.push(t.fg("dim", "↑↓ choose · enter select · esc back"));
 		} else {
 			lines.push(t.fg("dim", "↑↓ move · enter open/select/toggle · esc cancel"));
 		}
 		lines.push("");
-		lines.push(this.renderLaunchButton(inner, launch.picker === null && launch.fieldIndex === 0));
+		lines.push(this.renderLaunchButton(inner, activeField === "start"));
 		return renderCenteredBox(lines, width, this.tui.terminal?.rows ?? 24, t);
+	}
+
+	private renderReadOnlyLaunchField(width: number, text: string): string {
+		const label = clip(text, Math.max(1, width - 2));
+		return padTo(`  ${this.theme.fg("dim", label)}`, width);
 	}
 
 	private renderLaunchField(width: number, _index: number, text: string, selected: boolean): string {
@@ -2405,9 +2913,11 @@ function isAgentBusy(row: Row): boolean {
 }
 
 function displayPath(path: string): string {
-	const home = process.env.HOME;
-	if (home && path.startsWith(home)) return `~${path.slice(home.length)}` || "~";
-	return path;
+	return formatDisplayPath(path, process.env.HOME);
+}
+
+function isAbsoluteLike(value: string): boolean {
+	return value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value);
 }
 
 function clamp(n: number, min: number, max: number): number {
