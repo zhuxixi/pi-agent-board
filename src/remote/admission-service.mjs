@@ -80,7 +80,14 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 		const candidate = {
 			generation: input.generation, principalId: input.principalId, requestId: input.requestId,
 			kind: "create", target: input.workspaceId,
-			payload: { prompt: input.prompt, ...(input.repoRoot ? { repoRoot: input.repoRoot } : {}) },
+			payload: {
+				prompt: input.prompt,
+				...(input.repoRoot ? { repoRoot: input.repoRoot } : {}),
+				...(input.cwd ? { cwd: input.cwd } : {}),
+				...(input.worktree === true ? { worktree: true } : {}),
+				...(input.model ? { model: input.model } : {}),
+				...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
+			},
 			sessionId: input.sessionId, runId: input.runId, now: now(),
 			reservation: input.reservation,
 		};

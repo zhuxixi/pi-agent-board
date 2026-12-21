@@ -169,7 +169,15 @@ export function openRequestStore(dbPath, { mode = "isolated-worker", maxWritersL
 				return { receipt: operationReceipt(existing), created: false };
 			}
 
-			if (input.kind === "create" || input.reservation !== undefined) reserveCheckout(input);
+			if (input.kind === "create") {
+				if (!isHostUnified || input.reservation !== null) {
+					reserveCheckout(input);
+				} else if (getSessionArchive(input.sessionId)) {
+					throw new ApiProblem(409, "reservation_conflict", "reservation_conflict: checkout or request is already reserved");
+				}
+			} else if (input.reservation !== undefined) {
+				reserveCheckout(input);
+			}
 			if (input.kind === "follow_up" || input.kind === "stop") {
 				const archive = getSessionArchive(input.sessionId);
 				if (archive) {

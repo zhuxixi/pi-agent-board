@@ -68,7 +68,7 @@ async function main() {
 		});
 		const executor = createExecutorAdapter({
 			root, service, receipts, registry, workerId, generation, executorStore,
-			mode, allowedRoots, maxWritersLimit,
+			mode, allowedRoots, maxWritersLimit, piCommand,
 		});
 		handoff = createExecutorHandoff({ executor, generation, workerId, mode });
 		await new Promise((resolve, reject) => {

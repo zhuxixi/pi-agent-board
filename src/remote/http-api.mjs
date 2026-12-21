@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import https from "node:https";
+import { isAbsolute } from "node:path";
 import { ATTACH_UPGRADE_PATH, createAttachRelay } from "./attach-relay.mjs";
 import { createAdmissionService } from "./admission-service.mjs";
 
-import { ApiProblem, errorBody, parseRequest, sanitizeTerminalText } from "./protocol.mjs";
+import { ApiProblem, errorBody, parseRequest, sanitizeTerminalText, THINKING_LEVELS } from "./protocol.mjs";
 import { PILOT_MAX_WRITERS, planDynamicWorktree, planWorktree } from "./workspace-registry.mjs";
 
 const MAX_BODY_BYTES = 512 * 1024;
@@ -115,6 +116,10 @@ export function createRemoteApi({
 				const sessions = await (admission ?? executor).listSessions({ workspaceIds: [request.params.workspaceId] });
 				return sendJson(res, 200, { sessions: await mapBounded(sessions, MAX_PREVIEW_CONCURRENCY, sessionWithPreview) });
 			}
+			case "host_launch_context":
+				return await hostLaunchContext(context, res);
+			case "host_dirs":
+				return await hostDirs(context, res);
 			case "list_sessions": {
 				const sessions = await authorizedSessions(context, request.query.includeArchived === "true");
 				return sendJson(res, 200, { sessions: await mapBounded(sessions, MAX_PREVIEW_CONCURRENCY, sessionWithPreview) });
@@ -161,17 +166,87 @@ export function createRemoteApi({
 		}
 	}
 
+	function requireHostUnifiedAccess(context) {
+		if (mode !== "host-unified" || authorizer.hasHostAccess?.(context.certificateFingerprint) !== true) {
+			throw new ApiProblem(403, "forbidden", "forbidden");
+		}
+	}
+
+	async function hostLaunchContext(context, res) {
+		requireHostUnifiedAccess(context);
+		if (typeof executor.hostLaunchContext !== "function") {
+			throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
+		}
+		const rawCwd = context.request.query.cwd;
+		const input = {};
+		if (rawCwd !== undefined && rawCwd !== "") {
+			if (Buffer.byteLength(rawCwd, "utf8") > 4096 || rawCwd.includes("\0") || !isAbsolute(rawCwd)) {
+				throw new ApiProblem(400, "invalid_cwd", "invalid_cwd");
+			}
+			input.cwd = rawCwd;
+		}
+		const raw = await executor.hostLaunchContext(input);
+		return sendJson(res, 200, sanitizeHostLaunchContext(raw));
+	}
+
+	async function hostDirs(context, res) {
+		requireHostUnifiedAccess(context);
+		if (typeof executor.listHostDirs !== "function") {
+			throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
+		}
+		const prefix = context.request.query.prefix ?? "";
+		if (Buffer.byteLength(prefix, "utf8") > 4096 || prefix.includes("\0")) {
+			throw new ApiProblem(400, "invalid_payload", "invalid_payload");
+		}
+		let limit = 12;
+		if (context.request.query.limit !== undefined && context.request.query.limit !== "") {
+			const parsed = Number(context.request.query.limit);
+			if (!Number.isInteger(parsed) || parsed < 1 || parsed > 32) {
+				throw new ApiProblem(400, "invalid_payload", "invalid_payload");
+			}
+			limit = parsed;
+		}
+		const result = await executor.listHostDirs({ prefix, limit });
+		const suggestions = Array.isArray(result?.suggestions)
+			? result.suggestions.filter((item) => typeof item === "string" && item.length > 0).map(sanitizeTerminalText)
+			: [];
+		return sendJson(res, 200, { suggestions });
+	}
+
 	async function createSession(context, res) {
 		const { request } = context;
 		const sessionId = randomUUID();
 		const runId = randomUUID();
 		let workspaceId = request.target;
 		let repoRoot = null;
-		let plan;
-		if (request.payload.repoPath !== undefined) {
-			if (mode !== "host-unified" || authorizer.hasHostAccess?.(context.certificateFingerprint) !== true) {
-				throw new ApiProblem(403, "forbidden", "forbidden");
+		let directCwd = null;
+		let useWorktree = false;
+		let plan = null;
+		if (request.payload.cwd !== undefined) {
+			requireHostUnifiedAccess(context);
+			if (typeof executor.resolveAllowedDir !== "function") {
+				throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
 			}
+			if (request.payload.worktree === true) {
+				const resolved = await executor.resolveAllowedDir(request.payload.cwd, { requireGitRepo: true });
+				workspaceId = resolved.workspaceKey;
+				repoRoot = resolved.repoRoot;
+				useWorktree = true;
+				plan = planDynamicWorktree({
+					root,
+					repoRoot,
+					workspaceKey: workspaceId,
+					sessionId,
+					maxWriters: maxWritersLimit,
+					maxWritersLimit,
+				});
+			} else {
+				const resolved = await executor.resolveAllowedDir(request.payload.cwd, { requireGitRepo: false });
+				workspaceId = resolved.workspaceKey;
+				directCwd = resolved.cwd;
+			}
+		} else if (request.payload.repoPath !== undefined) {
+			requireHostUnifiedAccess(context);
 			if (typeof executor.resolveAllowedRepo !== "function") {
 				throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
 			}
@@ -190,6 +265,8 @@ export function createRemoteApi({
 			authorize(context, { workspaceId });
 			plan = planWorktree({ root, registry, workspaceId, sessionId, maxWritersLimit, mode });
 		}
+		const model = request.payload.model;
+		const thinkingLevel = request.payload.thinkingLevel;
 		const receipt = admission
 			? await admission.create({
 				generation: request.generation,
@@ -197,10 +274,14 @@ export function createRemoteApi({
 				requestId: request.requestId,
 				workspaceId,
 				...(repoRoot ? { repoRoot } : {}),
+				...(directCwd ? { cwd: directCwd } : {}),
+				...(useWorktree ? { worktree: true } : {}),
+				...(model ? { model } : {}),
+				...(thinkingLevel ? { thinkingLevel } : {}),
 				prompt: request.payload.prompt,
 				sessionId,
 				runId,
-				reservation: { workspaceId, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters },
+				reservation: plan ? { workspaceId, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters } : null,
 			})
 			: await legacyCreate({ request, principal: context.principal, sessionId, runId, plan, store, executor, recover, clock });
 		return sendJson(res, 202, publicReceipt(receipt));
@@ -484,12 +565,78 @@ export function createRemoteApi({
 async function legacyCreate({ request, principal, sessionId, runId, plan, store, executor, recover, clock }) {
 	const admitted = store.admitOperation({
 		generation: request.generation, principalId: principal.principalId, requestId: request.requestId,
-		kind: request.kind, target: request.target, payload: { prompt: request.payload.prompt },
+		kind: request.kind, target: request.target,
+		payload: {
+			prompt: request.payload.prompt,
+			...(request.payload.model ? { model: request.payload.model } : {}),
+			...(request.payload.thinkingLevel ? { thinkingLevel: request.payload.thinkingLevel } : {}),
+		},
 		sessionId, runId, now: clock(),
 		reservation: { workspaceId: request.target, worktreePath: plan.worktreePath, maxWriters: plan.maxWriters },
 	});
 	await (recover ?? executor.recoverOperations.bind(executor))({ resolveUnknown: admitted.receipt.sessionId });
 	return store.getOperation(admitted.receipt) ?? admitted.receipt;
+}
+
+function sanitizeHostLaunchContext(raw) {
+	const favorites = Array.isArray(raw?.favorites)
+		? raw.favorites
+			.filter((entry) => entry && typeof entry.path === "string" && entry.path.length > 0)
+			.slice(0, 64)
+			.map((entry) => ({
+				path: sanitizeTerminalText(entry.path),
+				count: Number.isFinite(entry.count) && entry.count > 0 ? Math.floor(entry.count) : 0,
+			}))
+		: [];
+	const allowedRoots = Array.isArray(raw?.allowedRoots)
+		? raw.allowedRoots.filter((item) => typeof item === "string" && item.length > 0).map(sanitizeTerminalText)
+		: [];
+	const choices = Array.isArray(raw?.choices)
+		? raw.choices
+			.filter((choice) => choice?.model && typeof choice.model.provider === "string" && typeof choice.model.id === "string")
+			.slice(0, 500)
+			.map((choice) => {
+				const model = {
+					provider: sanitizeTerminalText(choice.model.provider),
+					id: sanitizeTerminalText(choice.model.id),
+					...(typeof choice.model.name === "string" && choice.model.name ? { name: sanitizeTerminalText(choice.model.name) } : {}),
+					reasoning: Boolean(choice.model.reasoning),
+				};
+				if (choice.model.thinkingLevelMap && typeof choice.model.thinkingLevelMap === "object" && !Array.isArray(choice.model.thinkingLevelMap)) {
+					const map = {};
+					let hasEntries = false;
+					for (const level of THINKING_LEVELS) {
+						if (!Object.hasOwn(choice.model.thinkingLevelMap, level)) continue;
+						const val = choice.model.thinkingLevelMap[level];
+						if (val === null || typeof val === "string") {
+							map[level] = val === null ? null : sanitizeTerminalText(val);
+							hasEntries = true;
+						}
+					}
+					if (hasEntries) model.thinkingLevelMap = map;
+				}
+				return {
+					model,
+					...(typeof choice.thinkingLevel === "string" && THINKING_LEVELS.includes(choice.thinkingLevel)
+						? { thinkingLevel: choice.thinkingLevel }
+						: {}),
+				};
+			})
+		: [];
+	const thinkingOptions = Array.isArray(raw?.thinkingOptions)
+		? raw.thinkingOptions.filter((level) => typeof level === "string" && THINKING_LEVELS.includes(level))
+		: ["off"];
+	return {
+		homeDir: typeof raw?.homeDir === "string" ? sanitizeTerminalText(raw.homeDir) : "",
+		defaultCwd: typeof raw?.defaultCwd === "string" ? sanitizeTerminalText(raw.defaultCwd) : "",
+		allowedRoots,
+		favorites,
+		defaultModel: typeof raw?.defaultModel === "string" && raw.defaultModel ? sanitizeTerminalText(raw.defaultModel) : null,
+		defaultThinking: typeof raw?.defaultThinking === "string" && THINKING_LEVELS.includes(raw.defaultThinking) ? raw.defaultThinking : "off",
+		scopeSource: raw?.scopeSource === "scoped" ? "scoped" : "all",
+		choices,
+		thinkingOptions: thinkingOptions.length ? thinkingOptions : ["off"],
+	};
 }
 
 function publicSession(session) {

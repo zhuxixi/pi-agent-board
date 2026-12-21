@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, renameSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -15,10 +16,20 @@ import { readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { parseSessionText } from "../core/session-view.mjs";
 import { addToRoster, createView, loadRow, readHost, readMeta, readRoster, updateOwnedHost } from "../core/store.mjs";
 import { openLocalAttachChannel } from "./attach-relay.mjs";
+import { createHostLaunchContextProvider } from "./host-launch-context.mjs";
 import { computeSnapshotFingerprint, projectLocalRowToSnapshot, resolveSessionWorkspaceId, syntheticPtyRunId } from "./host-projection.mjs";
 import { ApiProblem, sanitizeTerminalText } from "./protocol.mjs";
 import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
-import { PILOT_MAX_WRITERS, planDynamicWorktree, planWorktree, provisionWorktree, resolveAllowedRepoPath } from "./workspace-registry.mjs";
+import {
+	hostAllowedRoots,
+	listAllowedHostDirectories,
+	PILOT_MAX_WRITERS,
+	planDynamicWorktree,
+	planWorktree,
+	provisionWorktree,
+	resolveAllowedHostDirectory,
+	resolveAllowedRepoPath,
+} from "./workspace-registry.mjs";
 
 const START_TIMEOUT_MS = 15_000;
 const HELLO_TIMEOUT_MS = 500;
@@ -32,11 +43,15 @@ export function createExecutorAdapter({
 	hostedControlFactory = readHostedHello, hostedExchange = exchangeHostedControl,
 	executorStore, generation = executorStore?.getGeneration(),
 	mode = "isolated-worker", allowedRoots = [], maxWritersLimit = PILOT_MAX_WRITERS,
+	hostHomeDir = homedir(), agentDir, piCommand = "pi", hostLaunchContextProvider = null,
 	attachWakeTimeoutMs = DEFAULT_ATTACH_WAKE_TIMEOUT_MS,
 	hostSyncIntervalMs = DEFAULT_HOST_SYNC_INTERVAL_MS,
 }) {
 	root = resolve(root);
 	const isHostUnified = mode === "host-unified";
+	const launchContextProvider = hostLaunchContextProvider ?? (isHostUnified
+		? createHostLaunchContextProvider({ root, homeDir: hostHomeDir, agentDir, allowedRoots, piCommand, now })
+		: null);
 	const hostSyncState = new Map();
 	const receiptFor = (requestId) => receipts.receiptFor(requestId);
 	let closeAttachChannel = null;
@@ -107,7 +122,7 @@ export function createExecutorAdapter({
 		}
 	}
 
-	async function ensureReservedSessionLocked({ requestId, sessionId, runId, workspaceId, reservation, hostInstanceId = randomUUID(), onHostLaunch }) {
+	async function ensureReservedSessionLocked({ requestId, sessionId, runId, workspaceId, reservation, payload, hostInstanceId = randomUUID(), onHostLaunch }) {
 		if (executorStore) requireStores();
 		const existing = receiptFor(requestId);
 		if (existing) return launchResult(existing);
@@ -122,10 +137,10 @@ export function createExecutorAdapter({
 		const { receipt, created } = receipts.claim({ ...reservation, hostInstanceId, claimedAt: now() });
 		if (!created) return launchResult(receipt);
 		await hooks.afterClaim?.(receipt);
-		return startReservedSession(receipt, plan, onHostLaunch);
+		return startReservedSession(receipt, plan, onHostLaunch, payload);
 	}
 
-	async function startReservedSession(receipt, plan, onHostLaunch) {
+	async function startReservedSession(receipt, plan, onHostLaunch, payload = null) {
 		const { sessionId, workspaceId } = receipt;
 		let launchAttempted = false;
 		try {
@@ -136,6 +151,8 @@ export function createExecutorAdapter({
 				createView(root, {
 					id: sessionId, name: sessionId, cwd: plan.worktreePath, repoCwd: plan.baseCheckout,
 					repoRoot: plan.baseCheckout, worktreeMode: "worktree", worktreePath: plan.worktreePath,
+					defaultModel: payload?.model ?? null,
+					defaultThinking: payload?.thinkingLevel ?? null,
 					remote: { workspaceId, workerId }, preserveExisting: true,
 				});
 			} else {
@@ -294,6 +311,29 @@ export function createExecutorAdapter({
 		return resolveAllowedRepoPath(repoPath, allowedRoots);
 	}
 
+	async function resolveAllowedDir(dirPath, opts = {}) {
+		if (!isHostUnified) throw new ApiProblem(403, "forbidden", "forbidden");
+		if (opts?.requireGitRepo === true) {
+			return resolveAllowedRepoPath(dirPath, hostAllowedRoots({ homeDir: hostHomeDir, allowedRoots }));
+		}
+		return resolveAllowedHostDirectory(dirPath, { homeDir: hostHomeDir, allowedRoots });
+	}
+
+	async function hostLaunchContext(input = {}) {
+		if (!isHostUnified || !launchContextProvider) throw new ApiProblem(403, "forbidden", "forbidden");
+		return launchContextProvider.getContext(input);
+	}
+
+	async function listHostDirs(input = {}) {
+		if (!isHostUnified) throw new ApiProblem(403, "forbidden", "forbidden");
+		const suggestions = listAllowedHostDirectories(input?.prefix ?? "", {
+			homeDir: hostHomeDir,
+			allowedRoots,
+			limit: input?.limit,
+		});
+		return { suggestions };
+	}
+
 	async function executeHostOperation(operation) {
 		requireStores(operation.generation);
 		const existing = executorStore.getHostOperation(operation);
@@ -329,6 +369,28 @@ export function createExecutorAdapter({
 
 		if (operation.kind === "create") {
 			const reservation = operation.reservation;
+			if (!reservation && typeof operation.payload?.cwd === "string" && operation.payload.cwd && operation.payload.worktree !== true) {
+				const resolved = resolveAllowedHostDirectory(operation.payload.cwd, { homeDir: hostHomeDir, allowedRoots });
+				const res = await service.dispatchInDirectory({
+					viewId: operation.sessionId,
+					prompt: operation.payload.prompt,
+					cwd: resolved.cwd,
+					model: operation.payload.model ?? null,
+					thinkingLevel: operation.payload.thinkingLevel ?? null,
+					origin: {
+						kind: "remote",
+						workerId,
+						workspaceId: operation.target,
+						principalId: operation.principalId,
+					},
+				});
+				if (!res?.ok) {
+					throw new ApiProblem(503, "pty_launch_failed", res?.error ?? "dispatch_failed");
+				}
+				const obs = recordObservation("observed", null, false);
+				syncHostSessionSnapshot(operation.sessionId, { force: true });
+				return obs;
+			}
 			if (!reservation || reservation.sessionId !== operation.sessionId || reservation.requestId !== operation.requestId || reservation.runId !== operation.runId) {
 				throw new ApiProblem(409, "reservation_missing", "reservation_missing: create has no matching checkout reservation");
 			}
@@ -357,6 +419,8 @@ export function createExecutorAdapter({
 				worktreePath: plan.worktreePath,
 				repoCwd: plan.baseCheckout,
 				repoRoot: plan.baseCheckout,
+				model: operation.payload.model ?? null,
+				thinkingLevel: operation.payload.thinkingLevel ?? null,
 				origin: {
 					kind: "remote",
 					workerId,
@@ -1195,7 +1259,7 @@ export function createExecutorAdapter({
 			return { ...replay, events: replay.events.map((event) => event.payload.queue && !event.payload.projectionVersion
 				? { ...event, payload: projectLegacySnapshot(event.payload) } : event) };
 		},
-		listSessions, readTranscript, resolveAllowedRepo, prewarmSession, recoverOperations, observations, openAttachChannel,
+		listSessions, readTranscript, resolveAllowedRepo, resolveAllowedDir, hostLaunchContext, listHostDirs, prewarmSession, recoverOperations, observations, openAttachChannel,
 		hostedObservations: (sessionId) => readQueue(sessionId).observations ?? executorStore.listHostedObservations(generation, sessionId),
 		resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};

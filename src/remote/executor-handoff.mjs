@@ -25,7 +25,17 @@ const methods = new Map([
 	["getSessionSnapshot", ([sessionId]) => id(sessionId)],
 	["readEventsAfter", ([input]) => session(input) && (typeof input.cursor === "string" || input.cursor === null)],
 	["resolveAllowedRepo", ([repoPath]) => typeof repoPath === "string" && repoPath.length > 0 && repoPath.length <= 4096 && !repoPath.includes("\0")],
+	["resolveAllowedDir", ([dirPath, opts]) => typeof dirPath === "string" && dirPath.length > 0 && dirPath.length <= 4096 && !dirPath.includes("\0")
+		&& (opts === undefined || (record(opts) && (opts.requireGitRepo === undefined || typeof opts.requireGitRepo === "boolean")))],
+	["hostLaunchContext", ([input]) => options(input)
+		&& (input?.cwd === undefined || (typeof input.cwd === "string" && input.cwd.length > 0 && input.cwd.length <= 4096 && !input.cwd.includes("\0")))],
+	["listHostDirs", ([input]) => record(input)
+		&& typeof input.prefix === "string" && input.prefix.length <= 4096 && !input.prefix.includes("\0")
+		&& (input.limit === undefined || (Number.isInteger(input.limit) && input.limit >= 1 && input.limit <= 32))],
 	["prewarmSession", ([sessionId]) => id(sessionId)],
+]);
+const hostUnifiedOnlyMethods = new Set([
+	"resolveAllowedRepo", "resolveAllowedDir", "hostLaunchContext", "listHostDirs",
 ]);
 // These calls run inside the API recovery coordinator, including archive-first recovery.
 const recoveryMethods = new Set([
@@ -185,7 +195,7 @@ export function createExecutorHandoff({ executor, generation, workerId = generat
 				return;
 			}
 			if (!methods.get(method)?.(args)) throw badRequest();
-			if (method === "resolveAllowedRepo" && !isHostUnified) {
+			if (hostUnifiedOnlyMethods.has(method) && !isHostUnified) {
 				throw new ApiProblem(403, "forbidden", "forbidden");
 			}
 			const invoke = () => executor[method](...args);
