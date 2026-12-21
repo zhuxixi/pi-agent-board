@@ -30,6 +30,11 @@ export const PROTOCOL_VERSION = 1;
 /** Maximum prompt size in UTF-8 bytes (spec §4 bounded input sizes). */
 export const MAX_PROMPT_BYTES = 64 * 1024;
 
+/** Supported thinking levels mirrored from Pi launch options (kept Pi-import-free). */
+export const THINKING_LEVELS = Object.freeze(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+const MAX_MODEL_REF_BYTES = 256;
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VERSION_PREFIX_RE = /^\/v(\d+)(\/|$)/;
 // Session/workspace/run IDs are worker-allocated; the contract only bounds
@@ -61,6 +66,8 @@ export class ApiProblem extends Error {
 const ROUTES = [
 	{ method: "GET", pattern: ["workspaces"], kind: "list_workspaces" },
 	{ method: "GET", pattern: ["workspaces", ":workspaceId", "sessions"], kind: "list_workspace_sessions" },
+	{ method: "GET", pattern: ["host", "launch-context"], kind: "host_launch_context" },
+	{ method: "GET", pattern: ["host", "dirs"], kind: "host_dirs" },
 	{ method: "GET", pattern: ["sessions"], kind: "list_sessions" },
 	{ method: "POST", pattern: ["sessions"], kind: "create", mutation: true },
 	{ method: "GET", pattern: ["sessions", ":sessionId"], kind: "get_session" },
@@ -80,20 +87,33 @@ const PAYLOAD_VALIDATORS = {
 	create(body) {
 		const hasWorkspace = body.workspaceId !== undefined;
 		const hasRepoPath = body.repoPath !== undefined;
-		if (hasWorkspace === hasRepoPath) {
-			throw invalidPayload("create requires exactly one of workspaceId or repoPath");
+		const hasCwd = body.cwd !== undefined;
+		const targetCount = Number(hasWorkspace) + Number(hasRepoPath) + Number(hasCwd);
+		if (targetCount !== 1) {
+			throw invalidPayload("create requires exactly one of workspaceId, repoPath, or cwd");
 		}
 		if (hasWorkspace) {
-			requireExactKeys(body, ["workspaceId", "prompt"]);
+			requireAllowedKeys(body, ["workspaceId", "prompt", "model", "thinkingLevel"], ["workspaceId", "prompt"]);
 			requireSafeId(body.workspaceId, "workspaceId");
-			return { prompt: requirePrompt(body.prompt) };
+			return { prompt: requirePrompt(body.prompt), ...optionalLaunchPrefs(body) };
 		}
-		requireExactKeys(body, ["repoPath", "prompt"]);
-		if (typeof body.repoPath !== "string" || body.repoPath.length === 0 || Buffer.byteLength(body.repoPath, "utf8") > MAX_REPO_PATH_BYTES
-			|| body.repoPath.includes("\0") || !isAbsolute(body.repoPath)) {
-			throw invalidPayload("repoPath must be a bounded absolute path");
+		if (hasRepoPath) {
+			requireAllowedKeys(body, ["repoPath", "prompt", "model", "thinkingLevel"], ["repoPath", "prompt"]);
+			requireBoundedAbsolutePath(body.repoPath, "repoPath");
+			return { prompt: requirePrompt(body.prompt), repoPath: body.repoPath, ...optionalLaunchPrefs(body) };
 		}
-		return { prompt: requirePrompt(body.prompt), repoPath: body.repoPath };
+		requireAllowedKeys(body, ["cwd", "prompt", "worktree", "model", "thinkingLevel"], ["cwd", "prompt"]);
+		requireBoundedAbsolutePath(body.cwd, "cwd");
+		const payload = { prompt: requirePrompt(body.prompt), cwd: body.cwd, ...optionalLaunchPrefs(body) };
+		if (body.worktree !== undefined) {
+			if (body.worktree !== true && body.worktree !== false) {
+				throw invalidPayload("worktree must be a boolean");
+			}
+			// Only an explicit `true` enters the fingerprinted payload so omitted
+			// `worktree` and `worktree: false` retry identically.
+			if (body.worktree === true) payload.worktree = true;
+		}
+		return payload;
 	},
 	follow_up(body) {
 		requireAllowedKeys(body, ["prompt", "resumeInterrupted"], ["prompt"]);
@@ -205,10 +225,10 @@ export function parseRequest({ method, path, headers, body, expectedGeneration }
 		payload = PAYLOAD_VALIDATORS[route.kind](parsedBody);
 	}
 
-	// A create targets the workspace or repoPath named in its payload; session-scoped
+	// A create targets the workspace, repoPath, or cwd named in its payload; session-scoped
 	// routes target the path session; lookups target their own requestId.
 	const target = params.sessionId ?? params.workspaceId
-		?? (route.kind === "create" ? (parsedBody.workspaceId ?? parsedBody.repoPath) : null)
+		?? (route.kind === "create" ? (parsedBody.workspaceId ?? parsedBody.repoPath ?? parsedBody.cwd) : null)
 		?? (route.lookup ? requestId : null);
 	return {
 		kind: route.kind,
@@ -458,6 +478,37 @@ function requirePrompt(value) {
 		throw new ApiProblem(413, "prompt_too_large", `prompt exceeds the ${MAX_PROMPT_BYTES}-byte limit`);
 	}
 	return value;
+}
+
+function requireBoundedAbsolutePath(value, field) {
+	if (typeof value !== "string" || value.length === 0 || Buffer.byteLength(value, "utf8") > MAX_REPO_PATH_BYTES
+		|| value.includes("\0") || !isAbsolute(value)) {
+		throw invalidPayload(`${field} must be a bounded absolute path`);
+	}
+}
+
+function optionalLaunchPrefs(body) {
+	/** @type {Record<string, string>} */
+	const prefs = {};
+	if (body.model !== undefined) {
+		const raw = body.model;
+		if (typeof raw !== "string" || raw.length === 0 || Buffer.byteLength(raw, "utf8") > MAX_MODEL_REF_BYTES
+			|| raw !== raw.trim() || /[\x00-\x1f\x7f\s]/.test(raw)) {
+			throw invalidPayload("model must be a bounded provider/id reference");
+		}
+		const slash = raw.indexOf("/");
+		if (slash <= 0 || slash >= raw.length - 1) {
+			throw invalidPayload("model must be a bounded provider/id reference");
+		}
+		prefs.model = raw;
+	}
+	if (body.thinkingLevel !== undefined) {
+		if (typeof body.thinkingLevel !== "string" || !THINKING_LEVELS.includes(body.thinkingLevel)) {
+			throw invalidPayload("thinkingLevel must be a supported thinking level");
+		}
+		prefs.thinkingLevel = body.thinkingLevel;
+	}
+	return prefs;
 }
 
 function requireUuidHeader(headers, name, code) {

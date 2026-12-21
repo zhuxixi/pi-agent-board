@@ -14,6 +14,7 @@ import { CLOCK_EPSILON_MS, classifyRunsForRow, probeBackgroundRun, resolveWorkfl
 import { appendLine, atomicWriteJson, removeFile } from "../core/atomic.mjs";
 import { beginCompaction, endCompaction, finalizeRun, projectViewState, reduceEvent } from "../core/events.mjs";
 import { clearDiagnostics, appendDiagnostic, appendDiagnosticOnce, tailDiagnostics } from "../core/diagnostics.mjs";
+import { recordCwdLaunch } from "../core/cwd-stats.mjs";
 import { emptyEvidenceSnapshot, finalizeEvidence, readEvidence, reduceEvidence, summarizeEvidence, writeEvidence } from "../core/evidence.mjs";
 import { updateCodeRefsFromEvidence } from "../core/code-refs-store.mjs";
 import { claimNextFollowUp, completeFollowUp, enqueueFollowUp, failFollowUp, readFollowUpQueue, releaseFollowUp, summarizeFollowUpQueue, clearQueuedFollowUps, removeLastFollowUp } from "../core/follow-up-queue.mjs";
@@ -2231,6 +2232,34 @@ export function createService(opts) {
 		};
 	}
 
+	async function retryOrReturnExistingView(viewId, prompt) {
+		const existing = loadRow(root, viewId);
+		if (!existing) return null;
+		const hostNeverStarted = existing.host === null
+			|| (existing.host.state === "failed" && existing.host.readyAt === null);
+		const stateNeverRan = existing.state === null
+			|| (existing.state.semanticState === "queued" && existing.state.currentRunId === null);
+		const neverLaunched = !existing.meta.archived
+			&& hostNeverStarted
+			&& !existing.hostActive
+			&& !existing.alive
+			&& stateNeverRan
+			&& readFollowUpQueue(root, viewId).items.length === 0
+			&& !existsSync(existing.meta.sessionFile);
+		if (neverLaunched) {
+			const meta = existing.state === null
+				? createView(root, { ...existing.meta, preserveExisting: true })
+				: existing.meta;
+			return launchCreatedView(meta, prompt);
+		}
+		return {
+			ok: true,
+			viewId,
+			existed: true,
+			hostMode: existing.hostActive ? "pty" : "json-runner",
+		};
+	}
+
 	return {
 		root,
 		/**
@@ -2302,32 +2331,8 @@ export function createService(opts) {
 			if (!viewId || !worktreePath || !repoCwd) {
 				return { ok: false, error: "Invalid worktree dispatch arguments" };
 			}
-			const existing = loadRow(root, viewId);
-			if (existing) {
-				const hostNeverStarted = existing.host === null
-					|| (existing.host.state === "failed" && existing.host.readyAt === null);
-				const stateNeverRan = existing.state === null
-					|| (existing.state.semanticState === "queued" && existing.state.currentRunId === null);
-				const neverLaunched = !existing.meta.archived
-					&& hostNeverStarted
-					&& !existing.hostActive
-					&& !existing.alive
-					&& stateNeverRan
-					&& readFollowUpQueue(root, viewId).items.length === 0
-					&& !existsSync(existing.meta.sessionFile);
-				if (neverLaunched) {
-					const meta = existing.state === null
-						? createView(root, { ...existing.meta, preserveExisting: true })
-						: existing.meta;
-					return launchCreatedView(meta, prompt);
-				}
-				return {
-					ok: true,
-					viewId,
-					existed: true,
-					hostMode: existing.hostActive ? "pty" : "json-runner",
-				};
-			}
+			const existingResult = await retryOrReturnExistingView(viewId, prompt);
+			if (existingResult) return existingResult;
 			const meta = createView(root, {
 				id: viewId,
 				name: slugifyTask(prompt),
@@ -2341,7 +2346,57 @@ export function createService(opts) {
 				writeCapable: worktreeOpts.writeCapable ?? true,
 				...(worktreeOpts.origin ? { origin: worktreeOpts.origin } : {}),
 			});
-			return launchCreatedView(meta, prompt);
+			const res = await launchCreatedView(meta, prompt);
+			if (res.ok) {
+				try { recordCwdLaunch(root, repoCwd); } catch { /* best effort */ }
+			}
+			return res;
+		},
+
+		/**
+		 * Create and launch a native local session directly inside a validated
+		 * host directory (`worktreeMode: "off"`, used by host-unified remote
+		 * direct-cwd creation). Idempotent on viewId so recovery retries never
+		 * duplicate views or double-launch hosts.
+		 * @param {{
+		 *   viewId: string,
+		 *   prompt: string,
+		 *   cwd: string,
+		 *   origin?: import("../core/types.mjs").ViewMeta["origin"]|null,
+		 *   writeCapable?: boolean,
+		 *   model?: string|null,
+		 *   thinkingLevel?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null,
+		 * }} dirOpts
+		 */
+		async dispatchInDirectory(dirOpts) {
+			const prompt = String(dirOpts?.prompt || "").trim();
+			if (!prompt) return { ok: false, error: "Empty task" };
+			const viewId = String(dirOpts?.viewId || "").trim();
+			const cwd = String(dirOpts?.cwd || "").trim();
+			if (!viewId || !cwd) {
+				return { ok: false, error: "Invalid directory dispatch arguments" };
+			}
+			const existingResult = await retryOrReturnExistingView(viewId, prompt);
+			if (existingResult) return existingResult;
+			const repoRoot = gitRepoRoot(cwd);
+			const meta = createView(root, {
+				id: viewId,
+				name: slugifyTask(prompt),
+				cwd,
+				repoCwd: cwd,
+				repoRoot,
+				worktreeMode: "off",
+				worktreePath: null,
+				defaultModel: dirOpts.model ?? null,
+				defaultThinking: dirOpts.thinkingLevel ?? null,
+				writeCapable: dirOpts.writeCapable ?? true,
+				...(dirOpts.origin ? { origin: dirOpts.origin } : {}),
+			});
+			const res = await launchCreatedView(meta, prompt);
+			if (res.ok) {
+				try { recordCwdLaunch(root, cwd); } catch { /* best effort */ }
+			}
+			return res;
 		},
 
 		/**

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
@@ -59,6 +59,250 @@ export function isPathContained(rootPath, targetPath) {
 export function workspaceKeyForRepoRoot(repoRoot) {
 	const digest = createHash("sha256").update(resolve(repoRoot), "utf8").digest("hex").slice(0, 16);
 	return `repo_${digest}`;
+}
+
+/** Deterministic SAFE_ID workspace key for a direct host directory launch. */
+export function workspaceKeyForDirectory(dirPath) {
+	const digest = createHash("sha256").update(resolve(dirPath), "utf8").digest("hex").slice(0, 16);
+	return `dir_${digest}`;
+}
+
+/** Combine host homeDir and configured allowedRoots into deduplicated absolute roots. */
+export function hostAllowedRoots({ homeDir = "", allowedRoots = [] } = {}) {
+	const out = [];
+	const seen = new Set();
+	for (const candidate of [homeDir, ...(Array.isArray(allowedRoots) ? allowedRoots : [])]) {
+		if (typeof candidate !== "string" || !candidate || candidate.includes("\0") || !isAbsolute(candidate)) continue;
+		const normalized = resolve(candidate);
+		if (seen.has(normalized)) continue;
+		seen.add(normalized);
+		out.push(normalized);
+	}
+	return out;
+}
+
+/**
+ * Validate a host directory path against `[homeDir, ...allowedRoots]` with
+ * lexical pre-check, realpath containment, and directory verification.
+ * Permits `$HOME`, non-Git folders, and Git repositories alike.
+ */
+export function resolveAllowedHostDirectory(
+	dirPath,
+	{ homeDir = "", allowedRoots = [], realpathSyncImpl = realpathSync, statSyncImpl = statSync } = {},
+) {
+	if (typeof dirPath !== "string" || dirPath.length === 0 || Buffer.byteLength(dirPath, "utf8") > MAX_REPO_PATH_LEN
+		|| dirPath.includes("\0") || !isAbsolute(dirPath)) {
+		throw new ApiProblem(400, "invalid_cwd", "invalid_cwd: cwd must be a bounded absolute path");
+	}
+	const normalizedRoots = hostAllowedRoots({ homeDir, allowedRoots });
+	if (normalizedRoots.length === 0) {
+		throw new ApiProblem(403, "forbidden", "forbidden");
+	}
+	const normalizedTarget = resolve(dirPath);
+	const realRoots = resolveExistingRealRoots(normalizedRoots, realpathSyncImpl);
+	if (realRoots.length === 0) {
+		throw new ApiProblem(403, "forbidden", "forbidden");
+	}
+	const lexicalRoots = [...new Set([...normalizedRoots, ...realRoots])];
+	// Lexical pre-check runs before realpathSync to avoid 400 vs 403 existence oracles outside allowed roots.
+	if (!lexicalRoots.some((rootEntry) => isPathContained(rootEntry, normalizedTarget))) {
+		throw new ApiProblem(403, "forbidden", "forbidden");
+	}
+	let realTarget;
+	try {
+		realTarget = realpathSyncImpl(normalizedTarget);
+	} catch {
+		throw new ApiProblem(400, "invalid_cwd", "invalid_cwd: target directory does not exist");
+	}
+	if (!realRoots.some((realRoot) => isPathContained(realRoot, realTarget))) {
+		throw new ApiProblem(403, "forbidden", "forbidden");
+	}
+	let stats;
+	try {
+		stats = statSyncImpl(realTarget);
+	} catch {
+		throw new ApiProblem(400, "invalid_cwd", "invalid_cwd: target directory is unreadable");
+	}
+	if (!stats?.isDirectory?.()) {
+		throw new ApiProblem(400, "invalid_cwd", "invalid_cwd: target path must be a directory");
+	}
+	return {
+		cwd: realTarget,
+		workspaceKey: workspaceKeyForDirectory(realTarget),
+		displayName: sanitizeTerminalText(basename(realTarget)) || "host",
+	};
+}
+
+/**
+ * List subdirectory suggestions matching `prefix` strictly inside
+ * `[homeDir, ...allowedRoots]`. Never leaks directory names outside allowed
+ * roots and never follows symlinks that escape the allowed boundary.
+ */
+export function listAllowedHostDirectories(
+	prefix,
+	{
+		homeDir = "",
+		allowedRoots = [],
+		limit = 12,
+		realpathSyncImpl = realpathSync,
+		statSyncImpl = statSync,
+		readdirSyncImpl = readdirSync,
+	} = {},
+) {
+	const normalizedRoots = hostAllowedRoots({ homeDir, allowedRoots });
+	if (normalizedRoots.length === 0) return [];
+	const realRoots = resolveExistingRealRoots(normalizedRoots, realpathSyncImpl);
+	if (realRoots.length === 0) return [];
+	const maxItems = Math.min(32, Math.max(1, Number.isInteger(limit) ? limit : 12));
+	const baseHome = typeof homeDir === "string" && isAbsolute(homeDir) ? resolve(homeDir) : normalizedRoots[0];
+	const raw = typeof prefix === "string" ? prefix.trim() : "";
+	if (Buffer.byteLength(raw, "utf8") > MAX_REPO_PATH_LEN || raw.includes("\0")) return [];
+
+	const expanded = expandHostHome(raw, baseHome);
+	const resolved = expanded
+		? (isAbsolute(expanded) ? resolve(expanded) : resolve(baseHome, expanded))
+		: baseHome;
+	const trailingSep = raw.endsWith(sep) || raw.endsWith("/");
+
+	const out = [];
+	const seen = new Set();
+	const pushAllowed = (dirCandidate) => {
+		if (out.length >= maxItems) return;
+		let real;
+		try {
+			real = realpathSyncImpl(dirCandidate);
+			if (!statSyncImpl(real)?.isDirectory?.()) return;
+		} catch {
+			return;
+		}
+		if (!realRoots.some((rootEntry) => isPathContained(rootEntry, real))) return;
+		if (seen.has(real)) return;
+		seen.add(real);
+		out.push(real);
+	};
+
+	const lexicalRoots = [...new Set([...normalizedRoots, ...realRoots])];
+	const targetContainedLexically = lexicalRoots.some((rootEntry) => isPathContained(rootEntry, resolved));
+	const isExistingAllowedDir = (dirCandidate) => {
+		try {
+			const real = realpathSyncImpl(dirCandidate);
+			return realRoots.some((rootEntry) => isPathContained(rootEntry, real))
+				&& Boolean(statSyncImpl(real)?.isDirectory?.());
+		} catch {
+			return false;
+		}
+	};
+
+	if (targetContainedLexically && isExistingAllowedDir(resolved)) {
+		pushAllowed(resolved);
+		const searchDir = trailingSep ? resolved : resolved;
+		appendChildDirectories({
+			searchDir,
+			fragment: "",
+			realRoots,
+			out,
+			seen,
+			maxItems,
+			realpathSyncImpl,
+			statSyncImpl,
+			readdirSyncImpl,
+		});
+		return out;
+	}
+
+	const parentDir = dirname(resolved);
+	const fragment = basename(resolved).toLowerCase();
+	if (lexicalRoots.some((rootEntry) => isPathContained(rootEntry, parentDir)) && isExistingAllowedDir(parentDir)) {
+		appendChildDirectories({
+			searchDir: parentDir,
+			fragment,
+			realRoots,
+			out,
+			seen,
+			maxItems,
+			realpathSyncImpl,
+			statSyncImpl,
+			readdirSyncImpl,
+		});
+		return out;
+	}
+
+	// If the typed prefix is a parent prefix of configured allowed roots (e.g. "/srv/r"
+	// when "/srv/repos" is allowed), surface matching allowed roots without reading "/srv".
+	const lowerResolved = resolved.toLowerCase();
+	for (const realRoot of realRoots) {
+		if (realRoot.toLowerCase().startsWith(lowerResolved)) {
+			pushAllowed(realRoot);
+		}
+	}
+	return out;
+}
+
+function resolveExistingRealRoots(normalizedRoots, realpathSyncImpl) {
+	const realRoots = [];
+	const seen = new Set();
+	for (const rootEntry of normalizedRoots) {
+		try {
+			const real = realpathSyncImpl(rootEntry);
+			if (!seen.has(real)) {
+				seen.add(real);
+				realRoots.push(real);
+			}
+		} catch {
+			// Skip non-existent configured roots rather than failing other valid roots.
+		}
+	}
+	return realRoots;
+}
+
+function expandHostHome(input, homeDir) {
+	if (!input || !homeDir) return input;
+	if (input === "~") return homeDir;
+	if (input.startsWith("~/") || input.startsWith(`~${sep}`)) return join(homeDir, input.slice(2));
+	return input;
+}
+
+function appendChildDirectories({
+	searchDir,
+	fragment,
+	realRoots,
+	out,
+	seen,
+	maxItems,
+	realpathSyncImpl,
+	statSyncImpl,
+	readdirSyncImpl,
+}) {
+	let entries;
+	try {
+		entries = readdirSyncImpl(searchDir, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	const names = [];
+	for (const entry of entries) {
+		const name = typeof entry === "string" ? entry : entry?.name;
+		if (!name || name.includes("\0")) continue;
+		if (fragment && !name.toLowerCase().includes(fragment)) continue;
+		if (typeof entry !== "string" && !entry.isDirectory?.() && !entry.isSymbolicLink?.()) continue;
+		names.push(name);
+	}
+	names.sort((a, b) => a.localeCompare(b));
+	for (const name of names) {
+		if (out.length >= maxItems) break;
+		const fullPath = join(searchDir, name);
+		let real;
+		try {
+			real = realpathSyncImpl(fullPath);
+			if (!statSyncImpl(real)?.isDirectory?.()) continue;
+		} catch {
+			continue;
+		}
+		if (!realRoots.some((rootEntry) => isPathContained(rootEntry, real))) continue;
+		if (seen.has(real)) continue;
+		seen.add(real);
+		out.push(real);
+	}
 }
 
 async function defaultGitExec(args) {

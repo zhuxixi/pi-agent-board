@@ -27,6 +27,8 @@ test("A01: route table covers the §4 routes with expected kinds and targets", (
 	const cases = [
 		[{ method: "GET", path: "/v1/workspaces", headers: {} }, "list_workspaces", null],
 		[{ method: "GET", path: "/v1/workspaces/ws1/sessions", headers: {} }, "list_workspace_sessions", "ws1"],
+		[{ method: "GET", path: "/v1/host/launch-context", headers: {} }, "host_launch_context", null],
+		[{ method: "GET", path: "/v1/host/dirs?prefix=%2Fhome", headers: {} }, "host_dirs", null],
 		[{ method: "GET", path: "/v1/sessions", headers: {} }, "list_sessions", null],
 		[{ method: "POST", path: "/v1/sessions", headers: gen, body: { workspaceId: "ws1", prompt: "x" } }, "create", "ws1"],
 		[{ method: "GET", path: "/v1/sessions/s1", headers: {} }, "get_session", "s1"],
@@ -124,15 +126,35 @@ test("A01: payload keys are validated per route", () => {
 	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1", prompt: "x", extra: 1 } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1", prompt: 42 } }), 400, "invalid_payload");
-	// Dynamic repoPath create: mutually exclusive with workspaceId, bounded absolute path without NUL.
+	// Dynamic repoPath create: mutually exclusive with workspaceId/cwd, bounded absolute path without NUL.
 	const dynamicCreate = parseRequest({ ...base, body: { repoPath: "/srv/repos/demo", prompt: "inspect" } });
 	assert.equal(dynamicCreate.kind, "create");
 	assert.equal(dynamicCreate.target, "/srv/repos/demo");
 	assert.deepEqual(dynamicCreate.payload, { prompt: "inspect", repoPath: "/srv/repos/demo" });
 	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1", repoPath: "/srv/repos/demo", prompt: "x" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { workspaceId: "ws1", cwd: "/home/u/proj", prompt: "x" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: "/srv/repos/demo", cwd: "/home/u/proj", prompt: "x" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: "relative/repo", prompt: "x" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: "/srv/\0bad", prompt: "x" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: `/${"a".repeat(4096)}`, prompt: "x" } }), 400, "invalid_payload");
+	// Direct cwd create + optional worktree / model / thinkingLevel fields (issue #346).
+	const cwdDefault = parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "hi", model: "deepseek/deepseek-flash", thinkingLevel: "max" } });
+	assert.equal(cwdDefault.kind, "create");
+	assert.equal(cwdDefault.target, "/home/u/notes");
+	assert.deepEqual(cwdDefault.payload, { prompt: "hi", cwd: "/home/u/notes", model: "deepseek/deepseek-flash", thinkingLevel: "max" });
+	const cwdExplicitFalse = parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "hi", worktree: false, model: "deepseek/deepseek-flash", thinkingLevel: "max" } });
+	assert.equal(requestFingerprint(cwdDefault), requestFingerprint(cwdExplicitFalse));
+	const cwdWorktree = parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "hi", worktree: true } });
+	assert.deepEqual(cwdWorktree.payload, { prompt: "hi", cwd: "/home/u/notes", worktree: true });
+	assert.notEqual(requestFingerprint(cwdDefault), requestFingerprint(cwdWorktree));
+	const wsWithPrefs = parseRequest({ ...base, body: { workspaceId: "ws1", prompt: "x", model: "ollama/glm-5.3:cloud", thinkingLevel: "high" } });
+	assert.deepEqual(wsWithPrefs.payload, { prompt: "x", model: "ollama/glm-5.3:cloud", thinkingLevel: "high" });
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "relative/dir", prompt: "x" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", worktree: "yes" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", model: "no-slash" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", model: "a/b c" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", model: "a/b\x1b[31m" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", thinkingLevel: "ultra" } }), 400, "invalid_payload");
 	// follow-ups accept the optional resumeInterrupted boolean only.
 	const followUp = parseRequest({ method: "POST", path: "/v1/sessions/s1/follow-ups", headers, body: { prompt: "x", resumeInterrupted: true } });
 	assert.deepEqual(followUp.payload, { prompt: "x", resumeInterrupted: true });

@@ -15,6 +15,8 @@ import { enqueueFollowUp, readFollowUpQueue } from "../src/core/follow-up-queue.
 import { captureStartToken } from "../src/core/pid.mjs";
 import { rowView } from "../src/core/rows.mjs";
 import { createView, readHost, readMeta, readRoster, writeMeta, writeState } from "../src/core/store.mjs";
+import { recordCwdLaunch, readCwdStats } from "../src/core/cwd-stats.mjs";
+import { createHostLaunchContextProvider } from "../src/remote/host-launch-context.mjs";
 import { runRemoteApi } from "../runner/remote-api.mjs";
 import { createAuthorizer } from "../src/remote/authz.mjs";
 import { createRemoteBackend } from "../src/remote/client-backend.mjs";
@@ -47,6 +49,9 @@ async function createHostUnifiedFixture(t, {
 	initGitRepos = false,
 	useSharedBoardRootString = false,
 	repoAMaxWriters = 8,
+	hostHomeDir = null,
+	agentDir = null,
+	hostLaunchContextProvider = null,
 } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "ab-host-unified-"));
 	const boardRoot = join(dir, "host-board");
@@ -99,6 +104,8 @@ async function createHostUnifiedFixture(t, {
 	const executorStore = openRequestStore(executorDbPath, { mode: "host-unified", maxWritersLimit: 16 });
 	executorStore.setGeneration(generation);
 	const receipts = openReceiptStore(executorDbPath);
+	const resolvedHomeDir = hostHomeDir ?? join(dir, "host-home");
+	mkdirSync(resolvedHomeDir, { recursive: true });
 	const executorAdapter = createExecutorAdapter({
 		root: boardRoot,
 		service,
@@ -110,6 +117,9 @@ async function createHostUnifiedFixture(t, {
 		mode: "host-unified",
 		allowedRoots,
 		maxWritersLimit: 16,
+		hostHomeDir: resolvedHomeDir,
+		...(agentDir ? { agentDir } : {}),
+		...(hostLaunchContextProvider ? { hostLaunchContextProvider } : {}),
 		attachWakeTimeoutMs,
 		hostSyncIntervalMs: 50,
 	});
@@ -267,6 +277,7 @@ async function createHostUnifiedFixture(t, {
 	return {
 		dir,
 		boardRoot,
+		hostHomeDir: resolvedHomeDir,
 		apiIsolatedRoot,
 		repoA,
 		allowedWorkRoot,
@@ -1411,4 +1422,234 @@ test("Issue #343: POST /v1/sessions/:id/prewarm authorizes hostAccess, triggers 
 		mode: "isolated-worker",
 	});
 	assert.deepEqual(await isolatedExecutor.prewarmSession(coldMeta.id), { ok: true, state: "skipped" });
+});
+
+test("Issue #346 PR 1: host-unified /v1/host/launch-context, /v1/host/dirs, and direct-cwd / worktree create with model & thinkingLevel", async (t) => {
+	const tempAgent = mkdtempSync(join(tmpdir(), "ab-host-agent-"));
+	t.after(() => rmSync(tempAgent, { recursive: true, force: true }));
+
+	const hostHome = join(tempAgent, "home");
+	const agentDir = join(hostHome, ".pi", "agent");
+	const nonGitDir = join(hostHome, "scratch-notes");
+	const scopedProj = join(hostHome, "scoped-proj");
+	const outsideDir = join(tempAgent, "outside-secret");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(nonGitDir, { recursive: true });
+	mkdirSync(join(scopedProj, ".pi"), { recursive: true });
+	mkdirSync(outsideDir, { recursive: true });
+
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
+		defaultProvider: "deepseek",
+		defaultModel: "deepseek-flash",
+		defaultThinkingLevel: "max",
+		enabledModels: ["deepseek/deepseek-flash", "zai-coding-cn/glm-5.4"],
+	}));
+	writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+		providers: {
+			deepseek: { apiKey: "SECRET-WIRE-CHECK-999", models: [] },
+		},
+	}));
+	writeFileSync(join(scopedProj, ".pi", "settings.json"), JSON.stringify({
+		enabledModels: ["zai-coding-cn/glm-5.4"],
+		defaultThinkingLevel: "low",
+	}));
+
+	let providerRoot = null;
+	const lazyProvider = {
+		getContext(input) {
+			return createHostLaunchContextProvider({
+				root: providerRoot,
+				homeDir: hostHome,
+				agentDir,
+				allowedRoots: [],
+				execFileImpl: async () => ({
+					stdout: [
+						"provider       model          context  max-out  thinking  images",
+						"deepseek       deepseek-flash 1M       384K     yes       yes",
+						"zai-coding-cn  glm-5.4        200K     32K      yes       no",
+					].join("\n"),
+				}),
+			}).getContext(input);
+		},
+	};
+
+	const f = await createHostUnifiedFixture(t, {
+		initGitRepos: true,
+		useSharedBoardRootString: true,
+		hostHomeDir: hostHome,
+		agentDir,
+		hostLaunchContextProvider: lazyProvider,
+	});
+	providerRoot = f.boardRoot;
+	recordCwdLaunch(f.boardRoot, nonGitDir);
+
+	// 1) hostAccess cert reads /v1/host/launch-context and /v1/host/dirs; scoped cert gets 403.
+	const ctxRes = await f.requestJson("laptop", "/v1/host/launch-context");
+	assert.equal(ctxRes.status, 200, JSON.stringify(ctxRes.body));
+	assert.equal(ctxRes.body.homeDir, realpathSync(hostHome));
+	assert.equal(ctxRes.body.defaultCwd, realpathSync(nonGitDir));
+	assert.equal(ctxRes.body.defaultModel, "deepseek/deepseek-flash");
+	assert.equal(ctxRes.body.defaultThinking, "max");
+	assert.equal(ctxRes.body.scopeSource, "scoped");
+	assert.equal(ctxRes.body.choices.length, 2);
+	assert.equal(JSON.stringify(ctxRes.body).includes("SECRET-WIRE-CHECK"), false);
+
+	const scopedCtx = await f.requestJson("laptop", `/v1/host/launch-context?cwd=${encodeURIComponent(scopedProj)}`);
+	assert.equal(scopedCtx.status, 200);
+	assert.equal(scopedCtx.body.defaultModel, "zai-coding-cn/glm-5.4");
+	assert.equal(scopedCtx.body.defaultThinking, "low");
+
+	assert.equal((await f.requestJson("laptop", `/v1/host/launch-context?cwd=${encodeURIComponent(outsideDir)}`)).status, 403);
+	assert.equal((await f.requestJson("scoped", "/v1/host/launch-context")).status, 403);
+
+	const dirsRes = await f.requestJson("laptop", `/v1/host/dirs?prefix=${encodeURIComponent("~/scratch")}`);
+	assert.equal(dirsRes.status, 200);
+	assert.deepEqual(dirsRes.body.suggestions, [realpathSync(nonGitDir)]);
+	assert.deepEqual((await f.requestJson("laptop", `/v1/host/dirs?prefix=${encodeURIComponent(outsideDir)}`)).body.suggestions, []);
+	assert.equal((await f.requestJson("scoped", "/v1/host/dirs?prefix=~")).status, 403);
+
+	// 2) Direct-cwd create (worktree: false) on a non-Git folder with model & thinkingLevel.
+	const createKey = crypto.randomUUID();
+	const genHeaders = { "Idempotency-Key": createKey, "Board-Worker-Generation": f.generation };
+	const directCreate = await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: genHeaders,
+		body: {
+			cwd: nonGitDir,
+			prompt: "inspect host scratch notes",
+			worktree: false,
+			model: "zai-coding-cn/glm-5.4",
+			thinkingLevel: "high",
+		},
+	});
+	assert.equal(directCreate.status, 202, JSON.stringify(directCreate.body));
+	const directSessionId = directCreate.body.sessionId;
+	assert.ok(directSessionId);
+	// Direct-cwd creates do NOT consume a checkout_reservations slot.
+	assert.equal(f.apiStore.getCheckoutReservation(directSessionId), null);
+
+	const meta = readMeta(f.boardRoot, directSessionId);
+	assert.equal(meta.cwd, realpathSync(nonGitDir));
+	assert.equal(meta.worktreeMode, "off");
+	assert.equal(meta.worktreePath, null);
+	assert.equal(meta.defaultModel, "zai-coding-cn/glm-5.4");
+	assert.equal(meta.defaultThinking, "high");
+	assert.equal(meta.origin?.kind, "remote");
+	assert.ok((readCwdStats(f.boardRoot).entries[realpathSync(nonGitDir)]?.count ?? 0) >= 2);
+
+	// Idempotent retry with omitted `worktree` matches `worktree: false`; changed model conflicts (409).
+	const retryRes = await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: genHeaders,
+		body: {
+			cwd: nonGitDir,
+			prompt: "inspect host scratch notes",
+			model: "zai-coding-cn/glm-5.4",
+			thinkingLevel: "high",
+		},
+	});
+	assert.equal(retryRes.status, 202);
+	assert.equal(retryRes.body.sessionId, directSessionId);
+
+	const conflictRes = await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: genHeaders,
+		body: {
+			cwd: nonGitDir,
+			prompt: "inspect host scratch notes",
+			model: "deepseek/deepseek-flash",
+			thinkingLevel: "high",
+		},
+	});
+	assert.equal(conflictRes.status, 409);
+	assert.equal(conflictRes.body.code, "request_conflict");
+
+	// Operation lookup succeeds for hostAccess cert and returns 404 for scoped cert.
+	const opRes = await f.requestJson("laptop", `/v1/operations/${createKey}`, {
+		headers: { "Board-Worker-Generation": f.generation },
+	});
+	assert.equal(opRes.status, 200);
+	assert.equal(opRes.body.sessionId, directSessionId);
+	assert.equal((await f.requestJson("scoped", `/v1/operations/${createKey}`, {
+		headers: { "Board-Worker-Generation": f.generation },
+	})).status, 404);
+
+	// Scoped cert and disallowed outside directory are both 403 on cwd create.
+	assert.equal((await f.requestJson("scoped", "/v1/sessions", {
+		method: "POST",
+		headers: { "Idempotency-Key": crypto.randomUUID(), "Board-Worker-Generation": f.generation },
+		body: { cwd: nonGitDir, prompt: "no access" },
+	})).status, 403);
+	assert.equal((await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: { "Idempotency-Key": crypto.randomUUID(), "Board-Worker-Generation": f.generation },
+		body: { cwd: outsideDir, prompt: "outside" },
+	})).status, 403);
+
+	// 3) Explicit worktree: true on a Git repo under allowedRoots provisions a worktree with model/thinking.
+	const wtCreate = await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: { "Idempotency-Key": crypto.randomUUID(), "Board-Worker-Generation": f.generation },
+		body: {
+			cwd: f.unregisteredRepo,
+			worktree: true,
+			prompt: "run inside isolated worktree",
+			model: "deepseek/deepseek-flash",
+			thinkingLevel: "medium",
+		},
+	});
+	assert.equal(wtCreate.status, 202, JSON.stringify(wtCreate.body));
+	const wtSessionId = wtCreate.body.sessionId;
+	assert.ok(f.apiStore.getCheckoutReservation(wtSessionId));
+	const wtMeta = readMeta(f.boardRoot, wtSessionId);
+	assert.equal(wtMeta.worktreeMode, "worktree");
+	assert.equal(wtMeta.repoCwd, realpathSync(f.unregisteredRepo));
+	assert.equal(wtMeta.defaultModel, "deepseek/deepseek-flash");
+	assert.equal(wtMeta.defaultThinking, "medium");
+
+	// worktree: true on a non-Git folder returns 400 invalid_repo_path.
+	const nonGitWt = await f.requestJson("laptop", "/v1/sessions", {
+		method: "POST",
+		headers: { "Idempotency-Key": crypto.randomUUID(), "Board-Worker-Generation": f.generation },
+		body: { cwd: nonGitDir, worktree: true, prompt: "not a repo" },
+	});
+	assert.equal(nonGitWt.status, 400);
+	assert.equal(nonGitWt.body.code, "invalid_repo_path");
+
+	// 4) isolated-worker strictly rejects host context, dir listing, and reservation-less create.
+	const isoStore = openRequestStore(join(f.dir, "iso-346.sqlite"), { mode: "isolated-worker" });
+	isoStore.setGeneration("iso-g1");
+	const isoReceipts = openReceiptStore(join(f.dir, "iso-346-receipts.sqlite"));
+	t.after(() => {
+		isoReceipts.close();
+		isoStore.close();
+	});
+	assert.throws(
+		() => isoStore.admitOperation({
+			generation: "iso-g1",
+			principalId: "p1",
+			requestId: crypto.randomUUID(),
+			kind: "create",
+			target: "repo-a",
+			payload: { prompt: "x", cwd: nonGitDir },
+			sessionId: crypto.randomUUID(),
+			runId: crypto.randomUUID(),
+			reservation: null,
+			now: Date.now(),
+		}),
+		(err) => err?.code === "invalid_reservation",
+	);
+	const isoAdapter = createExecutorAdapter({
+		root: f.boardRoot,
+		service: f.service,
+		receipts: isoReceipts,
+		registry: f.registry,
+		workerId: "iso-worker",
+		executorStore: isoStore,
+		generation: "iso-g1",
+		mode: "isolated-worker",
+	});
+	await assert.rejects(() => isoAdapter.hostLaunchContext(), (err) => err?.status === 403 && err?.code === "forbidden");
+	await assert.rejects(() => isoAdapter.listHostDirs({ prefix: "~" }), (err) => err?.status === 403 && err?.code === "forbidden");
+	await assert.rejects(() => isoAdapter.resolveAllowedDir(nonGitDir), (err) => err?.status === 403 && err?.code === "forbidden");
 });

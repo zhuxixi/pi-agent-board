@@ -88,7 +88,7 @@ test("A08: local startup imports neither SQLite nor worker-only modules", (t) =>
 		import ts from ${JSON.stringify(typescript)};
 		import { readFileSync } from "node:fs";
 		export async function resolve(specifier, context, next) {
-			if (specifier === "node:sqlite" || /\\/remote\\/(?:server\\/|(?:admission-service|attach-relay|authz|executor-adapter|executor-handoff|host-projection|hosted-control-server|http-api|receipt-store|request-store|worker-config|workspace-registry)\\.)|\\/runner\\/remote-(?:api|executor)\\./.test(specifier)) {
+			if (specifier === "node:sqlite" || /\\/remote\\/(?:server\\/|(?:admission-service|attach-relay|authz|executor-adapter|executor-handoff|host-launch-context|host-projection|hosted-control-server|http-api|receipt-store|request-store|worker-config|workspace-registry)\\.)|\\/runner\\/remote-(?:api|executor)\\./.test(specifier)) {
 				throw new Error("Local startup imported a worker dependency: " + specifier);
 			}
 			try { return await next(specifier, context); }
