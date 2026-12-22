@@ -4,6 +4,7 @@
  * Used by the extension, the runner, and tests. Pure node, no Pi imports.
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { atomicWriteJson, ensureDir, readJson } from "./atomic.mjs";
 import { sameHostOwner } from "./host-coordination.mjs";
 import { tryAcquireOwnedViewLock } from "./locks.mjs";
@@ -23,6 +24,73 @@ import { readSteering, summarizeSteering } from "./steering.mjs";
 /** @typedef {import("./types.mjs").LaunchPrefs} LaunchPrefs */
 
 const META_VERSION = 1;
+const MAX_SESSION_INDEX_ROOTS = 32;
+
+/**
+ * Per-root `resolvedSessionFile -> viewId` index keyed by `roster.json`
+ * fingerprint so unmanaged foreground events resolve to `null` in one
+ * `statSync` instead of loading every archived view (issue #354).
+ * @type {Map<string, { fingerprint: string|null, byPath: Map<string, string> }>}
+ */
+const sessionFileIndexCache = new Map();
+
+/** @param {string} file @returns {string|null} */
+function fileFingerprint(file) {
+	try {
+		const st = statSync(file);
+		return `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Invalidate the cached session-file index for `root` after local roster/meta
+ * writes or external mismatch detection (issue #354).
+ * @param {string} root
+ */
+export function invalidateSessionFileIndex(root) {
+	sessionFileIndexCache.delete(resolve(root));
+}
+
+/** Test hook: clear the in-memory session-file index across all roots. */
+export function clearSessionFileIndexForTests() {
+	sessionFileIndexCache.clear();
+}
+
+/**
+ * Resolve a Pi session JSONL path to its managed viewId (including archived
+ * views) without loading full view artifacts (issue #354).
+ * @param {string} root
+ * @param {string} sessionFile
+ * @returns {string|null}
+ */
+export function findViewIdBySessionFile(root, sessionFile) {
+	if (!sessionFile) return null;
+	const rootKey = resolve(root);
+	const fingerprint = fileFingerprint(P.rosterPath(root));
+	let entry = sessionFileIndexCache.get(rootKey);
+	if (!entry || entry.fingerprint !== fingerprint) {
+		/** @type {Map<string, string>} */
+		const byPath = new Map();
+		if (fingerprint !== null) {
+			const roster = readRoster(root);
+			for (const viewId of roster.views) {
+				const meta = readMeta(root, viewId);
+				if (!meta?.sessionFile) continue;
+				const key = resolve(meta.sessionFile);
+				if (!byPath.has(key)) byPath.set(key, viewId);
+			}
+		}
+		entry = { fingerprint, byPath };
+		if (sessionFileIndexCache.size >= MAX_SESSION_INDEX_ROOTS && !sessionFileIndexCache.has(rootKey)) {
+			const oldest = sessionFileIndexCache.keys().next().value;
+			if (oldest !== undefined) sessionFileIndexCache.delete(oldest);
+		}
+		sessionFileIndexCache.set(rootKey, entry);
+	}
+	return entry.byPath.get(resolve(sessionFile)) ?? null;
+}
 
 // ---- roster ---------------------------------------------------------------
 
@@ -34,6 +102,7 @@ export function readRoster(root) {
 /** @param {string} root @param {Roster} roster */
 export function writeRoster(root, roster) {
 	atomicWriteJson(P.rosterPath(root), roster);
+	invalidateSessionFileIndex(root);
 }
 
 /** @param {string} root @param {string} viewId */
@@ -90,6 +159,7 @@ export function readMeta(root, viewId) {
 export function writeMeta(root, meta) {
 	meta.updatedAt = Date.now();
 	atomicWriteJson(P.metaPath(root, meta.id), meta);
+	invalidateSessionFileIndex(root);
 }
 
 /** @param {string} root @param {string} viewId @returns {ViewState|null} */
@@ -386,9 +456,9 @@ function mtime(dir) {
  * @property {import("./types.mjs").CodeRefsSummary} [codeRefs]
  */
 
-/** @param {string} root @param {string} viewId @returns {Row|null} */
-export function loadRow(root, viewId) {
-	const meta = readMeta(root, viewId);
+/** @param {string} root @param {string} viewId @param {ViewMeta|null} [preloadedMeta] @returns {Row|null} */
+export function loadRow(root, viewId, preloadedMeta = null) {
+	const meta = preloadedMeta ?? readMeta(root, viewId);
 	if (!meta) return null;
 	const state = readState(root, viewId);
 	const summaries = readViewArtifactSummaries(root, viewId);
@@ -447,7 +517,7 @@ export function listRows(root, opts = {}) {
 		const meta = readMeta(root, viewId);
 		if (!meta) continue;
 		if (meta.archived && !opts.includeArchived) continue;
-		const row = loadRow(root, viewId);
+		const row = loadRow(root, viewId, meta);
 		if (!row) continue;
 		if (row.meta.archived && !opts.includeArchived) continue;
 		rows.push(row);

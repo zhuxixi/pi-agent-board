@@ -59,3 +59,43 @@ export function refreshFooterStatus(opts) {
 		return false;
 	}
 }
+
+/**
+ * Coalesce and rate-limit repeated `reconcile()` triggers from high-frequency
+ * foreground events while allowing explicit forced runs (e.g. `session_start`)
+ * to execute immediately (issue #354).
+ *
+ * Non-forced calls inside `minIntervalMs` or while an earlier call is still in
+ * flight return a resolved promise without starting another pass. A rejected
+ * run still releases the in-flight counter so subsequent calls recover cleanly.
+ * @param {() => Promise<unknown>|unknown} reconcileFn
+ * @param {{ minIntervalMs?: number, now?: () => number }} [opts]
+ * @returns {{ run: (force?: boolean) => Promise<unknown> }}
+ */
+export function createReconcileThrottle(reconcileFn, opts = {}) {
+	const minIntervalMs = Math.max(0, Number(opts.minIntervalMs ?? 2_000));
+	const now = opts.now ?? Date.now;
+	let lastStartedAt = -Infinity;
+	let inFlightCount = 0;
+
+	return {
+		run(force = false) {
+			const at = now();
+			if (!force && (inFlightCount > 0 || at - lastStartedAt < minIntervalMs)) {
+				return Promise.resolve(0);
+			}
+			lastStartedAt = at;
+			inFlightCount += 1;
+			let result;
+			try {
+				result = Promise.resolve(reconcileFn());
+			} catch (err) {
+				inFlightCount = Math.max(0, inFlightCount - 1);
+				return Promise.reject(err);
+			}
+			return result.finally(() => {
+				inFlightCount = Math.max(0, inFlightCount - 1);
+			});
+		},
+	};
+}

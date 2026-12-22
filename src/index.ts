@@ -11,7 +11,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolvePiInvocation } from "./core/invocation.mjs";
 import { defaultRoot, resolveControlEndpoint } from "./core/paths.mjs";
 import { listRows } from "./core/store.mjs";
-import { refreshFooterStatus } from "./core/footer-status.mjs";
+import { createExtensionServiceCache } from "./core/extension-service-cache.mjs";
+import { createReconcileThrottle, refreshFooterStatus } from "./core/footer-status.mjs";
 import { createService, envInt } from "./runtime/service.mjs";
 import { attachWarmHostSweeper } from "./core/warm-host-sweeper.mjs";
 import { openDashboard, registerAgentBoardCommand } from "./commands/agent-board.js";
@@ -67,7 +68,7 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 	// call because the sweeper sweeps synchronously on attach and the sweep
 	// closure references it (no TDZ).
 	const serviceForContext = () =>
-		createService({ root, runnerScript: RUNNER_SCRIPT, ptyRunnerScript: PTY_RUNNER_SCRIPT, titleRunnerScript: TITLE_RUNNER_SCRIPT, autoStateRunnerScript: AUTO_STATE_RUNNER_SCRIPT, piCommand, piArgsPrefix, defaultCwd: process.cwd() });
+		createService({ root, runnerScript: RUNNER_SCRIPT, ptyRunnerScript: PTY_RUNNER_SCRIPT, titleRunnerScript: TITLE_RUNNER_SCRIPT, autoStateRunnerScript: AUTO_STATE_RUNNER_SCRIPT, piCommand, piArgsPrefix, defaultCwd: process.cwd(), scheduleScreenLogGc: false });
 	let sweepService: ReturnType<typeof createService> | null = null;
 	attachWarmHostSweeper(pi, {
 		isHostedChild,
@@ -94,26 +95,30 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 	});
 
 	// Footer status: reconcile stale rows and surface how many need attention.
-	// Live model list for the stale-defaultModel launch guard (issue #90); the
-	// service calls it per validation, and undefined conservatively skips.
-	const availableModelsFor = (ctx: ExtensionContext) => () => {
-		try {
-			return ctx.modelRegistry.getAvailable();
-		} catch {
-			return undefined;
-		}
-	};
-	const serviceFor = (ctx: ExtensionContext) =>
-		createService({ root, runnerScript: RUNNER_SCRIPT, ptyRunnerScript: PTY_RUNNER_SCRIPT, titleRunnerScript: TITLE_RUNNER_SCRIPT, autoStateRunnerScript: AUTO_STATE_RUNNER_SCRIPT, piCommand, piArgsPrefix, defaultCwd: ctx.cwd, availableModels: availableModelsFor(ctx) });
+	// Reuse one service per cwd across extension events (issue #354) so high-
+	// frequency hooks do not re-schedule screen-log GC or wipe service caches;
+	// live model lists are still read per validation via the latest ctx ref.
+	const serviceCache = createExtensionServiceCache<ReturnType<typeof createService>>({
+		isHostedChild,
+		createService: ({ defaultCwd, availableModels, scheduleScreenLogGc }) =>
+			createService({ root, runnerScript: RUNNER_SCRIPT, ptyRunnerScript: PTY_RUNNER_SCRIPT, titleRunnerScript: TITLE_RUNNER_SCRIPT, autoStateRunnerScript: AUTO_STATE_RUNNER_SCRIPT, piCommand, piArgsPrefix, defaultCwd, availableModels, scheduleScreenLogGc }),
+	});
+	const serviceFor = (ctx: ExtensionContext) => serviceCache.get(ctx);
+	let latestStatusCtx: ExtensionContext | null = null;
+	const reconcileThrottle = createReconcileThrottle(() => {
+		if (!latestStatusCtx) return 0;
+		return serviceFor(latestStatusCtx).reconcile();
+	});
 
-	const updateStatus = (ctx: ExtensionContext) => {
+	const updateStatus = (ctx: ExtensionContext, opts?: { forceReconcile?: boolean }) => {
+		latestStatusCtx = ctx;
 		// Hosted children never show a dashboard footer and remote worker children
 		// keep authoritative state via agent_settled — short-circuit before
 		// instantiating a service, triggering reconcile(), or scanning listRows().
 		refreshFooterStatus({
 			isRemoteWorkerChild,
 			isHostedChild,
-			reconcile: () => serviceFor(ctx).reconcile(),
+			reconcile: () => reconcileThrottle.run(Boolean(opts?.forceReconcile)),
 			listRows: () => listRows(root),
 			theme: ctx.ui.theme,
 			setStatus: (key, text) => ctx.ui.setStatus(key, text),
@@ -214,9 +219,9 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 				/* the frame witness must never break a hosted session */
 			}
 		}
-		updateStatus(ctx);
+		updateStatus(ctx, { forceReconcile: true });
 		if (event.reason === "startup" && !isHostedChild && pi.getFlag("agent-board") === true && ctx.hasUI) {
-			const service = createService({ root, runnerScript: RUNNER_SCRIPT, ptyRunnerScript: PTY_RUNNER_SCRIPT, titleRunnerScript: TITLE_RUNNER_SCRIPT, autoStateRunnerScript: AUTO_STATE_RUNNER_SCRIPT, piCommand, piArgsPrefix, defaultCwd: ctx.cwd, availableModels: availableModelsFor(ctx) });
+			const service = serviceFor(ctx);
 			void service.reconcile().catch(() => {});
 			ctx.ui.setWorkingVisible(false);
 			ctx.ui.setHeader(() => ({ render: () => [], invalidate() {} }));
@@ -246,6 +251,8 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 			void remoteConfig.close();
 			hostedFrameWitness?.stop();
 			hostedRemoteControl?.close();
+			serviceCache.reset();
+			latestStatusCtx = null;
 		} catch {
 			/* best effort */
 		}

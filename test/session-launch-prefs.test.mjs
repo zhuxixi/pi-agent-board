@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveLaunchModelPrefs } from "../src/core/session-launch-prefs.mjs";
+import { applyLaunchModelPrefs, inspectSessionLaunchCapabilities, resolveLaunchModelPrefs } from "../src/core/session-launch-prefs.mjs";
 
 const line = (obj) => JSON.stringify(obj);
 const D = { model: "prov/default-a", thinkingLevel: "high" };
@@ -108,4 +108,20 @@ test("forked tree: abandoned branch model_change does not drop; active chain doe
 		line({ type: "message", id: "e3", parentId: "e2", message: { role: "assistant", content: "yo" } }),
 	].join("\n");
 	assert.equal(prefs(active).model, null, "active chain reaches an assistant message → restorable");
+});
+
+test("inspectSessionLaunchCapabilities + applyLaunchModelPrefs match resolveLaunchModelPrefs (issue #354)", () => {
+	const text = [
+		line({ type: "thinking_level_change", id: "e1", parentId: null, thinkingLevel: "low" }),
+		line({ type: "message", id: "e2", parentId: "e1", message: { role: "assistant", content: "ok" } }),
+	].join("\n");
+	const caps = inspectSessionLaunchCapabilities(text);
+	assert.deepEqual(caps, { modelRestorable: true, thinkingRestorable: true });
+	assert.deepEqual(applyLaunchModelPrefs(D, caps), resolveLaunchModelPrefs(D, text));
+	assert.deepEqual(applyLaunchModelPrefs({ model: null, thinkingLevel: "high" }, caps), {
+		model: null,
+		thinkingLevel: null,
+		droppedModel: false,
+		droppedThinking: true,
+	});
 });
