@@ -40,6 +40,8 @@ const STALE_HOST_MS = 10_000;
  * @property {boolean} worktree
  * @property {boolean} isRemote True when the row is projected from a remote worker backend.
  * @property {string|null} remoteHostLabel Short host tag for remote rows (explicit label or workerId).
+ * @property {string|null} remotePath Full host directory path for host-unified remote rows (null when unavailable/scoped).
+ * @property {string|null} remoteHomeDir Remote host home directory for `~` shortening (null when unavailable/scoped).
  * @property {boolean} remoteOrigin True when a local host-unified view was created remotely.
  * @property {boolean} unread
  * @property {boolean} reviewReady
@@ -145,6 +147,12 @@ export function rowView(row, now) {
 	const worktree = row.meta.worktreeMode === "worktree";
 	const isRemote = Boolean(row.meta.remote);
 	const remoteHostLabel = formatRemoteHostLabel(row.meta.remote);
+	const remotePath = isRemote && typeof row.meta.remote?.cwd === "string" && row.meta.remote.cwd.trim()
+		? row.meta.remote.cwd.trim()
+		: null;
+	const remoteHomeDir = isRemote && typeof row.meta.remote?.homeDir === "string" && row.meta.remote.homeDir.trim()
+		? row.meta.remote.homeDir.trim()
+		: null;
 	const folderPath = row.meta.repoCwd || row.meta.cwd;
 	const folderName = baseName(folderPath) + (worktree ? "⌥" : "");
 	const folderKey = isRemote
@@ -187,6 +195,8 @@ export function rowView(row, now) {
 		worktree,
 		isRemote,
 		remoteHostLabel,
+		remotePath,
+		remoteHomeDir,
 		remoteOrigin: row.meta.origin?.kind === "remote",
 		unread: lastAgentActivityAt !== null && (lastVisitedAt === null || lastAgentActivityAt > lastVisitedAt),
 		reviewReady: Boolean(row.state?.review?.ready),
@@ -255,7 +265,7 @@ export function groupRows(rows, now) {
  * a single folder renders as a flat list (no redundant folder header).
  * @param {Row[]} rows
  * @param {number} now
- * @returns {Array<{ state: SemanticState, label: string, rowCount: number, showFolders: boolean, folders: Array<{ key: string, name: string, path: string, isRemote: boolean, remoteHostLabel: string|null, rows: RowView[], createdAt: number, pinned: boolean }> }>}
+ * @returns {Array<{ state: SemanticState, label: string, rowCount: number, showFolders: boolean, folders: Array<{ key: string, name: string, path: string, isRemote: boolean, remoteHostLabel: string|null, remotePath: string|null, remoteHomeDir: string|null, rows: RowView[], createdAt: number, pinned: boolean }> }>}
  */
 export function groupRowsByFolder(rows, now) {
 	const views = rows.map((r) => rowView(r, now));
@@ -267,8 +277,24 @@ export function groupRowsByFolder(rows, now) {
 		for (const view of inState) {
 			const key = view.folderKey;
 			const existing = byFolder.get(key);
-			if (existing) existing.rows.push(view);
-			else byFolder.set(key, { key, name: view.folderName, path: view.folderPath, isRemote: view.isRemote, remoteHostLabel: view.remoteHostLabel, rows: [view], createdAt: view.createdAt, pinned: view.pinned });
+			if (existing) {
+				existing.rows.push(view);
+				if (!existing.remotePath && view.remotePath) existing.remotePath = view.remotePath;
+				if (!existing.remoteHomeDir && view.remoteHomeDir) existing.remoteHomeDir = view.remoteHomeDir;
+			} else {
+				byFolder.set(key, {
+					key,
+					name: view.folderName,
+					path: view.folderPath,
+					isRemote: view.isRemote,
+					remoteHostLabel: view.remoteHostLabel,
+					remotePath: view.remotePath,
+					remoteHomeDir: view.remoteHomeDir,
+					rows: [view],
+					createdAt: view.createdAt,
+					pinned: view.pinned,
+				});
+			}
 		}
 		const folders = [...byFolder.values()].map((folder) => {
 			folder.rows = sortRowViews(folder.rows);
@@ -450,6 +476,7 @@ export function filterRows(rows, query) {
 			row.state?.summary ?? "",
 			row.meta.repoCwd,
 			row.meta.cwd,
+			row.meta.remote?.cwd ?? "",
 			row.meta.remote?.hostLabel ?? "",
 			row.meta.remote?.workerId ?? "",
 			prText,

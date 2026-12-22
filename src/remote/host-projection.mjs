@@ -49,6 +49,19 @@ export function deriveRepoDisplayLabel(meta, workspaceId, registry = {}) {
 	return HOST_LOCAL_WORKSPACE_ID;
 }
 
+/**
+ * Derive the host's logical repository/directory cwd for `host-unified`
+ * `hostAccess` views (issue #349). Prefers `repoCwd` over `cwd` so worktree
+ * sessions report their repository path instead of internal `remote-worktrees/`
+ * paths, while non-repo and monorepo-subdirectory sessions keep their exact cwd.
+ */
+export function deriveHostCwd(meta) {
+	const raw = [meta?.repoCwd, meta?.repoRoot, meta?.cwd].find((value) => typeof value === "string" && value.length > 0);
+	if (!raw) return null;
+	const cleaned = sanitizeTerminalText(resolve(raw)).trim();
+	return cleaned || null;
+}
+
 /** Deterministic safe stop token for an interactive PTY turn with no runId. */
 export function syntheticPtyRunId(hostInstanceId) {
 	if (typeof hostInstanceId !== "string" || !SAFE_INSTANCE_RE.test(hostInstanceId)) return null;
@@ -59,7 +72,7 @@ export function syntheticPtyRunId(hostInstanceId) {
  * Project a native local Board row into the wire snapshot shape consumed by
  * `client-backend.mjs:toRow()` and SSE streams.
  */
-export function projectLocalRowToSnapshot(row, { workerId = null, workspaceId, generation = null, registry = {} } = {}) {
+export function projectLocalRowToSnapshot(row, { workerId = null, workspaceId, generation = null, registry = {}, hostHomeDir = null } = {}) {
 	const meta = row?.meta ?? {};
 	const state = row?.state ?? {};
 	const archived = meta.archived === true;
@@ -102,6 +115,10 @@ export function projectLocalRowToSnapshot(row, { workerId = null, workspaceId, g
 				: (Number.isFinite(meta.createdAt) ? meta.createdAt : null)));
 	const resolvedWorkspaceId = workspaceId ?? resolveSessionWorkspaceId(meta, registry);
 	const repoDisplayLabel = deriveRepoDisplayLabel(meta, resolvedWorkspaceId, registry);
+	const hostCwd = deriveHostCwd(meta);
+	const normalizedHomeDir = typeof hostHomeDir === "string" && hostHomeDir.trim()
+		? sanitizeTerminalText(resolve(hostHomeDir)).trim() || null
+		: null;
 	const origin = normalizeOrigin(meta.origin);
 
 	return {
@@ -122,6 +139,8 @@ export function projectLocalRowToSnapshot(row, { workerId = null, workspaceId, g
 		currentRunId,
 		worktreeMode: meta.worktreeMode === "worktree" ? "worktree" : "off",
 		repoDisplayLabel,
+		...(hostCwd ? { hostCwd } : {}),
+		...(normalizedHomeDir ? { hostHomeDir: normalizedHomeDir } : {}),
 		origin,
 		updatedAt,
 		...(archived ? { archive: { state: "archived" } } : {}),

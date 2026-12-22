@@ -210,10 +210,12 @@ export function createExecutorHandoff({ executor, generation, workerId = generat
 				result = await invoke();
 			}
 			if (method === "listSessions") {
-				result = result.map(({ sessionId, workspaceId, state, name, hostInstanceId, latestAssistantPreview, repoDisplayLabel, origin, worktreeMode, updatedAt, createdAt }) => ({
+				result = result.map(({ sessionId, workspaceId, state, name, hostInstanceId, latestAssistantPreview, repoDisplayLabel, hostCwd, hostHomeDir, origin, worktreeMode, updatedAt, createdAt }) => ({
 					sessionId, workspaceId, state, name, hostInstanceId,
 					...(latestAssistantPreview !== undefined && { latestAssistantPreview }),
 					...(repoDisplayLabel !== undefined && { repoDisplayLabel }),
+					...(isHostUnified && typeof hostCwd === "string" && hostCwd && { hostCwd }),
+					...(isHostUnified && typeof hostHomeDir === "string" && hostHomeDir && { hostHomeDir }),
 					...(origin !== undefined && { origin }),
 					...(worktreeMode !== undefined && { worktreeMode }),
 					...(typeof updatedAt === "number" && Number.isFinite(updatedAt) && { updatedAt }),

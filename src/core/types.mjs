@@ -95,7 +95,7 @@ export const GROUP_LABELS = {
  * @property {boolean} writeCapable      Whether this session may mutate files (default true).
  * @property {boolean} archived          Soft-deleted from the dashboard (data preserved).
  * @property {"agent-board"} source
- * @property {{workspaceId:string, workerId:string, hostLabel?:string}} [remote] Executor ownership for a reserved view.
+ * @property {{workspaceId:string, workerId:string, hostLabel?:string, cwd?:string, homeDir?:string}} [remote] Executor ownership for a reserved view.
  * @property {{kind:"local"|"remote", workerId?:string, workspaceId?:string, principalId?:string}} [origin] Non-blocking provenance for host-unified sessions.
  */
 

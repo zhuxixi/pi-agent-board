@@ -529,7 +529,12 @@ function toRow(entry, workerId, id, hostLabel = null) {
 	const toolActivity = snapshot.toolActivity ?? state.toolActivity ?? active?.toolActivity ?? snapshot.latestObservation?.toolName ?? toolEvent?.payload?.toolName ?? null;
 	const latestAssistantPreview = snapshot.latestAssistantPreview ?? catalog?.latestAssistantPreview;
 	const workspaceId = catalog?.workspaceId ?? snapshot.workspaceId;
-	const repoCwd = snapshot.repoDisplayLabel ?? catalog?.repoDisplayLabel ?? workspaceId ?? "";
+	const displayLabel = snapshot.repoDisplayLabel ?? catalog?.repoDisplayLabel ?? workspaceId ?? "";
+	const hostCwd = nonEmptyWireString(snapshot.hostCwd) ?? nonEmptyWireString(catalog?.hostCwd) ?? null;
+	const hostHomeDir = nonEmptyWireString(snapshot.hostHomeDir) ?? nonEmptyWireString(catalog?.hostHomeDir) ?? null;
+	const isUnregisteredHostDir = workspaceId === "host-local" && hostCwd !== null;
+	const repoCwd = isUnregisteredHostDir ? hostCwd : displayLabel;
+	const cwd = hostCwd ?? displayLabel;
 	const worktreeMode = (snapshot.worktreeMode ?? catalog?.worktreeMode) === "worktree" ? "worktree" : undefined;
 	const updatedAt = finiteTimestamp(snapshot.updatedAt)
 		?? finiteTimestamp(state.lastActivityAt)
@@ -543,8 +548,15 @@ function toRow(entry, workerId, id, hostLabel = null) {
 			id,
 			name: catalog?.name ?? snapshot.name ?? id,
 			archived,
-			remote: { workerId, workspaceId, ...(hostLabel ? { hostLabel } : {}) },
+			remote: {
+				workerId,
+				workspaceId,
+				...(hostLabel ? { hostLabel } : {}),
+				...(hostCwd ? { cwd: hostCwd } : {}),
+				...(hostHomeDir ? { homeDir: hostHomeDir } : {}),
+			},
 			sessionFile: "",
+			cwd,
 			repoCwd,
 			...(worktreeMode ? { worktreeMode } : {}),
 			...(updatedAt !== null ? { updatedAt } : {}),
@@ -569,6 +581,12 @@ function toRow(entry, workerId, id, hostLabel = null) {
 }
 function finiteTimestamp(value) {
 	return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nonEmptyWireString(value) {
+	if (typeof value !== "string") return null;
+	const cleaned = sanitizeTerminalText(value).trim();
+	return cleaned || null;
 }
 
 function readJson(path, fallback) { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return fallback; } }
