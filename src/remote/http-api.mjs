@@ -113,26 +113,33 @@ export function createRemoteApi({
 				return sendJson(res, 200, listWorkspaces(context));
 			case "list_workspace_sessions": {
 				authorize(context, { workspaceId: request.params.workspaceId });
-				const sessions = await (admission ?? executor).listSessions({ workspaceIds: [request.params.workspaceId] });
-				return sendJson(res, 200, { sessions: await mapBounded(sessions, MAX_PREVIEW_CONCURRENCY, sessionWithPreview) });
+				const includeHostPaths = hasHostPathAccess(context);
+				const sessions = await (admission ?? executor).listSessions({
+					workspaceIds: [request.params.workspaceId],
+					...(includeHostPaths ? { includeHostPaths: true } : {}),
+				});
+				return sendJson(res, 200, { sessions: await mapBounded(sessions, MAX_PREVIEW_CONCURRENCY, (session) => sessionWithPreview(session, { includeHostPaths })) });
 			}
 			case "host_launch_context":
 				return await hostLaunchContext(context, res);
 			case "host_dirs":
 				return await hostDirs(context, res);
 			case "list_sessions": {
+				const includeHostPaths = hasHostPathAccess(context);
 				const sessions = await authorizedSessions(context, request.query.includeArchived === "true");
-				return sendJson(res, 200, { sessions: await mapBounded(sessions, MAX_PREVIEW_CONCURRENCY, sessionWithPreview) });
+				return sendJson(res, 200, { sessions: await mapBounded(sessions, MAX_PREVIEW_CONCURRENCY, (session) => sessionWithPreview(session, { includeHostPaths })) });
 			}
 			case "create":
 				return await createSession(context, res);
 			case "get_session": {
 				const session = await findAuthorizedSession(context, true);
 				const current = await store.getSessionSnapshot(session.sessionId);
+				const includeHostPaths = hasHostPathAccess(context);
+				const pub = publicSession(session, { includeHostPaths });
 				return sendJson(res, 200, {
-					session: publicSession(session),
+					session: pub,
 					cursor: current?.cursor ?? null,
-					snapshot: current ? sanitizeForWire(current.snapshot) : sanitizeForWire(publicSession(session)),
+					snapshot: current ? sanitizeForWire(current.snapshot, { allowHostPaths: includeHostPaths }) : sanitizeForWire(pub, { allowHostPaths: includeHostPaths }),
 				});
 			}
 			case "transcript":
@@ -166,8 +173,12 @@ export function createRemoteApi({
 		}
 	}
 
+	function hasHostPathAccess(context) {
+		return mode === "host-unified" && authorizer.hasHostAccess?.(context.certificateFingerprint) === true;
+	}
+
 	function requireHostUnifiedAccess(context) {
-		if (mode !== "host-unified" || authorizer.hasHostAccess?.(context.certificateFingerprint) !== true) {
+		if (!hasHostPathAccess(context)) {
 			throw new ApiProblem(403, "forbidden", "forbidden");
 		}
 	}
@@ -379,10 +390,10 @@ export function createRemoteApi({
 		};
 	}
 
-	async function sessionWithPreview(session) {
-		if (Object.hasOwn(session, "latestAssistantPreview")) return publicSession(session);
+	async function sessionWithPreview(session, { includeHostPaths = false } = {}) {
+		if (Object.hasOwn(session, "latestAssistantPreview")) return publicSession(session, { includeHostPaths });
 		const snapshot = (await store.getSessionSnapshot(session.sessionId))?.snapshot;
-		return publicSession({ ...session, latestAssistantPreview: snapshot?.latestAssistantPreview });
+		return publicSession({ ...session, latestAssistantPreview: snapshot?.latestAssistantPreview }, { includeHostPaths });
 	}
 
 	async function authorizedSessions(context, includeArchived, workspaceIds = authorizer.workspaceIds(context.certificateFingerprint), sessionId) {
@@ -494,9 +505,10 @@ export function createRemoteApi({
 	async function freshSnapshot(stream, session) {
 		const current = await store.getSessionSnapshot(stream.sessionId);
 		if (stream.closed || stream.blocked) return;
-		const snapshot = current?.snapshot ?? publicSession(session);
+		const allowHostPaths = mode === "host-unified" && authorizer.hasHostAccess?.(stream.certificateFingerprint) === true;
+		const snapshot = current?.snapshot ?? publicSession(session, { includeHostPaths: allowHostPaths });
 		const cursor = current?.cursor ?? null;
-		writeStream(stream, sseFrame("snapshot", cursor, { sessionId: stream.sessionId, cursor, snapshot: sanitizeForWire(snapshot) }));
+		writeStream(stream, sseFrame("snapshot", cursor, { sessionId: stream.sessionId, cursor, snapshot: sanitizeForWire(snapshot, { allowHostPaths }) }));
 		if (!stream.closed) {
 			stream.cursor = cursor;
 			stream.baselineSent = true;
@@ -504,10 +516,11 @@ export function createRemoteApi({
 	}
 
 	function writeUpdate(stream, event) {
+		const allowHostPaths = mode === "host-unified" && authorizer.hasHostAccess?.(stream.certificateFingerprint) === true;
 		writeStream(stream, sseFrame("session_updated", event.cursor, {
 			sessionId: stream.sessionId,
 			cursor: event.cursor,
-			snapshot: sanitizeForWire(event.payload),
+			snapshot: sanitizeForWire(event.payload, { allowHostPaths }),
 		}));
 		if (stream.closed) return false;
 		// A false return from ServerResponse.write() still accepts the bytes. Move
@@ -639,7 +652,7 @@ function sanitizeHostLaunchContext(raw) {
 	};
 }
 
-function publicSession(session) {
+function publicSession(session, { includeHostPaths = false } = {}) {
 	return {
 		sessionId: session.sessionId,
 		workspaceId: session.workspaceId,
@@ -647,6 +660,8 @@ function publicSession(session) {
 		state: session.state,
 		...(typeof session.latestAssistantPreview === "string" && { latestAssistantPreview: sanitizeTerminalText(session.latestAssistantPreview) }),
 		...(typeof session.repoDisplayLabel === "string" && session.repoDisplayLabel && { repoDisplayLabel: sanitizeTerminalText(session.repoDisplayLabel) }),
+		...(includeHostPaths && typeof session.hostCwd === "string" && session.hostCwd && { hostCwd: sanitizeTerminalText(session.hostCwd) }),
+		...(includeHostPaths && typeof session.hostHomeDir === "string" && session.hostHomeDir && { hostHomeDir: sanitizeTerminalText(session.hostHomeDir) }),
 		...(session.origin !== undefined && { origin: sanitizeForWire(session.origin) }),
 		...(session.worktreeMode !== undefined && { worktreeMode: session.worktreeMode === "worktree" ? "worktree" : "off" }),
 		...(typeof session.updatedAt === "number" && Number.isFinite(session.updatedAt) && { updatedAt: session.updatedAt }),
@@ -670,15 +685,20 @@ function publicReceipt(receipt) {
 	};
 }
 
-function sanitizeForWire(value, depth = 0) {
+const ALWAYS_STRIPPED_WIRE_KEYS = new Set(["sessionFile", "worktreePath", "baseCheckout", "path", "paths"]);
+const HOST_PATH_WIRE_KEYS = new Set(["hostCwd", "hostHomeDir"]);
+
+function sanitizeForWire(value, options = {}, depth = 0) {
+	const allowHostPaths = options?.allowHostPaths === true;
 	if (typeof value === "string") return sanitizeTerminalText(value);
-	if (Array.isArray(value)) return depth >= 16 ? [] : value.slice(0, 1000).map((item) => sanitizeForWire(item, depth + 1));
+	if (Array.isArray(value)) return depth >= 16 ? [] : value.slice(0, 1000).map((item) => sanitizeForWire(item, options, depth + 1));
 	if (value && typeof value === "object") {
 		if (depth >= 16) return null;
 		const out = {};
 		for (const [key, item] of Object.entries(value)) {
-			if (["sessionFile", "worktreePath", "baseCheckout", "path", "paths"].includes(key)) continue;
-			out[key] = sanitizeForWire(item, depth + 1);
+			if (ALWAYS_STRIPPED_WIRE_KEYS.has(key)) continue;
+			if (!allowHostPaths && HOST_PATH_WIRE_KEYS.has(key)) continue;
+			out[key] = sanitizeForWire(item, options, depth + 1);
 		}
 		return out;
 	}

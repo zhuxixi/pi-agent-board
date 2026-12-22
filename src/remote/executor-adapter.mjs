@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, renameSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
@@ -49,6 +49,10 @@ export function createExecutorAdapter({
 }) {
 	root = resolve(root);
 	const isHostUnified = mode === "host-unified";
+	const normalizedHostHomeDir = (() => {
+		if (typeof hostHomeDir !== "string" || !hostHomeDir) return null;
+		try { return realpathSync(hostHomeDir); } catch { return resolve(hostHomeDir); }
+	})();
 	const launchContextProvider = hostLaunchContextProvider ?? (isHostUnified
 		? createHostLaunchContextProvider({ root, homeDir: hostHomeDir, agentDir, allowedRoots, piCommand, now })
 		: null);
@@ -731,7 +735,9 @@ export function createExecutorAdapter({
 			return executorStore.getSessionSnapshot(sessionId);
 		}
 		const workspaceId = resolveSessionWorkspaceId(row.meta, registry);
-		const snapshot = projectLocalRowToSnapshot(row, { workerId, workspaceId, generation, registry });
+		const snapshot = projectLocalRowToSnapshot(row, {
+			workerId, workspaceId, generation, registry, hostHomeDir: normalizedHostHomeDir,
+		});
 		const fingerprint = computeSnapshotFingerprint(snapshot);
 		const existing = executorStore.getSessionSnapshot(sessionId);
 		const previousFingerprint = cached?.fingerprint ?? (existing?.snapshot ? computeSnapshotFingerprint(existing.snapshot) : null);
@@ -747,13 +753,14 @@ export function createExecutorAdapter({
 		return executorStore.getSessionSnapshot(sessionId);
 	}
 
-	function listSessions({ includeArchived = false, workspaceIds, hostAccess = false, sessionId: targetSessionId } = {}) {
+	function listSessions({ includeArchived = false, workspaceIds, hostAccess = false, includeHostPaths = false, sessionId: targetSessionId } = {}) {
 		requireStores();
 		const views = readRoster(root).views;
 		const candidateIds = targetSessionId !== undefined
 			? (views.includes(targetSessionId) ? [targetSessionId] : [])
 			: views;
 		if (isHostUnified) {
+			const emitHostPaths = hostAccess === true || includeHostPaths === true;
 			const allowedWorkspaces = hostAccess === true || workspaceIds === undefined ? null : new Set(workspaceIds);
 			return candidateIds.flatMap((sessionId) => {
 				const meta = readMeta(root, sessionId);
@@ -774,6 +781,8 @@ export function createExecutorAdapter({
 					hostInstanceId: snapshot?.queue?.hostInstanceId ?? null,
 					latestAssistantPreview: snapshot?.latestAssistantPreview ?? null,
 					repoDisplayLabel: snapshot?.repoDisplayLabel,
+					...(emitHostPaths && snapshot?.hostCwd ? { hostCwd: snapshot.hostCwd } : {}),
+					...(emitHostPaths && snapshot?.hostHomeDir ? { hostHomeDir: snapshot.hostHomeDir } : {}),
 					origin: snapshot?.origin,
 					worktreeMode: snapshot?.worktreeMode,
 					updatedAt: snapshot?.updatedAt ?? (Number.isFinite(meta.updatedAt) ? meta.updatedAt : (Number.isFinite(meta.createdAt) ? meta.createdAt : null)),

@@ -49,6 +49,46 @@ const remoteColdRow = {
 	alive: false, hostAlive: false, hostActive: false, hostReady: false, host: null,
 	stale: false,
 };
+const remoteHostDirA = {
+	meta: {
+		id: "sess-jfox-a",
+		name: "jfox-task-a",
+		cwd: "/home/admin/workspace/a/jfox",
+		repoCwd: "/home/admin/workspace/a/jfox",
+		remote: {
+			workerId: "poolab-worker",
+			workspaceId: "host-local",
+			hostLabel: "poolab",
+			cwd: "/home/admin/workspace/a/jfox",
+			homeDir: "/home/admin",
+		},
+		sessionFile: "",
+		createdAt: 6,
+	},
+	state: { semanticState: "idle", summary: "jfox a" },
+	alive: false, hostAlive: false, hostActive: false, hostReady: false, host: null,
+	stale: false,
+};
+const remoteHostDirB = {
+	meta: {
+		id: "sess-jfox-b",
+		name: "jfox-task-b",
+		cwd: "/home/admin/workspace/b/jfox",
+		repoCwd: "/home/admin/workspace/b/jfox",
+		remote: {
+			workerId: "poolab-worker",
+			workspaceId: "host-local",
+			hostLabel: "poolab",
+			cwd: "/home/admin/workspace/b/jfox",
+			homeDir: "/home/admin",
+		},
+		sessionFile: "",
+		createdAt: 7,
+	},
+	state: { semanticState: "idle", summary: "jfox b" },
+	alive: false, hostAlive: false, hostActive: false, hostReady: false, host: null,
+	stale: false,
+};
 
 const service: any = {
 	rows: () => [localIdle, localDone, localRemoteOrigin],
@@ -72,7 +112,7 @@ let remoteLastError: { code: string; status: number | null; message: string } | 
 const remotePrewarmCalls: string[] = [];
 const remoteDispatchCalls: Array<{ text: string; opts: any }> = [];
 const remoteBackend: any = {
-	rows: () => [remoteRow, remoteColdRow],
+	rows: () => [remoteRow, remoteColdRow, remoteHostDirA, remoteHostDirB],
 	workspaces: async () => {
 		if (workspacesDelayMs > 0) await sleep(workspacesDelayMs);
 		return workspacesResponse;
@@ -99,11 +139,15 @@ try {
 	const dashboard: any = new DashboardComponent(tui, theme, {} as never, () => {}, {
 		service, remoteBackend, root, defaultCwd: root, availableModels: [], currentModel: null, currentThinkingLevel: "off",
 	});
-	// 0. Render list lines and verify host-side remote-origin badge (↗), remote client badge (⇄), and remote folder [7700K] tag.
+	// 0. Render list lines and verify host-side remote-origin badge (↗), remote client badge (⇄), remote folder [7700K] tag, and #349 home-shortened remote cwd headers + peek path.
 	const renderedList = dashboard.render(120).join("\n");
 	const remoteOriginRowLine = renderedList.split("\n").find((line: string) => line.includes("from-laptop")) ?? "";
 	const remoteRowLine = renderedList.split("\n").find((line: string) => line.includes("remote-cold")) ?? "";
 	const remoteFolderHeaderLine = renderedList.split("\n").find((line: string) => line.includes("▾ ws") && line.includes("[7700K]")) ?? "";
+	const remoteJfoxAHeaderLine = renderedList.split("\n").find((line: string) => line.includes("▾ jfox") && line.includes("~/workspace/a/jfox")) ?? "";
+	const remoteJfoxBHeaderLine = renderedList.split("\n").find((line: string) => line.includes("▾ jfox") && line.includes("~/workspace/b/jfox")) ?? "";
+	dashboard.selectedId = "remote:poolab-worker:sess-jfox-a";
+	const remoteJfoxAPeek = dashboard.renderPeek(120).join("\n");
 
 	// 0b. Hovering on a cold idle remote row triggers remoteBackend.prewarmHost cleanly once; busy/stale remote rows do not.
 	dashboard.selectedId = "remote:worker-a:sess-cold";
@@ -305,6 +349,9 @@ try {
 		remoteOriginRowLine,
 		remoteRowLine,
 		remoteFolderHeaderLine,
+		remoteJfoxAHeaderLine,
+		remoteJfoxBHeaderLine,
+		remoteJfoxAPeek,
 		remotePrewarmCallsAfterHover,
 		remoteAttachLoadingFrame,
 		mixedDoneConfirmPrompt,

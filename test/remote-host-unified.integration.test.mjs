@@ -13,7 +13,7 @@ import WebSocket from "ws";
 import { encodeCommand } from "../src/core/control-protocol.mjs";
 import { enqueueFollowUp, readFollowUpQueue } from "../src/core/follow-up-queue.mjs";
 import { captureStartToken } from "../src/core/pid.mjs";
-import { rowView } from "../src/core/rows.mjs";
+import { filterRows, groupRowsByFolder, rowView } from "../src/core/rows.mjs";
 import { createView, readHost, readMeta, readRoster, writeMeta, writeState } from "../src/core/store.mjs";
 import { recordCwdLaunch, readCwdStats } from "../src/core/cwd-stats.mjs";
 import { createHostLaunchContextProvider } from "../src/remote/host-launch-context.mjs";
@@ -394,15 +394,30 @@ test("A3/A10: host-unified exposes all host-local sessions over executor.sock wi
 	const listHost = await f.requestJson("laptop", "/v1/sessions");
 	assert.equal(listHost.status, 200);
 	assert.equal(listHost.body.sessions.length, 2);
-	assert.equal(JSON.stringify(listHost.body).includes(f.unregisteredRepo), false);
+	// hostAccess certificate receives logical hostCwd/hostHomeDir (issue #349), while internal sessionFile/worktreePath stay stripped.
+	assert.equal(JSON.stringify(listHost.body).includes("remote-worktrees"), false);
+	assert.equal(JSON.stringify(listHost.body).includes(metaA.sessionFile), false);
 	const unregEntry = listHost.body.sessions.find((item) => item.sessionId === metaB.id);
 	assert.equal(unregEntry.workspaceId, HOST_LOCAL_WORKSPACE_ID);
 	assert.equal(unregEntry.repoDisplayLabel, "my-unregistered-app");
+	assert.equal(unregEntry.hostCwd, f.unregisteredRepo);
+	assert.equal(unregEntry.hostHomeDir, realpathSync(f.hostHomeDir));
 
-	// Scoped certificate sees only registered repo-a and is denied host-local on every route.
+	// Scoped certificate sees only registered repo-a, never receives hostCwd/hostHomeDir/baseCheckout, and is denied host-local on every route.
 	const listScoped = await f.requestJson("scoped", "/v1/sessions");
 	assert.equal(listScoped.status, 200);
 	assert.deepEqual(listScoped.body.sessions.map((item) => item.sessionId), [metaA.id]);
+	assert.equal(JSON.stringify(listScoped.body).includes(f.repoA), false);
+	assert.equal(listScoped.body.sessions[0].hostCwd, undefined);
+	assert.equal(listScoped.body.sessions[0].hostHomeDir, undefined);
+	const scopedWsList = await f.requestJson("scoped", "/v1/workspaces/repo-a/sessions");
+	assert.equal(scopedWsList.status, 200);
+	assert.equal(scopedWsList.body.sessions[0].hostCwd, undefined);
+	const scopedGetA = await f.requestJson("scoped", `/v1/sessions/${metaA.id}`);
+	assert.equal(scopedGetA.status, 200);
+	assert.equal(scopedGetA.body.session.hostCwd, undefined);
+	assert.equal(scopedGetA.body.snapshot.hostCwd, undefined);
+	assert.equal(scopedGetA.body.snapshot.hostHomeDir, undefined);
 	assert.equal((await f.requestJson("scoped", `/v1/sessions/${metaB.id}`)).status, 403);
 	assert.equal((await f.requestJson("scoped", `/v1/sessions/${metaB.id}/transcript`)).status, 403);
 
@@ -429,11 +444,14 @@ test("A3/A10: host-unified exposes all host-local sessions over executor.sock wi
 	const rowA = rows.find((row) => row.meta.id === metaA.id);
 	const rowB = rows.find((row) => row.meta.id === metaB.id);
 	assert.equal(rowA.meta.repoCwd, "Repo A");
+	assert.equal(rowA.meta.remote.cwd, f.repoA);
 	assert.equal(rowA.meta.worktreeMode, "worktree");
 	assert.equal(rowA.alive, true);
 	assert.equal(rowA.state.semanticState, "working");
 	assert.equal(rowA.state.currentRunId, "run_json_1");
-	assert.equal(rowB.meta.repoCwd, "my-unregistered-app");
+	assert.equal(rowB.meta.repoCwd, f.unregisteredRepo);
+	assert.equal(rowB.meta.remote.cwd, f.unregisteredRepo);
+	assert.equal(rowB.meta.remote.homeDir, realpathSync(f.hostHomeDir));
 	assert.equal(rowB.state.semanticState, "idle");
 	assert.equal(Number.isFinite(rowA.state.lastActivityAt), true);
 	assert.equal(Number.isFinite(rowB.state.lastActivityAt), true);
@@ -1652,4 +1670,128 @@ test("Issue #346 PR 1: host-unified /v1/host/launch-context, /v1/host/dirs, and 
 	await assert.rejects(() => isoAdapter.hostLaunchContext(), (err) => err?.status === 403 && err?.code === "forbidden");
 	await assert.rejects(() => isoAdapter.listHostDirs({ prefix: "~" }), (err) => err?.status === 403 && err?.code === "forbidden");
 	await assert.rejects(() => isoAdapter.resolveAllowedDir(nonGitDir), (err) => err?.status === 403 && err?.code === "forbidden");
+});
+
+test("Issue #349: same-basename host-unified remote cwds stay in separate groups, never collapse with local rows, and stay hidden from scoped SSE/API", async (t) => {
+	const f = await createHostUnifiedFixture(t);
+	const dirA = join(f.hostHomeDir, "workspace", "a", "jfox");
+	const dirB = join(f.hostHomeDir, "workspace", "b", "jfox");
+	mkdirSync(dirA, { recursive: true });
+	mkdirSync(dirB, { recursive: true });
+	const realA = realpathSync(dirA);
+	const realB = realpathSync(dirB);
+	const realHome = realpathSync(f.hostHomeDir);
+
+	const metaReg = createView(f.boardRoot, {
+		id: "view_reg_349",
+		name: "Registered Task",
+		cwd: f.repoA,
+		repoCwd: f.repoA,
+		repoRoot: f.repoA,
+	});
+	const metaA = createView(f.boardRoot, {
+		id: "view_jfox_a",
+		name: "JFox A",
+		cwd: realA,
+		repoCwd: realA,
+		repoRoot: realA,
+	});
+	const metaB = createView(f.boardRoot, {
+		id: "view_jfox_b",
+		name: "JFox B",
+		cwd: realB,
+		repoCwd: realB,
+		repoRoot: realB,
+	});
+	for (const meta of [metaReg, metaA, metaB]) {
+		writeState(f.boardRoot, {
+			version: 1,
+			viewId: meta.id,
+			currentRunId: null,
+			semanticState: "idle",
+			processState: "exited",
+			summary: `Ready in ${meta.name}`,
+			lastActivityAt: 10_000,
+			updatedAt: 10_000,
+			needsInput: false,
+			hasError: false,
+			latestAssistantPreview: `Answer ${meta.name}`,
+			latestTool: null,
+			question: null,
+			pendingQuestions: [],
+			error: null,
+			lastVisitedAt: null,
+		});
+	}
+
+	// Scoped cert SSE snapshot for registered workspace must NOT contain hostCwd or hostHomeDir.
+	const scopedSse = await new Promise((resolve, reject) => {
+		const req = https.get(new URL(`/v1/sessions/${metaReg.id}/events`, f.baseUrl), f.clientTls("scoped"), (res) => {
+			let data = "";
+			res.setEncoding("utf8");
+			res.on("data", (chunk) => {
+				data += chunk;
+				if (data.includes("\n\n")) {
+					req.destroy();
+					resolve({ status: res.statusCode, text: data });
+				}
+			});
+		});
+		req.on("error", reject);
+	});
+	assert.equal(scopedSse.status, 200);
+	assert.equal(scopedSse.text.includes("hostCwd"), false);
+	assert.equal(scopedSse.text.includes("hostHomeDir"), false);
+	assert.equal(scopedSse.text.includes(f.repoA), false);
+
+	// hostAccess client gets both same-basename dirs as distinct folder groups, and never collapses with a local row at the identical path.
+	const backend = createRemoteBackend({
+		baseUrl: f.baseUrl,
+		certificate: f.certs.clients.laptop,
+		ca: f.certs.tls.ca,
+		cacheDir: join(f.dir, "laptop-349-cache"),
+		workerIdFallback: f.workerId,
+		remoteLabel: "poolab",
+	});
+	t.after(() => backend.close());
+	await backend.refresh();
+
+	const remoteRows = await waitFor(() => {
+		const current = backend.rows();
+		const a = current.find((r) => r.meta.id === metaA.id);
+		const b = current.find((r) => r.meta.id === metaB.id);
+		const reg = current.find((r) => r.meta.id === metaReg.id);
+		return a && b && reg && !a.stale && !b.stale && !reg.stale ? current : null;
+	}, "Issue #349 remote rows hydrated");
+
+	const localSamePath = {
+		meta: { id: "local_jfox_a", name: "Local JFox A", cwd: realA, repoCwd: realA, sessionFile: "", createdAt: 1 },
+		state: { semanticState: "idle", summary: "Local idle", lastActivityAt: 10_000 },
+		alive: false,
+		hostAlive: false,
+		hostActive: false,
+		hostReady: false,
+		host: null,
+	};
+	const grouped = groupRowsByFolder([localSamePath, ...remoteRows], Date.now());
+	assert.equal(grouped.length, 1);
+	const folders = grouped[0].folders;
+	assert.equal(folders.length, 4, "local A, remote A, remote B, and registered Repo A must stay in 4 distinct folder groups");
+
+	const localFolder = folders.find((folder) => !folder.isRemote);
+	const remoteFolderA = folders.find((folder) => folder.isRemote && folder.remotePath === realA);
+	const remoteFolderB = folders.find((folder) => folder.isRemote && folder.remotePath === realB);
+	const remoteFolderReg = folders.find((folder) => folder.isRemote && folder.name === "Repo A");
+	assert.ok(localFolder && remoteFolderA && remoteFolderB && remoteFolderReg);
+	assert.notEqual(localFolder.key, remoteFolderA.key);
+	assert.notEqual(remoteFolderA.key, remoteFolderB.key);
+	assert.equal(remoteFolderA.name, "jfox");
+	assert.equal(remoteFolderB.name, "jfox");
+	assert.equal(remoteFolderA.remoteHomeDir, realHome);
+	assert.equal(remoteFolderB.remoteHomeDir, realHome);
+	assert.equal(remoteFolderReg.remotePath, f.repoA);
+
+	// Free-text filter matches remote parent path segments cleanly.
+	const filteredB = filterRows([localSamePath, ...remoteRows], "workspace/b");
+	assert.deepEqual(filteredB.map((r) => r.meta.id), [metaB.id]);
 });

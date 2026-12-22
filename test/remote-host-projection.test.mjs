@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { SEMANTIC_STATES } from "../src/core/types.mjs";
 import {
 	computeSnapshotFingerprint,
+	deriveHostCwd,
 	deriveRepoDisplayLabel,
 	HOST_LOCAL_WORKSPACE_ID,
 	projectLocalRowToSnapshot,
@@ -72,6 +73,37 @@ test("deriveRepoDisplayLabel never leaks full host paths and sanitizes control s
 	assert.equal(deriveRepoDisplayLabel({ repoRoot: "/home/dev/git/pi-agent-board" }, "board-repo", REGISTRY), "Agent Board");
 	assert.equal(deriveRepoDisplayLabel({ repoRoot: "/home/elling/secret/my-\x1b[31mrepo" }, HOST_LOCAL_WORKSPACE_ID, REGISTRY), "my-repo");
 	assert.equal(deriveRepoDisplayLabel({}, HOST_LOCAL_WORKSPACE_ID, REGISTRY), HOST_LOCAL_WORKSPACE_ID);
+});
+
+test("Issue #349: deriveHostCwd prefers repoCwd over internal worktree cwd and projectLocalRowToSnapshot carries hostCwd/hostHomeDir", () => {
+	assert.equal(
+		deriveHostCwd({
+			cwd: "/tmp/board/remote-worktrees/repo_1/view-1",
+			repoCwd: "/home/admin/workspace/git-repo/jfox",
+			repoRoot: "/home/admin/workspace/git-repo/jfox",
+		}),
+		"/home/admin/workspace/git-repo/jfox",
+	);
+	// Monorepo subdirectory keeps its exact repoCwd instead of collapsing to repoRoot.
+	assert.equal(
+		deriveHostCwd({
+			cwd: "/home/admin/workspace/mono/packages/web",
+			repoCwd: "/home/admin/workspace/mono/packages/web",
+			repoRoot: "/home/admin/workspace/mono",
+		}),
+		"/home/admin/workspace/mono/packages/web",
+	);
+	assert.equal(deriveHostCwd({ repoCwd: "/home/admin/my-\x1b[31mproj" }), "/home/admin/my-proj");
+	assert.equal(deriveHostCwd({}), null);
+
+	const snap = projectLocalRowToSnapshot(makeRow(), {
+		workerId: "poolab",
+		registry: REGISTRY,
+		hostHomeDir: "/home/dev",
+	});
+	assert.equal(snap.repoDisplayLabel, "other-project");
+	assert.equal(snap.hostCwd, "/home/dev/git/other-project");
+	assert.equal(snap.hostHomeDir, "/home/dev");
 });
 
 test("projectLocalRowToSnapshot preserves all 8 SemanticStates, holding+queue, json-runner liveness, and cold sessions", () => {

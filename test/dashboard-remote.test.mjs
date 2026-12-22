@@ -366,6 +366,9 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.ok(result.remoteOriginRowLine.includes("⌥") && result.remoteOriginRowLine.includes("↗"), `expected both ⌥ and ↗ on remote-origin worktree row, got: ${result.remoteOriginRowLine}`);
 	assert.ok(result.remoteRowLine.includes("⇄") && !result.remoteRowLine.includes("↗"), `expected remote client badge ⇄ without ↗, got: ${result.remoteRowLine}`);
 	assert.ok(result.remoteFolderHeaderLine.includes("▾ ws") && result.remoteFolderHeaderLine.includes("[7700K]"), `expected remote folder header with [7700K], got: ${result.remoteFolderHeaderLine}`);
+	assert.ok(result.remoteJfoxAHeaderLine.includes("▾ jfox") && result.remoteJfoxAHeaderLine.includes("[poolab]") && result.remoteJfoxAHeaderLine.includes("~/workspace/a/jfox"), `expected [poolab] ~/workspace/a/jfox header, got: ${result.remoteJfoxAHeaderLine}`);
+	assert.ok(result.remoteJfoxBHeaderLine.includes("▾ jfox") && result.remoteJfoxBHeaderLine.includes("[poolab]") && result.remoteJfoxBHeaderLine.includes("~/workspace/b/jfox"), `expected [poolab] ~/workspace/b/jfox header, got: ${result.remoteJfoxBHeaderLine}`);
+	assert.match(result.remoteJfoxAPeek, /\[poolab\] \/home\/admin\/workspace\/a\/jfox/);
 	assert.deepEqual(result.remotePrewarmCallsAfterHover, ["sess-cold"], "hover prewarm calls remoteBackend.prewarmHost once for cold idle row and skips busy rows");
 	assert.match(result.remoteAttachLoadingFrame, /\[7700K\] remote-cold/, "remote attach header carries host label");
 	assert.match(result.remoteAttachLoadingFrame, /Waking remote host \(7700K\)…/, "remote attach loading screen shows Waking remote host banner");

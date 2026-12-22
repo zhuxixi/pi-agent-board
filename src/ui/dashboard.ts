@@ -2217,7 +2217,12 @@ export class DashboardComponent implements Component {
 		if (folder.isRemote) {
 			const hostTag = `[${folder.remoteHostLabel ?? "remote"}]`;
 			const tag = budget >= 4 ? ` ${t.fg(selectedInside ? "accent" : "dim", truncate(hostTag, budget))}` : "";
-			return clip(` ${rail} ${name}${countText}${tag}`, width);
+			const pathBudget = budget - visibleWidth(tag);
+			const rawRemotePath = folder.remotePath ?? (isAbsoluteLike(folder.path) ? folder.path : "");
+			const remotePathText = rawRemotePath && pathBudget > 14
+				? ` ${t.fg("dim", truncate(formatDisplayPath(rawRemotePath, folder.remoteHomeDir), pathBudget - 1))}`
+				: "";
+			return clip(` ${rail} ${name}${countText}${tag}${remotePathText}`, width);
 		}
 		const path = budget > 14 ? ` ${t.fg("dim", truncate(displayPath(folder.path), budget))}` : "";
 		return clip(` ${rail} ${name}${countText}${path}`, width);
@@ -2261,7 +2266,11 @@ export class DashboardComponent implements Component {
 		const out: string[] = [];
 		out.push(`${stageFg(st, stateGlyph(st, row.alive, row.hostAlive))} ${t.fg("accent", t.bold(row.meta.name))} ${t.fg("muted", `[${st}${row.alive ? " · alive" : ""}${row.hostAlive ? " · hosted" : ""}]`)}`);
 		const remoteHost = formatRemoteHostLabel(row.meta.remote);
-		out.push(t.fg("dim", `  ${remoteHost ? `[${remoteHost}] ` : ""}${row.meta.repoCwd}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
+		const remoteCwd = row.meta.remote?.cwd;
+		const peekPlace = remoteHost && remoteCwd && remoteCwd !== row.meta.repoCwd
+			? `${row.meta.repoCwd} · ${remoteCwd}`
+			: row.meta.repoCwd;
+		out.push(t.fg("dim", `  ${remoteHost ? `[${remoteHost}] ` : ""}${peekPlace}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
 		out.push("");
 		out.push(t.fg("muted", "Summary"));
 		out.push(clip(`  ${normalizeGenericStatusText(st, row.state?.summary)}`, width));
@@ -2346,7 +2355,11 @@ export class DashboardComponent implements Component {
 		const session = row.meta.remote ? remoteTranscript?.view : loadSessionView(row.meta.sessionFile);
 		out.push(`${stageFg(st, stateGlyph(st, row.alive, row.hostAlive))} ${t.fg("accent", t.bold(row.meta.name))} ${t.fg("muted", `[${archived ? "archived session" : "session view"}${row.alive ? " · live" : ""}${row.hostAlive ? " · hosted" : ""}]`)}`);
 		const remoteHost = formatRemoteHostLabel(row.meta.remote);
-		out.push(t.fg("dim", `  ${remoteHost ? `[${remoteHost}] ` : ""}${row.meta.repoCwd}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
+		const remoteCwd = row.meta.remote?.cwd;
+		const peekPlace = remoteHost && remoteCwd && remoteCwd !== row.meta.repoCwd
+			? `${row.meta.repoCwd} · ${remoteCwd}`
+			: row.meta.repoCwd;
+		out.push(t.fg("dim", `  ${remoteHost ? `[${remoteHost}] ` : ""}${peekPlace}${row.meta.worktreeMode === "worktree" ? "  (worktree)" : ""}`));
 		if (session?.header?.cwd && session.header.cwd !== row.meta.repoCwd) {
 			out.push(t.fg("dim", `  session cwd: ${session.header.cwd}`));
 		}
