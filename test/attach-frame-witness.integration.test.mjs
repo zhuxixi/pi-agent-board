@@ -1327,3 +1327,54 @@ for (const legacy of [false, true]) {
 		await waitFor(() => readHost(root, viewId)?.frameWitness?.enabled === false, 5000, capture);
 	});
 }
+
+for (const legacy of [false, true]) {
+	test(`issue #324 (${legacy ? "legacy main" : "owned main"}): reporter drop logs diagnostic and reconnect re-enables + broadcasts status`, async (t) => {
+		const { root, viewId, socketPath, socket, subscriberMessages } = await startHost(t, { legacy });
+		const capture = () => formatPostmortem(capturePostmortem(root, viewId, null));
+		send(socket, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
+		const firstSummary = await waitFor(() => {
+			const fw = readHost(root, viewId)?.frameWitness;
+			return fw?.enabled === true ? fw : null;
+		}, 10000, capture);
+
+		// Drop the reporter socket: runner persists enabled:false, broadcasts loss, and records a diagnostic.
+		socket.destroy();
+		await waitFor(() => subscriberMessages.some((msg) => msg.type === "status" && msg.status?.frameWitness?.enabled === false), 10000, capture);
+		await waitFor(() => readHost(root, viewId)?.frameWitness?.enabled === false, 5000, capture);
+		const diagPath = P.diagnosticsPath(root, viewId);
+		const lostEvent = await waitFor(() => {
+			if (!existsSync(diagPath)) return null;
+			const events = readFileSync(diagPath, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line));
+			return events.find((e) => e.code === "frame_witness_reporter_lost") ?? null;
+		}, 5000, capture);
+		assert.equal(lostEvent.source, "runner");
+		assert.equal(lostEvent.level, "warn");
+		assert.ok(lostEvent.details?.reason === "reporter-close" || lostEvent.details?.reason === "reporter-error");
+
+		// Reconnect a fresh reporter socket: host.json and live subscribers recover enabled:true.
+		const beforeCount = subscriberMessages.length;
+		const reconnected = openSocket(socketPath);
+		t.after(() => reconnected.destroy());
+		await once(reconnected, "connect");
+		const reconnectedMessages = listen(reconnected);
+		send(reconnected, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
+		const reEnable = await waitFor(() => reconnectedMessages.find((msg) => msg.type === "frame_witness_enable"), 10000, capture);
+		assert.equal(reEnable.protocol, 1);
+		const restoredSummary = await waitFor(() => {
+			const fw = readHost(root, viewId)?.frameWitness;
+			return fw?.enabled === true && fw?.tokenFingerprint !== firstSummary.tokenFingerprint ? fw : null;
+		}, 10000, capture);
+		assert.equal(restoredSummary.enabled, true);
+		const restoredStatus = await waitFor(
+			() => subscriberMessages.slice(beforeCount).find((msg) => msg.type === "status" && msg.status?.frameWitness?.enabled === true),
+			10000,
+			capture,
+		);
+		assert.equal(restoredStatus.status.frameWitness.enabled, true);
+	});
+}
