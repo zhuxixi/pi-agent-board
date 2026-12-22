@@ -1377,4 +1377,39 @@ for (const legacy of [false, true]) {
 		);
 		assert.equal(restoredStatus.status.frameWitness.enabled, true);
 	});
+
+	test(`issue #324 (${legacy ? "legacy main" : "owned main"}): routine teardown (frame_witness_bye / host terminate) does not emit warn frame_witness_reporter_lost`, async (t) => {
+		const { root, viewId, socketPath, socket, subscriberMessages } = await startHost(t, { legacy });
+		const capture = () => formatPostmortem(capturePostmortem(root, viewId, null));
+		send(socket, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
+		await waitFor(() => readHost(root, viewId)?.frameWitness?.enabled === true, 10000, capture);
+
+		// 1. Intentional graceful disconnect (session_shutdown / epoch rollover): frame_witness_bye + clean close.
+		send(socket, { type: "frame_witness_bye", reason: "session-shutdown" });
+		socket.end();
+		await waitFor(() => readHost(root, viewId)?.frameWitness?.enabled === false, 5000, capture);
+
+		// 2. Reconnect, then terminate the host normally: shutdownStarted / childExited suppresses warn too.
+		const reconnected = openSocket(socketPath);
+		t.after(() => reconnected.destroy());
+		await once(reconnected, "connect");
+		send(reconnected, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
+		await waitFor(() => readHost(root, viewId)?.frameWitness?.enabled === true, 10000, capture);
+		const ctl = openSocket(socketPath);
+		t.after(() => ctl.destroy());
+		await once(ctl, "connect");
+		send(ctl, { type: "terminate" });
+		await waitFor(() => {
+			const st = readHost(root, viewId)?.state;
+			return st === "exited" || st === "failed";
+		}, 10000, capture);
+
+		const diagPath = P.diagnosticsPath(root, viewId);
+		const events = existsSync(diagPath)
+			? readFileSync(diagPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+			: [];
+		const warnLost = events.filter((e) => e.code === "frame_witness_reporter_lost" && e.level === "warn");
+		assert.deepEqual(warnLost, [], "routine teardown must not emit warn-level frame_witness_reporter_lost");
+		void subscriberMessages;
+	});
 }

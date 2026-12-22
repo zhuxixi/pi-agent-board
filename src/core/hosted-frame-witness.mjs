@@ -120,7 +120,7 @@ export function createHostedFrameWitnessSupervisor({
 	/** @type {{ socket: any, reporter: any, installed: boolean, buffer: string, disposed: boolean } | null} */
 	let active = null;
 
-	function teardownActive(reason) {
+	function teardownActive(reason, { graceful = false } = {}) {
 		const cur = active;
 		if (cur === null) return;
 		active = null;
@@ -132,8 +132,26 @@ export function createHostedFrameWitnessSupervisor({
 		}
 		try {
 			cur.socket?.removeAllListeners?.();
+			cur.socket?.on?.("error", () => {});
 		} catch {
 			/* already torn down */
+		}
+		if (graceful && cur.connected) {
+			const bye = `${JSON.stringify({ type: "frame_witness_bye", reason })}\n`;
+			if (typeof cur.socket?.end === "function") {
+				try {
+					cur.socket.end(bye);
+					const destroyTimer = setTimeout(() => {
+						try { cur.socket?.destroy?.(); } catch { /* already closed */ }
+					}, 200);
+					destroyTimer.unref?.();
+					return;
+				} catch {
+					/* fall through to destroy */
+				}
+			} else {
+				try { cur.socket?.write?.(bye); } catch { /* best effort */ }
+			}
 		}
 		try {
 			cur.socket?.destroy?.();
@@ -159,7 +177,12 @@ export function createHostedFrameWitnessSupervisor({
 			scheduler.clear(reconnectTimer);
 			reconnectTimer = null;
 		}
-		teardownActive(reason);
+		// Graceful lifecycle teardowns (session_shutdown, /new epoch rollover) notify the
+		// runner before closing so routine exits do not emit warn-level reporter_lost
+		// diagnostics; unrecoverable marker failures (`reporter-unavailable:*`) remain
+		// unexpected losses on a still-alive host.
+		const graceful = typeof reason === "string" && !reason.startsWith("reporter-unavailable:");
+		teardownActive(reason, { graceful });
 	}
 
 	function tryConnect() {
@@ -172,7 +195,7 @@ export function createHostedFrameWitnessSupervisor({
 			return;
 		}
 		socket?.unref?.();
-		const cur = { socket, reporter: null, installed: false, buffer: "", disposed: false };
+		const cur = { socket, reporter: null, installed: false, connected: false, buffer: "", disposed: false };
 		const reporter = makeReporter({
 			ui,
 			sessionEpoch,
@@ -196,6 +219,7 @@ export function createHostedFrameWitnessSupervisor({
 
 		socket.on("connect", () => {
 			if (active !== cur || cur.disposed) return;
+			cur.connected = true;
 			reporter.announce();
 		});
 		socket.on("data", (chunk) => {

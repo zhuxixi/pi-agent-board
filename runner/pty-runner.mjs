@@ -623,6 +623,7 @@ function legacyMain(config) {
 			} catch {
 				/* row may already be finalised */
 			}
+			frameReporter = null;
 		}
 		// Terminate lifecycle (spec D4): a confirmed child exit is the observed
 		// evidence for any enveloped terminate still pending on a live socket.
@@ -667,6 +668,7 @@ function legacyMain(config) {
 			control.closeSocket(socket);
 			const reporterLost = frameReporter !== null && frameReporter.socket === socket;
 			if (reporterLost) {
+				const gracefulClose = frameReporter.gracefulClose === true;
 				frameWitnessSummaryUpdates.cancel();
 				// P2: a trailing ORDINARY byte must not be lost when the reporter goes away.
 				cleanupFrameReporter(frameReporter, "reporter-close", (trailing) => {
@@ -682,15 +684,17 @@ function legacyMain(config) {
 				});
 				frameReporter = null;
 				resetViewProofSubscribers(terminalSubscriptions, "reporter-close");
-				try {
-					appendDiagnostic(config.root, config.viewId, {
-						source: "runner",
-						level: "warn",
-						code: "frame_witness_reporter_lost",
-						message: "Frame-witness reporter disconnected",
-						details: { reason: "reporter-close", instanceId: null },
-					});
-				} catch { /* diagnostics must never kill the host */ }
+				if (!shutdownStarted && !childExited && !gracefulClose) {
+					try {
+						appendDiagnostic(config.root, config.viewId, {
+							source: "runner",
+							level: "warn",
+							code: "frame_witness_reporter_lost",
+							message: "Frame-witness reporter disconnected",
+							details: { reason: "reporter-close", instanceId: null },
+						});
+					} catch { /* diagnostics must never kill the host */ }
+				}
 			}
 			update(reporterLost ? { frameWitness: { enabled: false } } : {});
 		});
@@ -701,6 +705,7 @@ function legacyMain(config) {
 			control.closeSocket(socket);
 			const reporterLost = frameReporter !== null && frameReporter.socket === socket;
 			if (reporterLost) {
+				const gracefulClose = frameReporter.gracefulClose === true;
 				frameWitnessSummaryUpdates.cancel();
 				cleanupFrameReporter(frameReporter, "reporter-error", (trailing) => {
 					try {
@@ -715,15 +720,17 @@ function legacyMain(config) {
 				});
 				frameReporter = null;
 				resetViewProofSubscribers(terminalSubscriptions, "reporter-error");
-				try {
-					appendDiagnostic(config.root, config.viewId, {
-						source: "runner",
-						level: "warn",
-						code: "frame_witness_reporter_lost",
-						message: "Frame-witness reporter disconnected",
-						details: { reason: "reporter-error", instanceId: null },
-					});
-				} catch { /* diagnostics must never kill the host */ }
+				if (!shutdownStarted && !childExited && !gracefulClose) {
+					try {
+						appendDiagnostic(config.root, config.viewId, {
+							source: "runner",
+							level: "warn",
+							code: "frame_witness_reporter_lost",
+							message: "Frame-witness reporter disconnected",
+							details: { reason: "reporter-error", instanceId: null },
+						});
+					} catch { /* diagnostics must never kill the host */ }
+				}
 			}
 			update(reporterLost ? { frameWitness: { enabled: false } } : {});
 		});
@@ -833,6 +840,12 @@ function legacyMain(config) {
 			case "editor_state": {
 				editorEmpty = typeof msg.empty === "boolean" ? msg.empty : null;
 				broadcast({ type: "editor_state", empty: editorEmpty });
+				break;
+			}
+			case "frame_witness_bye": {
+				if (frameReporter !== null && frameReporter.socket === socket) {
+					frameReporter.gracefulClose = true;
+				}
 				break;
 			}
 		}
@@ -1296,6 +1309,7 @@ async function ownedMain(config) {
 				control.closeSocket(socket);
 				const reporterLost = frameReporter !== null && frameReporter.socket === socket;
 				if (reporterLost) {
+					const gracefulClose = frameReporter.gracefulClose === true;
 					frameWitnessSummaryUpdates.cancel();
 					cleanupFrameReporter(frameReporter, "reporter-close", (trailing) => {
 						try {
@@ -1310,15 +1324,17 @@ async function ownedMain(config) {
 					});
 					frameReporter = null;
 					resetViewProofSubscribers(terminalSubscriptions, "reporter-close");
-					try {
-						appendDiagnostic(config.root, config.viewId, {
-							source: "runner",
-							level: "warn",
-							code: "frame_witness_reporter_lost",
-							message: "Frame-witness reporter disconnected",
-							details: { reason: "reporter-close", instanceId: config.instanceId ?? null },
-						});
-					} catch { /* diagnostics must never kill the host */ }
+					if (!shutdownStarted && !childExited && !gracefulClose) {
+						try {
+							appendDiagnostic(config.root, config.viewId, {
+								source: "runner",
+								level: "warn",
+								code: "frame_witness_reporter_lost",
+								message: "Frame-witness reporter disconnected",
+								details: { reason: "reporter-close", instanceId: config.instanceId ?? null },
+							});
+						} catch { /* diagnostics must never kill the host */ }
+					}
 				}
 				if (probeSockets.has(socket)) return;
 				// Merge into the live record (a stale closure spread here erases a
@@ -1333,6 +1349,7 @@ async function ownedMain(config) {
 				control.closeSocket(socket);
 				const reporterLost = frameReporter !== null && frameReporter.socket === socket;
 				if (reporterLost) {
+					const gracefulClose = frameReporter.gracefulClose === true;
 					frameWitnessSummaryUpdates.cancel();
 					cleanupFrameReporter(frameReporter, "reporter-error", (trailing) => {
 						try {
@@ -1347,15 +1364,17 @@ async function ownedMain(config) {
 					});
 					frameReporter = null;
 					resetViewProofSubscribers(terminalSubscriptions, "reporter-error");
-					try {
-						appendDiagnostic(config.root, config.viewId, {
-							source: "runner",
-							level: "warn",
-							code: "frame_witness_reporter_lost",
-							message: "Frame-witness reporter disconnected",
-							details: { reason: "reporter-error", instanceId: config.instanceId ?? null },
-						});
-					} catch { /* diagnostics must never kill the host */ }
+					if (!shutdownStarted && !childExited && !gracefulClose) {
+						try {
+							appendDiagnostic(config.root, config.viewId, {
+								source: "runner",
+								level: "warn",
+								code: "frame_witness_reporter_lost",
+								message: "Frame-witness reporter disconnected",
+								details: { reason: "reporter-error", instanceId: config.instanceId ?? null },
+							});
+						} catch { /* diagnostics must never kill the host */ }
+					}
 				}
 				if (probeSockets.has(socket)) return;
 				const errorUpdate = ownedUpdate((cur) => (reporterLost ? { ...cur, frameWitness: { enabled: false } } : { ...cur }));
@@ -1502,6 +1521,7 @@ async function ownedMain(config) {
 			} catch {
 				/* row may already be finalised */
 			}
+			frameReporter = null;
 		}
 		// Terminate lifecycle (spec D4): a confirmed child exit is the observed
 		// evidence for any enveloped terminate still pending — flush before the
@@ -1706,6 +1726,12 @@ async function ownedMain(config) {
 			case "editor_state": {
 				editorEmpty = typeof msg.empty === "boolean" ? msg.empty : null;
 				broadcast({ type: "editor_state", empty: editorEmpty });
+				break;
+			}
+			case "frame_witness_bye": {
+				if (frameReporter !== null && frameReporter.socket === socket) {
+					frameReporter.gracefulClose = true;
+				}
 				break;
 			}
 		}

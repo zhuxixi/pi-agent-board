@@ -167,6 +167,7 @@ test("issue #324: supervisor connects, enables, forwards intent, and reconnects 
 	supervisor.stop("session-shutdown");
 	assert.equal(secondReporter.state, "disposed");
 	assert.equal(second.destroyed, true);
+	assert.deepEqual(JSON.parse(second.sent.at(-1)), { type: "frame_witness_bye", reason: "session-shutdown" });
 	assert.equal(sched.pending.length, 0);
 });
 
