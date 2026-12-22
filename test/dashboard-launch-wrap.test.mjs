@@ -19,6 +19,7 @@ test("launch dialog arrow keys wrap over rendered fields", () => {
 	const result = JSON.parse(out);
 	assert.deepEqual(result.localSequence, [0, 4, 0, 4], "local: action -> Start -> action");
 	assert.equal(result.localRendersWorkspace, false, "local mode renders no workspace field");
+	assert.deepEqual(result.remoteDefaultLocalSequence, [0, 5, 0], "remote-enabled default Local: wraps 6 interactive fields (0..5)");
 	assert.deepEqual(result.remoteSequence, [0, 1, 2, 0, 2], "isolated remote: Start -> workspace -> action -> Start -> action");
 	assert.equal(result.remoteRendersWorkspace, true, "remote mode renders the workspace field");
 	assert.equal(result.remoteWorkspaceBeforeCwd, true, "workspace field appears first, before cwd");

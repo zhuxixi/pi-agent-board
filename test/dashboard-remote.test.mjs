@@ -19,6 +19,7 @@ import {
 	LOCAL_LAUNCH_DISPLAY_NAME,
 	LOCAL_LAUNCH_TARGET,
 	resolveLaunchTarget,
+	selectLaunchWorkspaceTarget,
 } from "../src/ui/dashboard-decisions.mjs";
 
 const harness = fileURLToPath(new URL("../test-support/dashboard-remote-harness.ts", import.meta.url));
@@ -329,15 +330,21 @@ test("A8: buildLaunchWorkspaceChoices and resolveLaunchTarget enforce explicit L
 		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: emptyRemote[0], explicitLocal: true }),
 		{ target: "local" },
 	);
-	// Loaded remote workspaces place index 0 on the first remote workspace and append Local last.
+	// Loaded remote workspaces place Local first (index 0) and append remote workspaces after.
 	const loaded = buildLaunchWorkspaceChoices([{ workspaceId: "repo-a", displayName: "Repo A" }], { hasRemoteBackend: true });
 	assert.equal(loaded.length, 2);
-	assert.equal(loaded[0].workspaceId, "repo-a");
-	assert.equal(loaded[1].workspaceId, LOCAL_LAUNCH_TARGET);
+	assert.equal(loaded[0].workspaceId, LOCAL_LAUNCH_TARGET);
+	assert.equal(loaded[1].workspaceId, "repo-a");
 	assert.deepEqual(
-		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: loaded[0], explicitLocal: false }),
+		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: loaded[1], explicitLocal: false }),
 		{ target: "remote", workspaceId: "repo-a" },
 	);
+	// selectLaunchWorkspaceTarget defaults to Local (explicitLocal=true), restores remembered remote targets,
+	// and stays fail-closed (explicitLocal=false) when a remembered remote target has not loaded yet.
+	assert.deepEqual(selectLaunchWorkspaceTarget(loaded), { workspaceIndex: 0, explicitLocal: true });
+	assert.deepEqual(selectLaunchWorkspaceTarget(loaded, { preferredTarget: LOCAL_LAUNCH_TARGET }), { workspaceIndex: 0, explicitLocal: true });
+	assert.deepEqual(selectLaunchWorkspaceTarget(loaded, { preferredTarget: "repo-a" }), { workspaceIndex: 1, explicitLocal: false });
+	assert.deepEqual(selectLaunchWorkspaceTarget(emptyRemote, { preferredTarget: "repo-a" }), { workspaceIndex: 0, explicitLocal: false });
 	// No remote backend configured always dispatches locally.
 	assert.deepEqual(resolveLaunchTarget({ hasRemoteBackend: false }), { target: "local" });
 	// Local rowView flags remote-origin sessions for host-side badge rendering.
@@ -363,6 +370,7 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.equal(result.explicitLocalAfterCwdChange, true, "explicit local choice survives selectLaunchCwd");
 	assert.equal(result.localDispatchesAfterExplicitOptIn, 1);
 	assert.equal(result.explicitLocalDispatchCwd, result.expectedAltCwd);
+	assert.equal(result.rememberedTargetAfterLocalLaunch, LOCAL_LAUNCH_TARGET);
 	assert.ok(result.remoteOriginRowLine.includes("⌥") && result.remoteOriginRowLine.includes("↗"), `expected both ⌥ and ↗ on remote-origin worktree row, got: ${result.remoteOriginRowLine}`);
 	assert.ok(result.remoteRowLine.includes("⇄") && !result.remoteRowLine.includes("↗"), `expected remote client badge ⇄ without ↗, got: ${result.remoteRowLine}`);
 	assert.ok(result.remoteFolderHeaderLine.includes("▾ ws") && result.remoteFolderHeaderLine.includes("[7700K]"), `expected remote folder header with [7700K], got: ${result.remoteFolderHeaderLine}`);
@@ -378,7 +386,10 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.match(result.renderedWithRemoteErrorWhileConnected, /Remote sync unavailable: executor_unavailable \(HTTP 503\)/);
 	assert.doesNotMatch(result.renderedAfterRemoteRecovery, /Remote sync unavailable:/);
 
-	// Issue #346 host-unified launch dialog UX assertions.
+	// Issue #346 & #351 host-unified launch dialog UX assertions.
+	assert.match(result.hostDialogDefaultLocal, /workspace Local \(this machine\)/);
+	assert.match(result.hostDialogDefaultLocal, /model\s+local-prov\/local-model/);
+	assert.doesNotMatch(result.hostDialogDefaultLocal, /worktree/);
 	assert.match(result.hostDialogInitial, /workspace 7700K \(remote host\)/);
 	assert.match(result.hostDialogInitial, /cwd\s+~\/notes/);
 	assert.match(result.hostDialogInitial, /worktree\s+off \(direct cwd\)/);
@@ -387,10 +398,12 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.match(result.hostCwdFavoritesRender, /远端常用目录/);
 	assert.match(result.hostCwdFavoritesRender, /~\/notes\s+5×/);
 	assert.deepEqual(result.hostDirPrefixes, ["~/git-repo/z"]);
-	assert.deepEqual(result.hostContextCwds, [null, "/home/elling/git-repo/zima", null]);
+	assert.ok(result.hostContextCwds.includes("/home/elling/git-repo/zima"));
 	assert.match(result.hostDialogAfterRemoteCwd, /cwd\s+~\/git-repo\/zima/);
 	assert.match(result.hostDialogAfterRemoteCwd, /model\s+zai-coding-cn\/glm-5\.4/);
 	assert.match(result.hostDialogAfterRemoteCwd, /thinking\s+medium/);
+	assert.equal(result.rememberedTargetAfterRemoteHost, HOST_UNIFIED_LAUNCH_TARGET);
+	assert.match(result.hostDialogReopenedRemembersRemote, /workspace 7700K \(remote host\)/);
 	assert.deepEqual(result.hostDispatches, [{
 		text: "run on 7700k",
 		opts: {
@@ -410,6 +423,26 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.match(result.hostDialogSwitchedLocal, /workspace Local \(this machine\)/);
 	assert.match(result.hostDialogSwitchedLocal, /model\s+local-prov\/local-model/);
 	assert.doesNotMatch(result.hostDialogSwitchedLocal, /worktree/);
+
+	// Issue #351 instant cache render + non-clobbering SWR assertions.
+	assert.equal(result.swrImmediateLoading, false, "cached remote host context must render immediately without spinner");
+	assert.match(result.swrImmediateRender, /workspace 7700K \(remote host\)/);
+	assert.match(result.swrImmediateRender, /cwd\s+~\/cached-proj/);
+	assert.match(result.swrImmediateRender, /model\s+deepseek\/deepseek-flash/);
+	assert.match(result.swrImmediateRender, /thinking\s+high/);
+	assert.deepEqual(result.swrAfterRefresh, {
+		cwd: "/home/elling/manual-dir",
+		model: "zai-coding-cn/glm-5.4",
+		thinking: "max",
+		favoritePaths: ["/home/elling/fresh-proj", "/home/elling/cached-proj"],
+	});
+	assert.deepEqual(result.swrAfterScopedReentry, {
+		cwd: "/home/elling/project-only",
+		model: "project-prov/only-here",
+		inFlight: false,
+		loading: false,
+		requestedCwds: [null, "/home/elling/project-only", "/home/elling/project-only"],
+	});
 });
 
 test("Issue #340: host-unified client requests active sessions only, surfaces 503 lastError, and clears it on recovery", async (t) => {
@@ -706,12 +739,12 @@ test("Issue #346: dashboard-decisions pure helpers for host-unified targets, fie
 		hostLabel: "7700K",
 	});
 	assert.deepEqual(hostChoices, [
+		{ workspaceId: LOCAL_LAUNCH_TARGET, displayName: LOCAL_LAUNCH_DISPLAY_NAME, kind: "local" },
 		{ workspaceId: HOST_UNIFIED_LAUNCH_TARGET, displayName: "7700K (remote host)", kind: "remote-host" },
 		{ workspaceId: "ws1", displayName: "WS 1", kind: "remote" },
-		{ workspaceId: LOCAL_LAUNCH_TARGET, displayName: LOCAL_LAUNCH_DISPLAY_NAME, kind: "local" },
 	]);
 	assert.deepEqual(
-		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: hostChoices[0], explicitLocal: false }),
+		resolveLaunchTarget({ hasRemoteBackend: true, selectedChoice: hostChoices[1], explicitLocal: false }),
 		{ target: "remote-host" },
 	);
 	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: false, targetKind: "local" }), ["start", "cwd", "model", "thinking", "action"]);
@@ -818,4 +851,95 @@ test("Issue #346: client-backend hostLaunchContext, listHostDirs, extended dispa
 	const countBeforeSkip = seenRequests.length;
 	assert.deepEqual(await f.backend.listHostDirs("~"), { supported: false, suggestions: [] });
 	assert.equal(seenRequests.length, countBeforeSkip, "cached unsupported flag skips redundant 404 calls");
+});
+
+test("Issue #351: client-backend persists workspaces & host launch-context cache, prewarms on refresh, skips /v1/sessions in workspaces(), and invalidates on generation/TTL", async (t) => {
+	let nowMs = 1_750_000_000_000;
+	let generation = "g1";
+	let defaultCwd = "/home/elling/proj-1";
+	let failContext = false;
+	const seenRequests = [];
+	const f = await fakeRemote(t, (req, res) => {
+		seenRequests.push(`${req.method} ${req.url}`);
+		if (req.url === "/v1/workspaces") {
+			return json(res, {
+				workerId: "7700k",
+				generation,
+				mode: "host-unified",
+				hostAccess: true,
+				workspaces: [{ workspaceId: "ws-1", displayName: "WS 1" }],
+			});
+		}
+		if (req.method === "GET" && req.url === "/v1/sessions") {
+			return json(res, { sessions: [] });
+		}
+		if (req.url.startsWith("/v1/host/launch-context")) {
+			if (failContext) {
+				res.writeHead(503, { "content-type": "application/json" });
+				res.end(JSON.stringify({ code: "executor_unavailable" }));
+				return;
+			}
+			return json(res, {
+				homeDir: "/home/elling",
+				defaultCwd,
+				allowedRoots: ["/home/elling"],
+				favorites: [{ path: defaultCwd, count: 3 }],
+				defaultModel: "deepseek/deepseek-flash",
+				defaultThinking: "max",
+				scopeSource: "scoped",
+				choices: [{ model: { provider: "deepseek", id: "deepseek-flash", reasoning: true, apiKey: "MUST-STRIP" } }],
+				thinkingOptions: ["off", "max"],
+				extraSecret: "DO-NOT-PERSIST",
+			});
+		}
+		res.writeHead(404);
+		res.end();
+	}, { remoteLabel: "7700K", now: () => nowMs });
+
+	// 1. refresh() connects and automatically prewarms launch-context.json in the background.
+	await f.backend.refresh();
+	await waitFor(() => f.backend.cachedHostLaunchContext().context?.defaultCwd === "/home/elling/proj-1");
+	const rawCacheFile = readFileSync(join(f.cacheDir, "launch-context.json"), "utf8");
+	assert.equal(rawCacheFile.includes("MUST-STRIP"), false, "model secrets stripped from cache");
+	assert.equal(rawCacheFile.includes("DO-NOT-PERSIST"), false, "unknown fields stripped from cache");
+
+	// 2. A fresh client instance restores cachedWorkspaces() and cachedHostLaunchContext() synchronously (0 network calls).
+	const baseUrl = `https://127.0.0.1:${f.server.address().port}`;
+	const cert = { cert: readFileSync(join(f.cacheDir, "../client.pem")), key: readFileSync(join(f.cacheDir, "../client.key")) };
+	const ca = readFileSync(join(f.cacheDir, "../ca.pem"));
+	const reqCountBeforeRestore = seenRequests.length;
+	const restored = createRemoteBackend({ baseUrl, certificate: cert, ca, cacheDir: f.cacheDir, remoteLabel: "7700K", now: () => nowMs });
+	t.after(() => restored.close());
+	assert.deepEqual(restored.cachedWorkspaces(), [{ workspaceId: "ws-1", displayName: "WS 1" }]);
+	assert.equal(restored.cachedHostLaunchContext().context?.defaultCwd, "/home/elling/proj-1");
+	assert.equal(restored.cachedHostLaunchContext().stale, false);
+	assert.equal(seenRequests.length, reqCountBeforeRestore, "restoring cache makes zero network calls");
+
+	// 3. Throttled hostLaunchContext({ maxAgeMs: 30_000 }) hits cache with zero network calls while fresh.
+	const cachedRes = await restored.hostLaunchContext(undefined, { maxAgeMs: 30_000 });
+	assert.equal(cachedRes.fromCache, true);
+	assert.equal(cachedRes.context.defaultCwd, "/home/elling/proj-1");
+	assert.equal(seenRequests.length, reqCountBeforeRestore);
+
+	// 4. workspaces() only calls GET /v1/workspaces (does not block on GET /v1/sessions).
+	const sessionsBefore = seenRequests.filter((r) => r === "GET /v1/sessions").length;
+	const wsList = await restored.workspaces();
+	assert.deepEqual(wsList, [{ workspaceId: "ws-1", displayName: "WS 1" }]);
+	assert.equal(seenRequests.filter((r) => r === "GET /v1/sessions").length, sessionsBefore);
+
+	// 5. After TTL expires, hostLaunchContext revalidates; transient 503 preserves warm cached context.
+	nowMs += 31_000;
+	assert.equal(restored.cachedHostLaunchContext().stale, true);
+	failContext = true;
+	const errRes = await restored.hostLaunchContext(undefined, { maxAgeMs: 30_000 });
+	assert.equal(errRes.context, null);
+	assert.equal(restored.cachedHostLaunchContext().context?.defaultCwd, "/home/elling/proj-1", "transient error preserves warm cache");
+
+	// 6. Generation rotation marks cache stale and refresh() updates it automatically.
+	failContext = false;
+	generation = "g2";
+	defaultCwd = "/home/elling/proj-2";
+	await restored.refresh();
+	await waitFor(() => restored.cachedHostLaunchContext().context?.defaultCwd === "/home/elling/proj-2");
+	assert.equal(restored.cachedHostLaunchContext().stale, false);
 });

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import https from "node:https";
 import { sanitizeTerminalText } from "./protocol.mjs";
@@ -8,6 +8,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 45_000;
 const DEFAULT_MUTATION_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_MUTATIONS = 64;
+const DEFAULT_HOST_CONTEXT_PREWARM_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_HOST_CONTEXT_REVALIDATE_MS = 30 * 1000;
 const UNRESOLVED_HTTP_CODES = new Set(["needs_answer", "recovery_required", "stale_worker_generation", "outcome_unknown"]);
 
 /** Dashboard-facing HTTPS client for one authorized worker. */
@@ -22,14 +24,18 @@ export function createRemoteBackend({
 	streamIdleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 	mutationTtlMs = DEFAULT_MUTATION_TTL_MS,
 	maxMutations = DEFAULT_MAX_MUTATIONS,
+	hostContextPrewarmTtlMs = DEFAULT_HOST_CONTEXT_PREWARM_TTL_MS,
+	hostContextRevalidateMs = DEFAULT_HOST_CONTEXT_REVALIDATE_MS,
 	now = Date.now,
 }) {
 	if (!baseUrl || !certificate || !cacheDir) throw new TypeError("baseUrl, certificate, and cacheDir are required");
 	const url = new URL(baseUrl);
 	if (url.protocol !== "https:") throw new TypeError("remote backend requires HTTPS");
 	mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+	const workerPath = join(cacheDir, "worker.json");
 	const snapshotPath = join(cacheDir, "sessions.json");
 	const mutationPath = join(cacheDir, "mutations.json");
+	const launchContextPath = join(cacheDir, "launch-context.json");
 	const agent = new https.Agent({
 		cert: certificate.cert ?? certificate,
 		key: certificate.key,
@@ -39,7 +45,7 @@ export function createRemoteBackend({
 		maxVersion: "TLSv1.3",
 		keepAlive: true,
 	});
-	const workerCache = readJson(join(cacheDir, "worker.json"), {});
+	const workerCache = readJson(workerPath, {});
 	let generation = workerCache.generation ?? null;
 	let workerId = workerCache.workerId || workerIdFallback;
 	let workerMode = typeof workerCache.mode === "string" && workerCache.mode ? workerCache.mode : null;
@@ -53,8 +59,11 @@ export function createRemoteBackend({
 	let lastError = null;
 	let snapshots = readJson(snapshotPath, {});
 	let mutations = readJson(mutationPath, []);
-	let workspacesCache = [];
+	let workspacesCache = sanitizeWorkspaces(workerCache.workspaces);
+	let launchContextCache = readLaunchContextCache(launchContextPath);
 	let refreshing = null;
+	let refreshingWorkspaces = null;
+	let inFlightDefaultContext = null;
 	let closed = false;
 	const streams = new Map();
 	const sending = new Set();
@@ -126,13 +135,33 @@ export function createRemoteBackend({
 			req.end();
 		});
 	}
-	async function refresh() {
-		if (refreshing) return refreshing;
-		refreshing = refreshNow().finally(() => { refreshing = null; });
-		return refreshing;
+	function isLaunchContextStale(maxAgeMs = hostContextRevalidateMs) {
+		if (!launchContextCache) return true;
+		if (generation && launchContextCache.generation && launchContextCache.generation !== generation) return true;
+		if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return true;
+		const age = now() - launchContextCache.fetchedAt;
+		return !Number.isFinite(age) || age < -60_000 || age >= maxAgeMs;
 	}
-	async function refreshNow() {
-		try {
+
+	function saveWorkerCache() {
+		if (closed) return;
+		writePrivateJson(workerPath, {
+			generation,
+			workerId,
+			...(workerMode ? { mode: workerMode } : {}),
+			...(workerHostAccess ? { hostAccess: true } : {}),
+			workspaces: workspacesCache,
+		});
+	}
+
+	function saveLaunchContextCache() {
+		if (closed || !launchContextCache) return;
+		writePrivateJson(launchContextPath, launchContextCache);
+	}
+
+	async function fetchWorkspacesMeta() {
+		if (refreshingWorkspaces) return refreshingWorkspaces;
+		refreshingWorkspaces = (async () => {
 			const result = await request("GET", "/v1/workspaces");
 			if (typeof result.workerId === "string" && result.workerId) workerId = result.workerId;
 			workerMode = typeof result.mode === "string" && result.mode ? result.mode : null;
@@ -144,17 +173,60 @@ export function createRemoteBackend({
 				save();
 			}
 			generation = result.generation;
-			writeFileSync(
-				join(cacheDir, "worker.json"),
-				JSON.stringify({
-					generation,
-					workerId,
-					...(workerMode ? { mode: workerMode } : {}),
-					...(workerHostAccess ? { hostAccess: true } : {}),
-				}),
-				{ mode: 0o600 },
-			);
-			workspacesCache = result.workspaces ?? [];
+			workspacesCache = sanitizeWorkspaces(result.workspaces);
+			saveWorkerCache();
+			return result;
+		})().finally(() => { refreshingWorkspaces = null; });
+		return refreshingWorkspaces;
+	}
+
+	async function fetchHostLaunchContextLive(cwd) {
+		const trimmedCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : "";
+		if (!trimmedCwd && inFlightDefaultContext) return inFlightDefaultContext;
+		const run = (async () => {
+			const query = trimmedCwd ? `?cwd=${encodeURIComponent(trimmedCwd)}` : "";
+			try {
+				const raw = await request("GET", `/v1/host/launch-context${query}`);
+				const context = sanitizeLaunchContext(raw);
+				if (!context) {
+					return { supported: true, context: null, error: "Invalid remote host context" };
+				}
+				if (!trimmedCwd && !closed) {
+					launchContextCache = {
+						version: 1,
+						...(generation ? { generation } : {}),
+						fetchedAt: now(),
+						context,
+					};
+					saveLaunchContextCache();
+				}
+				return { supported: true, context };
+			} catch (error) {
+				if (error?.status === 404 || error?.status === 405 || error?.status === 501) {
+					hostContextSupported = false;
+					return { supported: false, context: null };
+				}
+				if (error?.status === 403) {
+					return { supported: false, context: null };
+				}
+				return { supported: true, context: null, error: formatRefreshError(error, now()).message };
+			}
+		})();
+		if (!trimmedCwd) {
+			inFlightDefaultContext = run.finally(() => { inFlightDefaultContext = null; });
+			return inFlightDefaultContext;
+		}
+		return run;
+	}
+
+	async function refresh() {
+		if (refreshing) return refreshing;
+		refreshing = refreshNow().finally(() => { refreshing = null; });
+		return refreshing;
+	}
+	async function refreshNow() {
+		try {
+			await fetchWorkspacesMeta();
 			pruneMutations();
 			for (const mutation of [...mutations]) {
 				if (sending.has(mutation.requestId)) continue;
@@ -199,6 +271,9 @@ export function createRemoteBackend({
 			connected = true;
 			lastError = null;
 			save();
+			if (!closed && workerMode === "host-unified" && workerHostAccess && hostContextSupported && isLaunchContextStale(hostContextPrewarmTtlMs)) {
+				void fetchHostLaunchContextLive().catch(() => {});
+			}
 		} catch (error) {
 			connected = false;
 			lastError = formatRefreshError(error, now());
@@ -341,29 +416,41 @@ export function createRemoteBackend({
 	}
 	return {
 		rows: () => { void refresh(); return cachedRows(); },
-		workspaces: async () => { await refresh(); return workspacesCache; },
+		cachedWorkspaces: () => workspacesCache,
+		workspaces: async () => {
+			try {
+				await fetchWorkspacesMeta();
+			} catch {
+				/* return cached workspaces when offline; full refresh surfaces lastError */
+			}
+			return workspacesCache;
+		},
 		mode: () => workerMode,
 		hasHostAccess: () => workerMode === "host-unified" && workerHostAccess === true,
 		hostLabel: () => remoteHostLabel ?? workerId ?? null,
-		hostLaunchContext: async (cwd) => {
-			if (!generation) await refresh();
+		cachedHostLaunchContext: () => ({
+			supported: hostContextSupported,
+			context: launchContextCache?.context ?? null,
+			fetchedAt: launchContextCache?.fetchedAt ?? null,
+			stale: isLaunchContextStale(hostContextRevalidateMs),
+		}),
+		hostLaunchContext: async (cwd, opts = {}) => {
+			const trimmedCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : "";
+			if (!trimmedCwd && typeof opts?.maxAgeMs === "number" && opts.maxAgeMs > 0
+				&& hostContextSupported && launchContextCache && !isLaunchContextStale(opts.maxAgeMs)) {
+				return { supported: true, context: launchContextCache.context, fromCache: true };
+			}
+			if (!generation) {
+				try {
+					await fetchWorkspacesMeta();
+				} catch {
+					/* fall through to capability/error check */
+				}
+			}
 			if (closed || workerMode !== "host-unified" || !workerHostAccess || !hostContextSupported) {
 				return { supported: false, context: null };
 			}
-			const query = typeof cwd === "string" && cwd.trim() ? `?cwd=${encodeURIComponent(cwd.trim())}` : "";
-			try {
-				const context = await request("GET", `/v1/host/launch-context${query}`);
-				return { supported: true, context };
-			} catch (error) {
-				if (error?.status === 404 || error?.status === 405 || error?.status === 501) {
-					hostContextSupported = false;
-					return { supported: false, context: null };
-				}
-				if (error?.status === 403) {
-					return { supported: false, context: null };
-				}
-				return { supported: true, context: null, error: formatRefreshError(error, now()).message };
-			}
+			return fetchHostLaunchContextLive(trimmedCwd);
 		},
 		listHostDirs: async (prefix, limit = 12) => {
 			if (!generation) await refresh();
@@ -462,7 +549,16 @@ export function createRemoteBackend({
 		isConnected: () => connected,
 		lastError: () => (lastError ? { ...lastError } : null),
 		unresolvedOperations: () => mutations.map(({ requestId, kind, sessionId, notice, generation }) => ({ requestId, kind, sessionId, notice, generation })),
-		async close() { closed = true; for (const timer of retryTimers) clearTimeout(timer); retryTimers.clear(); for (const id of [...streams.keys()]) closeStream(id); agent.destroy(); if (refreshing) await refreshing.catch(() => {}); },
+		async close() {
+			closed = true;
+			for (const timer of retryTimers) clearTimeout(timer);
+			retryTimers.clear();
+			for (const id of [...streams.keys()]) closeStream(id);
+			agent.destroy();
+			if (refreshing) await refreshing.catch(() => {});
+			if (refreshingWorkspaces) await refreshingWorkspaces.catch(() => {});
+			if (inFlightDefaultContext) await inFlightDefaultContext.catch(() => {});
+		},
 	};
 }
 
@@ -590,3 +686,102 @@ function nonEmptyWireString(value) {
 }
 
 function readJson(path, fallback) { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return fallback; } }
+
+function writePrivateJson(filePath, value) {
+	const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+	try {
+		writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+		renameSync(tmp, filePath);
+	} catch {
+		try { unlinkSync(tmp); } catch {}
+		/* best-effort local cache persistence; never crash the extension host */
+	}
+}
+
+function sanitizeWorkspaces(raw) {
+	if (!Array.isArray(raw)) return [];
+	const out = [];
+	for (const item of raw) {
+		if (!item || typeof item !== "object") continue;
+		if (typeof item.workspaceId !== "string" || !item.workspaceId) continue;
+		out.push({
+			workspaceId: item.workspaceId,
+			...(typeof item.displayName === "string" && item.displayName ? { displayName: item.displayName } : {}),
+		});
+	}
+	return out;
+}
+
+function sanitizeLaunchModel(raw) {
+	if (!raw || typeof raw !== "object") return null;
+	if (typeof raw.provider !== "string" || !raw.provider || typeof raw.id !== "string" || !raw.id) return null;
+	const out = {
+		provider: raw.provider,
+		id: raw.id,
+		reasoning: raw.reasoning === true,
+	};
+	if (typeof raw.name === "string" && raw.name) out.name = raw.name;
+	if (raw.thinkingLevelMap && typeof raw.thinkingLevelMap === "object" && !Array.isArray(raw.thinkingLevelMap)) {
+		const map = {};
+		for (const [k, v] of Object.entries(raw.thinkingLevelMap)) {
+			if (v === null || typeof v === "string") map[k] = v;
+		}
+		out.thinkingLevelMap = map;
+	}
+	return out;
+}
+
+function sanitizeLaunchContext(raw) {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const homeDir = typeof raw.homeDir === "string" ? raw.homeDir : "";
+	const defaultCwd = typeof raw.defaultCwd === "string" ? raw.defaultCwd : "";
+	if (!homeDir && !defaultCwd) return null;
+	const allowedRoots = Array.isArray(raw.allowedRoots)
+		? raw.allowedRoots.filter((entry) => typeof entry === "string" && entry.length > 0)
+		: [];
+	const favorites = Array.isArray(raw.favorites)
+		? raw.favorites
+			.filter((entry) => entry && typeof entry.path === "string" && entry.path.length > 0)
+			.map((entry) => ({ path: entry.path, count: Number.isFinite(entry.count) && entry.count > 0 ? Math.floor(entry.count) : 0 }))
+		: [];
+	const choices = Array.isArray(raw.choices)
+		? raw.choices
+			.map((choice) => {
+				const model = sanitizeLaunchModel(choice?.model);
+				if (!model) return null;
+				return {
+					model,
+					...(typeof choice?.thinkingLevel === "string" && choice.thinkingLevel ? { thinkingLevel: choice.thinkingLevel } : {}),
+				};
+			})
+			.filter(Boolean)
+		: [];
+	const thinkingOptions = Array.isArray(raw.thinkingOptions)
+		? raw.thinkingOptions.filter((level) => typeof level === "string" && level.length > 0)
+		: [];
+	return {
+		homeDir,
+		defaultCwd,
+		allowedRoots,
+		favorites,
+		defaultModel: typeof raw.defaultModel === "string" && raw.defaultModel ? raw.defaultModel : null,
+		defaultThinking: typeof raw.defaultThinking === "string" && raw.defaultThinking ? raw.defaultThinking : "off",
+		scopeSource: raw.scopeSource === "scoped" ? "scoped" : "all",
+		choices,
+		thinkingOptions,
+	};
+}
+
+function readLaunchContextCache(filePath) {
+	const raw = readJson(filePath, null);
+	if (!raw || typeof raw !== "object" || raw.version !== 1) return null;
+	if (typeof raw.fetchedAt !== "number" || !Number.isFinite(raw.fetchedAt)) return null;
+	const context = sanitizeLaunchContext(raw.context);
+	if (!context) return null;
+	return {
+		version: 1,
+		...(typeof raw.generation === "string" && raw.generation ? { generation: raw.generation } : {}),
+		fetchedAt: raw.fetchedAt,
+		context,
+	};
+}

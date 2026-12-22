@@ -93,6 +93,18 @@ try {
 
 	const isolated = makeDashboard(isolatedRemoteBackend);
 	await new Promise((resolve) => setTimeout(resolve, 15));
+	// Issue #351: with no remembered target, remote-enabled dialogs default to Local (this machine) (6 fields: 0..5).
+	const remoteDefaultLocalSequence = [isolated.launch.fieldIndex];
+	for (let i = 0; i < 5; i++) isolated.handleInput(DOWN); // 0 -> 5 action
+	remoteDefaultLocalSequence.push(isolated.launch.fieldIndex);
+	isolated.handleInput(DOWN); // 5 -> 0 Start
+	remoteDefaultLocalSequence.push(isolated.launch.fieldIndex);
+	// Switch workspace picker from Local (index 0) to isolated remote workspace "ws" (index 1), then return focus to Start (0).
+	isolated.handleInput(DOWN); // 0 -> 1 workspace
+	isolated.handleInput("\r"); // open workspace picker
+	isolated.handleInput(DOWN); // Local -> Workspace
+	isolated.handleInput("\r"); // select Workspace (focus stays on workspace field 1)
+	isolated.handleInput(UP); // 1 -> 0 Start
 	const remoteSequence = [isolated.launch.fieldIndex];
 	isolated.handleInput(DOWN); // 0 -> 1 workspace (first field)
 	remoteSequence.push(isolated.launch.fieldIndex);
@@ -107,6 +119,13 @@ try {
 
 	const hostUnified = makeDashboard(hostUnifiedRemoteBackend);
 	await new Promise((resolve) => setTimeout(resolve, 15));
+	// Switch workspace picker from Local (index 0) to 7700K (remote host) (index 1), then return focus to Start (0).
+	hostUnified.handleInput(DOWN); // 0 -> 1 workspace
+	hostUnified.handleInput("\r"); // open workspace picker
+	hostUnified.handleInput(DOWN); // Local -> 7700K (remote host)
+	hostUnified.handleInput("\r"); // select 7700K (remote host)
+	await new Promise((resolve) => setTimeout(resolve, 15));
+	hostUnified.handleInput(UP); // 1 -> 0 Start
 	const hostUnifiedSequence = [hostUnified.launch.fieldIndex];
 	for (let i = 0; i < 6; i++) hostUnified.handleInput(DOWN); // 0 -> 1..6 (action)
 	hostUnifiedSequence.push(hostUnified.launch.fieldIndex);
@@ -123,6 +142,7 @@ try {
 	console.log(JSON.stringify({
 		localSequence,
 		localRendersWorkspace: localRenderedFields.some((line: string) => line.includes("workspace")),
+		remoteDefaultLocalSequence,
 		remoteSequence,
 		remoteRendersWorkspace: workspaceLineIdx >= 0,
 		remoteWorkspaceBeforeCwd: workspaceLineIdx >= 0 && cwdLineIdx > workspaceLineIdx,

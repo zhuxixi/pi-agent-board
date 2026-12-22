@@ -59,10 +59,10 @@ export const LOCAL_LAUNCH_DISPLAY_NAME = "Local (this machine)";
 export const HOST_UNIFIED_LAUNCH_TARGET = "__remote_host__";
 
 /**
- * Build workspace/target picker entries for the launch dialog (issues #332, #346).
- * When `hostUnified` is true, the remote workstation target appears first so
- * index 0 targets the remote host directly; registered workspaces follow, and
- * an explicit local opt-in entry is appended last.
+ * Build workspace/target picker entries for the launch dialog (issues #332, #346, #351).
+ * `Local (this machine)` appears first so local launch is the default initial
+ * target; when `hostUnified` is true the remote workstation target follows,
+ * then any registered remote workspaces.
  *
  * @param {Array<{ workspaceId: string, displayName?: string }>} remoteWorkspaces
  * @param {{ hasRemoteBackend?: boolean, hostUnified?: boolean, hostLabel?: string | null }} [opts]
@@ -88,14 +88,49 @@ export function buildLaunchWorkspaceChoices(remoteWorkspaces, { hasRemoteBackend
 		}]
 		: [];
 	return [
-		...hostChoice,
-		...remote,
 		{
 			workspaceId: LOCAL_LAUNCH_TARGET,
 			displayName: LOCAL_LAUNCH_DISPLAY_NAME,
 			kind: /** @type {"local"} */ ("local"),
 		},
+		...hostChoice,
+		...remote,
 	];
+}
+
+/**
+ * Choose the active workspace picker index and explicitLocal flag for a choice
+ * list and remembered/selected target id (issue #351).
+ *
+ * - Default (no saved target) or saved/selected Local picks Local with
+ *   `explicitLocal: true` so local launches work immediately with zero wait.
+ * - A remembered or selected remote target picks that entry when present; if
+ *   it has not loaded yet or is unavailable, stays fail-closed
+ *   (`explicitLocal: false`) so remote intent never silently falls back to local.
+ *
+ * @param {Array<{ workspaceId: string }>} choices
+ * @param {{ preferredTarget?: string | null, explicitLocal?: boolean }} [opts]
+ * @returns {{ workspaceIndex: number, explicitLocal: boolean }}
+ */
+export function selectLaunchWorkspaceTarget(choices, { preferredTarget = null, explicitLocal = false } = {}) {
+	if (!Array.isArray(choices) || choices.length === 0) {
+		return { workspaceIndex: 0, explicitLocal };
+	}
+	const localIdx = choices.findIndex((item) => item.workspaceId === LOCAL_LAUNCH_TARGET);
+	if (explicitLocal || !preferredTarget || preferredTarget === LOCAL_LAUNCH_TARGET) {
+		return {
+			workspaceIndex: localIdx >= 0 ? localIdx : 0,
+			explicitLocal: localIdx >= 0,
+		};
+	}
+	const preferredIdx = choices.findIndex((item) => item.workspaceId === preferredTarget);
+	if (preferredIdx >= 0) {
+		return { workspaceIndex: preferredIdx, explicitLocal: false };
+	}
+	return {
+		workspaceIndex: localIdx >= 0 ? localIdx : 0,
+		explicitLocal: false,
+	};
 }
 
 /**

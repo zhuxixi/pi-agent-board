@@ -323,3 +323,90 @@ test("Issue #346: createHostLaunchContextProvider caches CLI models, invalidates
 		(err) => err instanceof ApiProblem && err.status === 403 && err.code === "forbidden",
 	);
 });
+
+test("Issue #351: createHostLaunchContextProvider serves stale-while-revalidate on TTL expiry and supports warm()", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "ab-host-swr-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const boardRoot = join(dir, "board");
+	const homeDir = join(dir, "home");
+	const agentDir = join(homeDir, ".pi", "agent");
+	mkdirSync(boardRoot, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
+		defaultProvider: "deepseek",
+		defaultModel: "deepseek-flash",
+	}));
+
+	let nowMs = 1_750_000_000_000;
+	let cliCalls = 0;
+	let failNextCli = false;
+	let releaseSecondCall;
+	const secondCallGate = new Promise((resolve) => { releaseSecondCall = resolve; });
+	const provider = createHostLaunchContextProvider({
+		root: boardRoot,
+		homeDir,
+		agentDir,
+		cacheTtlMs: 60_000,
+		now: () => nowMs,
+		execFileImpl: async () => {
+			cliCalls += 1;
+			if (failNextCli) throw new Error("transient cli failure");
+			if (cliCalls === 1) {
+				return {
+					stdout: [
+						"provider  model           context  max-out  thinking  images",
+						"deepseek  deepseek-flash  1M       384K     yes       yes",
+					].join("\n"),
+				};
+			}
+			if (cliCalls === 2) await secondCallGate;
+			return {
+				stdout: [
+					"provider  model           context  max-out  thinking  images",
+					"deepseek  deepseek-flash  1M       384K     yes       yes",
+					"deepseek  deepseek-v5     1M       384K     yes       yes",
+				].join("\n"),
+			};
+		},
+	});
+
+	// warm() pre-populates the catalog so the first getContext() hits cache immediately.
+	await provider.warm();
+	assert.equal(cliCalls, 1);
+	const first = await provider.getContext();
+	assert.equal(cliCalls, 1);
+	assert.deepEqual(first.choices.map((c) => c.model.id), ["deepseek-flash"]);
+
+	// After TTL expires with unchanged config mtimes, getContext() returns cached catalog
+	// immediately (does not wait for secondCallGate) and kicks off background refresh.
+	nowMs += 61_000;
+	const staleHit = await provider.getContext();
+	assert.equal(cliCalls, 2);
+	assert.deepEqual(staleHit.choices.map((c) => c.model.id), ["deepseek-flash"]);
+
+	// Once the background refresh completes, subsequent getContext() serves the refreshed models.
+	releaseSecondCall();
+	await new Promise((r) => setTimeout(r, 10));
+	const refreshed = await provider.getContext();
+	assert.equal(cliCalls, 2);
+	assert.deepEqual(refreshed.choices.map((c) => c.model.id), ["deepseek-flash", "deepseek-v5"]);
+
+	// Failed SWR refresh retains good catalog and backs off for FAILED_CATALOG_RETRY_MS (30s).
+	nowMs += 61_000;
+	failNextCli = true;
+	const retained = await provider.getContext();
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(cliCalls, 3);
+	assert.deepEqual(retained.choices.map((c) => c.model.id), ["deepseek-flash", "deepseek-v5"]);
+	// Within 30s back-off window, repeat getContext() must NOT re-spawn CLI.
+	nowMs += 5_000;
+	await provider.getContext();
+	assert.equal(cliCalls, 3);
+	// After 30s back-off window elapses, SWR retries cleanly.
+	failNextCli = false;
+	nowMs += 30_000;
+	await provider.getContext();
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(cliCalls, 4);
+});

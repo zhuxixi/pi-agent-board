@@ -17,7 +17,8 @@ import { sanitizeTerminalText, THINKING_LEVELS } from "./protocol.mjs";
 import { hostAllowedRoots, resolveAllowedHostDirectory } from "./workspace-registry.mjs";
 
 const execFileAsync = promisify(execFile);
-const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_CACHE_TTL_MS = 30 * 60 * 1000;
+const FAILED_CATALOG_RETRY_MS = 30 * 1000;
 const LIST_MODELS_TIMEOUT_MS = 8_000;
 const LIST_MODELS_MAX_BUFFER = 2 * 1024 * 1024;
 const MAX_FAVORITES = 64;
@@ -462,12 +463,7 @@ export function createHostLaunchContextProvider({
 		].join(":");
 	}
 
-	async function loadCliModels() {
-		const stamp = configStamp();
-		const ts = now();
-		if (cachedCatalog && cachedCatalog.stamp === stamp && ts - cachedCatalog.fetchedAt < cacheTtlMs) {
-			return cachedCatalog;
-		}
+	function refreshCliModels(stamp) {
 		if (inFlightCatalog) return inFlightCatalog;
 		inFlightCatalog = (async () => {
 			let cliModels = [];
@@ -482,13 +478,43 @@ export function createHostLaunchContextProvider({
 			} catch {
 				cliFailed = true;
 			}
-			const next = { stamp, fetchedAt: now(), cliModels, cliFailed };
-			cachedCatalog = next;
+			const finishedAt = now();
+			const next = { stamp, fetchedAt: finishedAt, lastFailedAt: null, cliModels, cliFailed };
+			// Do not replace a good catalog with a transient CLI failure when config has not changed;
+			// stamp lastFailedAt so SWR backs off for FAILED_CATALOG_RETRY_MS instead of respawning on every call.
+			if (!cliFailed || !cachedCatalog || cachedCatalog.stamp !== stamp || cachedCatalog.cliFailed) {
+				cachedCatalog = next;
+			} else {
+				cachedCatalog = { ...cachedCatalog, lastFailedAt: finishedAt };
+			}
 			return next;
 		})().finally(() => {
 			inFlightCatalog = null;
 		});
 		return inFlightCatalog;
+	}
+
+	async function loadCliModels() {
+		const stamp = configStamp();
+		const ts = now();
+		if (cachedCatalog && cachedCatalog.stamp === stamp) {
+			const age = ts - cachedCatalog.fetchedAt;
+			if (!cachedCatalog.cliFailed) {
+				if (age < cacheTtlMs) return cachedCatalog;
+				// Stale-while-revalidate: return warm catalog immediately and refresh in background,
+				// respecting FAILED_CATALOG_RETRY_MS when the last background refresh failed.
+				if (cachedCatalog.lastFailedAt === null || ts - cachedCatalog.lastFailedAt >= FAILED_CATALOG_RETRY_MS) {
+					void refreshCliModels(stamp);
+				}
+				return cachedCatalog;
+			}
+			if (age < FAILED_CATALOG_RETRY_MS) return cachedCatalog;
+		}
+		return refreshCliModels(stamp);
+	}
+
+	function warm() {
+		return loadCliModels().catch(() => null);
 	}
 
 	function resolveRealHome() {
@@ -586,5 +612,5 @@ export function createHostLaunchContextProvider({
 		};
 	}
 
-	return { getContext };
+	return { getContext, warm };
 }
