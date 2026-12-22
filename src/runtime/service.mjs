@@ -4,7 +4,7 @@
  * safety rule. Pure node + core modules; the Pi-coupled bits (attach, dialogs) live in
  * the command handler. The pi invocation + runner path are injected (resolved in index.ts).
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { createConnection } from "node:net";
@@ -32,7 +32,7 @@ import { acquireOwnedViewLock, tryAcquireOwnedViewLock } from "../core/locks.mjs
 import { canFinalizeLegacyHost, canReplaceHost, classifyUnverifiableProcess, describeHostReplaceBlock, processIdentityState } from "../core/host-coordination.mjs";
 import { readProcessIdentityProbe, readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { modelRefAvailable } from "../core/model-ref.mjs";
-import { resolveLaunchModelPrefs } from "../core/session-launch-prefs.mjs";
+import { applyLaunchModelPrefs, inspectSessionLaunchCapabilities } from "../core/session-launch-prefs.mjs";
 import { ensureCoordinator, sendStateCommand, coordinatorDisabled } from "../core/coordinator-client.mjs";
 import { createDesyncEpisodeThrottle, rereadPair, statusRevisionDesynced } from "../core/status-consistency.mjs";
 import { commandRejectDiagnostic } from "../core/state-commands.mjs";
@@ -41,6 +41,8 @@ import * as P from "../core/paths.mjs";
 import {
 	claimHost,
 	createView,
+	findViewIdBySessionFile,
+	invalidateSessionFileIndex,
 	listRows,
 	loadRow,
 	readHost,
@@ -95,6 +97,50 @@ export const NOTICE_FLIP_GRACE_MS = 60_000;
 /** Events that may touch an open compaction window; anything else supersedes it (issue #297). */
 const COMPACTION_EVENTS = new Set(["session_before_compact", "session_compact", "session_compact_failed"]);
 
+const MAX_LAUNCH_PREFS_CACHE = 256;
+/**
+ * Bounded per-file cache of scanned session restore capabilities keyed by file
+ * fingerprint so repeated launches of large multi-MB sessions do not re-parse
+ * unchanged JSONL files (issue #354).
+ * @type {Map<string, { fingerprint: string, caps: { modelRestorable: boolean, thinkingRestorable: boolean } }>}
+ */
+const launchPrefsCapabilityCache = new Map();
+
+/** Test hook: clear the in-memory session launch-prefs capability cache. */
+export function clearLaunchPrefsCacheForTests() {
+	launchPrefsCapabilityCache.clear();
+}
+
+/** @param {string} sessionFile @returns {{ modelRestorable: boolean, thinkingRestorable: boolean }} */
+function readSessionLaunchCapabilitiesCached(sessionFile) {
+	if (!sessionFile) return { modelRestorable: false, thinkingRestorable: false };
+	let fingerprint;
+	try {
+		const st = statSync(sessionFile);
+		fingerprint = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+	} catch {
+		launchPrefsCapabilityCache.delete(sessionFile);
+		return { modelRestorable: false, thinkingRestorable: false };
+	}
+	const cached = launchPrefsCapabilityCache.get(sessionFile);
+	if (cached && cached.fingerprint === fingerprint) {
+		return cached.caps;
+	}
+	let text = null;
+	try {
+		text = readFileSync(sessionFile, "utf8");
+	} catch {
+		return { modelRestorable: false, thinkingRestorable: false };
+	}
+	const caps = inspectSessionLaunchCapabilities(text);
+	if (launchPrefsCapabilityCache.size >= MAX_LAUNCH_PREFS_CACHE && !launchPrefsCapabilityCache.has(sessionFile)) {
+		const oldest = launchPrefsCapabilityCache.keys().next().value;
+		if (oldest !== undefined) launchPrefsCapabilityCache.delete(oldest);
+	}
+	launchPrefsCapabilityCache.set(sessionFile, { fingerprint, caps });
+	return caps;
+}
+
 /**
  * Dynamic readers for the ladder constants above (issue #95 F4). Module-load-time
  * constants cannot see env set after import, so every ladder decision reads the
@@ -147,6 +193,7 @@ export function resolveAttachResolveTimeoutMs(env = process.env) {
  *   launchAutoState?: typeof launchAutoStateProcess,
  *   ptySupport?: (opts?: { refresh?: boolean, maxAgeMs?: number }) => { ok: boolean, reason?: string|null, issue?: any },
  *   pruneScreenLogs?: typeof pruneScreenLogs,
+ *   scheduleScreenLogGc?: boolean,
  *   randomId?: () => string,
  *   now?: () => number,
  *   acquireLock?: typeof acquireOwnedViewLock,
@@ -229,20 +276,24 @@ export function createService(opts) {
 	const pruneScreenLogsImpl = opts.pruneScreenLogs ?? pruneScreenLogs;
 	// Reclaim replay logs of long-ended views on dashboard startup. Deferred via
 	// setImmediate so the first frame is unaffected; any failure must not break
-	// the dashboard.
-	setImmediate(() => {
-		try {
-			const stats = pruneScreenLogsImpl(root, { retentionDays: readLaunchPrefs(root).screenLogRetentionDays });
-			// One JSONL record per pass that actually reclaimed something. `removed` is a
-			// one-time event per file, so records stay proportional to real usage.
-			// Persistent conditions (a permanent foreign dir, a recurring unlink failure)
-			// ride along as record fields but never trigger a record on their own —
-			// otherwise this file would itself grow without bound from routine opens.
-			if (stats && stats.removed > 0) {
-				appendLine(P.gcHistoryPath(root), JSON.stringify({ at: Date.now(), ...stats }));
-			}
-		} catch {}
-	}).unref?.();
+	// the dashboard. Callers that reuse or scope short-lived service instances
+	// (e.g. hosted children or cwd rebuilds) can opt out with
+	// `scheduleScreenLogGc: false` (issue #354).
+	if (opts.scheduleScreenLogGc !== false) {
+		setImmediate(() => {
+			try {
+				const stats = pruneScreenLogsImpl(root, { retentionDays: readLaunchPrefs(root).screenLogRetentionDays });
+				// One JSONL record per pass that actually reclaimed something. `removed` is a
+				// one-time event per file, so records stay proportional to real usage.
+				// Persistent conditions (a permanent foreign dir, a recurring unlink failure)
+				// ride along as record fields but never trigger a record on their own —
+				// otherwise this file would itself grow without bound from routine opens.
+				if (stats && stats.removed > 0) {
+					appendLine(P.gcHistoryPath(root), JSON.stringify({ at: Date.now(), ...stats }));
+				}
+			} catch {}
+		}).unref?.();
+	}
 
 	/**
 	 * Launch a run (dispatch or reply) against an existing view, updating its state to queued.
@@ -363,16 +414,14 @@ export function createService(opts) {
 	 * @returns {{ model: string|null, thinkingLevel: string|null, droppedModel: boolean, droppedThinking: boolean }}
 	 */
 	function resolveViewLaunchPrefs(meta) {
-		let text = null;
-		try {
-			text = existsSync(meta.sessionFile) ? readFileSync(meta.sessionFile, "utf8") : null;
-		} catch {
-			text = null;
+		const defaults = { model: meta.defaultModel ?? null, thinkingLevel: meta.defaultThinking ?? null };
+		// Fast path: when neither default is set, nothing can be withheld — skip
+		// reading and parsing potentially multi-MB session JSONL files (issue #354).
+		if (defaults.model === null && defaults.thinkingLevel === null) {
+			return { model: null, thinkingLevel: null, droppedModel: false, droppedThinking: false };
 		}
-		const prefs = resolveLaunchModelPrefs(
-			{ model: meta.defaultModel ?? null, thinkingLevel: meta.defaultThinking ?? null },
-			text,
-		);
+		const caps = readSessionLaunchCapabilitiesCached(meta.sessionFile);
+		const prefs = applyLaunchModelPrefs(defaults, caps);
 		if (prefs.droppedModel || prefs.droppedThinking) {
 			appendDiagnostic(root, meta.id, {
 				source: "service",
@@ -1066,7 +1115,17 @@ export function createService(opts) {
 
 	/** @param {string} sessionFile */
 	function rowForSession(sessionFile) {
-		return listRows(root, { includeArchived: true }).find((r) => samePath(r.meta.sessionFile, sessionFile)) ?? null;
+		if (!sessionFile) return null;
+		let viewId = findViewIdBySessionFile(root, sessionFile);
+		if (!viewId) return null;
+		let row = loadRow(root, viewId);
+		if (row && samePath(row.meta.sessionFile, sessionFile)) return row;
+		// Self-heal if an external process edited meta.sessionFile without touching roster.json.
+		invalidateSessionFileIndex(root);
+		viewId = findViewIdBySessionFile(root, sessionFile);
+		if (!viewId) return null;
+		row = loadRow(root, viewId);
+		return row && samePath(row.meta.sessionFile, sessionFile) ? row : null;
 	}
 
 	/**
@@ -2144,8 +2203,8 @@ export function createService(opts) {
 	 * the target rows are already at `processState: "exited"`.
 	 * @param {number} now
 	 */
-	async function noticeInterruptedBackgroundRuns(now) {
-		for (const row of listRows(root)) {
+	async function noticeInterruptedBackgroundRuns(now, rows = listRows(root)) {
+		for (const row of rows) {
 			const host = row.host;
 			if (row.meta.remote || !host || (host.state !== "exited" && host.state !== "failed") || row.hostAlive) continue;
 			const viewId = row.meta.id;
@@ -2846,9 +2905,10 @@ export function createService(opts) {
 		 */
 		async reconcile() {
 			const now = Date.now();
-			await noticeInterruptedBackgroundRuns(now);
+			const initialRows = listRows(root);
+			await noticeInterruptedBackgroundRuns(now, initialRows);
 			let fixed = 0;
-			for (const row of listRows(root)) {
+			for (const row of initialRows) {
 				if (row.meta.remote) continue;
 				const s = row.state;
 				const looksActive = s?.processState === "alive" || s?.semanticState === "queued" || s?.semanticState === "working";
@@ -2987,7 +3047,8 @@ export function createService(opts) {
 				}
 				fixed += 1;
 			}
-			for (const row of listRows(root)) {
+			const drainRows = fixed > 0 ? listRows(root) : initialRows;
+			for (const row of drainRows) {
 				if ((row.state?.followUps?.queuedCount ?? 0) > 0 && canAutoDrain(row)) {
 					// Delivery is ack-gated and async now (issue #70 A13); the queue
 					// item state, not this counter, records the outcome.

@@ -8,7 +8,10 @@ import * as P from "../src/core/paths.mjs";
 import { readCodeRefs, writeCodeRefs } from "../src/core/code-refs-store.mjs";
 import {
 	addToRoster,
+	clearSessionFileIndexForTests,
 	createView,
+	findViewIdBySessionFile,
+	invalidateSessionFileIndex,
 	listRows,
 	loadRow,
 	readLaunchPrefs,
@@ -325,6 +328,47 @@ test("listRows tolerates archived views with only meta.json", () => {
 		const all = listRows(root, { includeArchived: true });
 		assert.equal(all.length, 3);
 		assert.equal(all.filter((r) => r.meta.archived).length, 2);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("findViewIdBySessionFile resolves live and archived views, caches across lookups, and invalidates on writes (issue #354)", () => {
+	const root = freshRoot();
+	clearSessionFileIndexForTests();
+	try {
+		// Empty root without roster.json returns null cleanly.
+		assert.equal(findViewIdBySessionFile(root, "/nonexistent/session.jsonl"), null);
+		assert.equal(findViewIdBySessionFile(root, ""), null);
+
+		const live = createView(root, { id: "v-live", name: "live", cwd: "/r" });
+		const arch = createView(root, { id: "v-arch", name: "arch", cwd: "/r" });
+		arch.archived = true;
+		writeMeta(root, arch);
+
+		assert.equal(findViewIdBySessionFile(root, live.sessionFile), "v-live");
+		assert.equal(findViewIdBySessionFile(root, arch.sessionFile), "v-arch");
+		assert.equal(findViewIdBySessionFile(root, "/unmanaged/other.jsonl"), null);
+
+		// Adding a new view invalidates the cache immediately via writeRoster/writeMeta.
+		const added = createView(root, { id: "v-new", name: "new", cwd: "/r" });
+		assert.equal(findViewIdBySessionFile(root, added.sessionFile), "v-new");
+
+		// Explicit invalidation forces a rebuild.
+		invalidateSessionFileIndex(root);
+		assert.equal(findViewIdBySessionFile(root, live.sessionFile), "v-live");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("loadRow accepts preloadedMeta without re-reading meta.json (issue #354)", () => {
+	const root = freshRoot();
+	try {
+		const meta = createView(root, { id: "v-pre", name: "pre", cwd: "/r" });
+		const preloaded = { ...meta, name: "preloaded-sentinel" };
+		const row = loadRow(root, "v-pre", preloaded);
+		assert.equal(row.meta.name, "preloaded-sentinel");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

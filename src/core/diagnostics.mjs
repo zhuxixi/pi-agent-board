@@ -1,8 +1,33 @@
 /** Diagnostics JSONL helpers for Agent Board rows. */
+import { statSync } from "node:fs";
 import { atomicWrite, appendJsonl, readJsonl, readJsonlTail } from "./atomic.mjs";
 import * as P from "./paths.mjs";
 
 const SECRET_KEY_RE = /token|secret|password|authorization|api[_-]?key/i;
+const MAX_DIAGNOSTIC_SUMMARY_CACHE = 1024;
+
+/**
+ * Bounded per-file cache of summarized diagnostics keyed by file fingerprint
+ * (`dev:ino:mtimeMs:ctimeMs:size`) so `loadRow()` does not re-parse and redact
+ * unchanged 100KB+ `diagnostics.jsonl` files on every scan (issue #354).
+ * @type {Map<string, { fingerprint: string, summary: import("./types.mjs").DiagnosticSummary }>}
+ */
+const diagnosticSummaryCache = new Map();
+
+/** Test hook: clear the in-memory diagnostic summary cache. */
+export function clearDiagnosticSummaryCacheForTests() {
+	diagnosticSummaryCache.clear();
+}
+
+/** @param {string} file @returns {string|null} */
+function diagnosticFileFingerprint(file) {
+	try {
+		const st = statSync(file);
+		return `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+	} catch {
+		return null;
+	}
+}
 
 /**
  * @param {string} root
@@ -12,7 +37,9 @@ const SECRET_KEY_RE = /token|secret|password|authorization|api[_-]?key/i;
  */
 export function appendDiagnostic(root, viewId, patch = {}) {
 	const event = normalizeDiagnostic(viewId, patch);
-	appendJsonl(P.diagnosticsPath(root, viewId), event);
+	const file = P.diagnosticsPath(root, viewId);
+	appendJsonl(file, event);
+	diagnosticSummaryCache.delete(file);
 	return event;
 }
 
@@ -36,7 +63,9 @@ export function appendDiagnosticOnce(root, viewId, patch = {}, opts = {}) {
 			.some((e) => e.code === event.code && match.every((key) => e.details?.[key] === event.details?.[key]));
 		if (duplicate) return null;
 	}
-	appendJsonl(P.diagnosticsPath(root, viewId), event);
+	const file = P.diagnosticsPath(root, viewId);
+	appendJsonl(file, event);
+	diagnosticSummaryCache.delete(file);
 	return event;
 }
 
@@ -57,7 +86,9 @@ export function tailDiagnostics(root, viewId, opts = {}) {
 
 /** @param {string} root @param {string} viewId */
 export function clearDiagnostics(root, viewId) {
-	atomicWrite(P.diagnosticsPath(root, viewId), "");
+	const file = P.diagnosticsPath(root, viewId);
+	atomicWrite(file, "");
+	diagnosticSummaryCache.delete(file);
 	return { ok: true };
 }
 
@@ -99,9 +130,31 @@ export function summarizeDiagnostics(events) {
 	return summary;
 }
 
-/** @param {string} root @param {string} viewId */
-export function readDiagnosticSummary(root, viewId) {
-	return summarizeDiagnostics(readDiagnostics(root, viewId));
+/**
+ * @param {string} root
+ * @param {string} viewId
+ * @param {{ readEvents?: typeof readDiagnostics }} [opts]
+ * @returns {import("./types.mjs").DiagnosticSummary}
+ */
+export function readDiagnosticSummary(root, viewId, opts = {}) {
+	const file = P.diagnosticsPath(root, viewId);
+	const fingerprint = diagnosticFileFingerprint(file);
+	if (fingerprint === null) {
+		diagnosticSummaryCache.delete(file);
+		return emptyDiagnosticSummary();
+	}
+	const cached = diagnosticSummaryCache.get(file);
+	if (cached && cached.fingerprint === fingerprint) {
+		return { ...cached.summary };
+	}
+	const readEvents = opts.readEvents ?? readDiagnostics;
+	const summary = summarizeDiagnostics(readEvents(root, viewId));
+	if (diagnosticSummaryCache.size >= MAX_DIAGNOSTIC_SUMMARY_CACHE && !diagnosticSummaryCache.has(file)) {
+		const oldest = diagnosticSummaryCache.keys().next().value;
+		if (oldest !== undefined) diagnosticSummaryCache.delete(oldest);
+	}
+	diagnosticSummaryCache.set(file, { fingerprint, summary });
+	return { ...summary };
 }
 
 /** @param {string} viewId @param {any} patch @returns {import("./types.mjs").DiagnosticEvent} */

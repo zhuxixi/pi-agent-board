@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { formatFooterStatus, refreshFooterStatus } from "../src/core/footer-status.mjs";
+import { createReconcileThrottle, formatFooterStatus, refreshFooterStatus } from "../src/core/footer-status.mjs";
 
 const stubTheme = {
 	fg: (color, text) => `[${color}:${text}]`,
@@ -105,15 +105,77 @@ test("refreshFooterStatus: catches synchronous errors without breaking the sessi
 	assert.equal(ran, false);
 });
 
-test("src/index.ts delegates updateStatus through refreshFooterStatus with lazy reconcile/listRows (issue #353)", () => {
+test("createReconcileThrottle: rate-limits rapid calls, coalesces in-flight, recovers on error, and honors force (issue #354)", async () => {
+	let now = 10_000;
+	let calls = 0;
+	/** @type {Array<() => void>} */
+	const resolvers = [];
+	const throttle = createReconcileThrottle(() => {
+		calls += 1;
+		return new Promise((resolve) => resolvers.push(() => resolve(calls)));
+	}, { minIntervalMs: 2_000, now: () => now });
+
+	// First call starts immediately; second inside window is skipped.
+	const p1 = throttle.run();
+	assert.equal(calls, 1);
+	now += 500;
+	assert.equal(await throttle.run(), 0);
+	assert.equal(calls, 1);
+
+	// Even past minIntervalMs, a non-forced call skips while p1 is still in flight.
+	now += 3_000;
+	assert.equal(await throttle.run(), 0);
+	assert.equal(calls, 1);
+
+	// Forced call bypasses both interval and in-flight gates.
+	const pForced = throttle.run(true);
+	assert.equal(calls, 2);
+
+	// Resolving p1 alone must not clear in-flight while pForced is still running.
+	resolvers.shift()();
+	await p1;
+	now += 5_000;
+	assert.equal(await throttle.run(), 0);
+	assert.equal(calls, 2);
+
+	// Once pForced settles, the next non-forced call past window runs.
+	resolvers.shift()();
+	await pForced;
+	now += 2_000;
+	const p3 = throttle.run();
+	assert.equal(calls, 3);
+	resolvers.shift()();
+	await p3;
+
+	// Rejection/throw releases the in-flight counter so subsequent calls recover.
+	let failNext = true;
+	let errCalls = 0;
+	let t2 = 50_000;
+	const errThrottle = createReconcileThrottle(() => {
+		errCalls += 1;
+		if (failNext) {
+			failNext = false;
+			throw new Error("sync reconcile boom");
+		}
+		return Promise.resolve(1);
+	}, { minIntervalMs: 1_000, now: () => t2 });
+	await assert.rejects(() => errThrottle.run(), /sync reconcile boom/);
+	t2 += 1_000;
+	assert.equal(await errThrottle.run(), 1);
+	assert.equal(errCalls, 2);
+});
+
+test("src/index.ts delegates updateStatus through refreshFooterStatus with cached service and throttled reconcile (issue #353/#354)", () => {
 	const indexPath = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 	const source = readFileSync(indexPath, "utf8");
-	assert.match(source, /import\s*\{\s*refreshFooterStatus\s*\}\s*from\s*"\.\/core\/footer-status\.mjs"/);
-	const match = /const updateStatus = \(ctx: ExtensionContext\) => \{([\s\S]*?)\n\t\};/.exec(source);
+	assert.match(source, /import\s*\{\s*createExtensionServiceCache\s*\}\s*from\s*"\.\/core\/extension-service-cache\.mjs"/);
+	assert.match(source, /import\s*\{\s*createReconcileThrottle,\s*refreshFooterStatus\s*\}\s*from\s*"\.\/core\/footer-status\.mjs"/);
+	const match = /const updateStatus = \(ctx: ExtensionContext, opts\?: \{ forceReconcile\?: boolean \}\) => \{([\s\S]*?)\n\t\};/.exec(source);
 	assert.ok(match, "updateStatus definition must exist in src/index.ts");
 	const body = match[1];
 	assert.match(body, /refreshFooterStatus\(\{/);
 	assert.match(body, /isHostedChild,/);
-	assert.match(body, /reconcile:\s*\(\)\s*=>\s*serviceFor\(ctx\)\.reconcile\(\)/);
+	assert.match(body, /reconcile:\s*\(\)\s*=>\s*reconcileThrottle\.run\(/);
 	assert.match(body, /listRows:\s*\(\)\s*=>\s*listRows\(root\)/);
+	assert.match(source, /updateStatus\(ctx,\s*\{\s*forceReconcile:\s*true\s*\}\)/);
 });

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import { test, beforeEach } from "node:test";
-import { createService, shouldProbePtySupport } from "../src/runtime/service.mjs";
+import { clearLaunchPrefsCacheForTests, createService, shouldProbePtySupport } from "../src/runtime/service.mjs";
 import { isManualVerdict } from "../src/core/auto-state.mjs";
 import { foregroundPreviewCache } from "../src/core/foreground-preview-cache.mjs";
 import { foregroundProjectionCache } from "../src/core/foreground-projection-cache.mjs";
@@ -14,7 +14,7 @@ import { sendStateCommand } from "../src/core/coordinator-client.mjs";
 import { diagnoseNodePtyFailure } from "../src/core/pty-support.mjs";
 import { readJournal } from "../src/core/coordinator-journal.mjs";
 import * as P from "../src/core/paths.mjs";
-import { createView, readHost, readState, readStatus, writeHost, writeHostPid, writeLaunchPrefs, writeState, writeStatus } from "../src/core/store.mjs";
+import { createView, readHost, readState, readStatus, writeHost, writeHostPid, writeLaunchPrefs, writeMeta, writeState, writeStatus } from "../src/core/store.mjs";
 import { readFollowUpQueue } from "../src/core/follow-up-queue.mjs";
 import { readDiagnostics } from "../src/core/diagnostics.mjs";
 import { startCoordinator } from "../test-support/ensure-coordinator-helper.mjs";
@@ -3154,6 +3154,107 @@ test("issue #320 A4: a normal foreground turn through the real coordinator lands
 	} finally {
 		await coord.kill();
 		restore();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("issue #354: scheduleScreenLogGc:false opts out of construction-time screen log GC", async () => {
+	const root = freshRoot();
+	try {
+		const calls = [];
+		service(root, {
+			scheduleScreenLogGc: false,
+			pruneScreenLogs: (r, o) => calls.push([r, o]),
+		});
+		await new Promise((r) => setImmediate(r));
+		assert.equal(calls.length, 0, "scheduleScreenLogGc:false must not schedule pruneScreenLogs");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("issue #354: syncForegroundEvent on unmanaged session skips archived view artifacts and self-heals external meta edits", async () => {
+	const root = freshRoot();
+	try {
+		const archived = createView(root, { id: "arch1", name: "archived", cwd: "/r" });
+		archived.archived = true;
+		writeMeta(root, archived);
+		// Remove archived view's non-meta files and corrupt state.json if someone ever read it:
+		// unmanaged lookup must never need loadRow() on archived views.
+		const svc = service(root, { scheduleScreenLogGc: false });
+		assert.equal(await svc.syncForegroundEvent("/unmanaged/session.jsonl", { type: "agent_start" }), false);
+
+		// Matching archived view is still found via index (e.g. for adoptSession reuse).
+		const adopted = await svc.adoptSession({ sessionFile: archived.sessionFile });
+		assert.equal(adopted.ok, true);
+		assert.equal(adopted.reused, true);
+		assert.equal(adopted.viewId, "arch1");
+
+		// External meta.json edit (bypassing writeMeta) self-heals on mismatch.
+		const newPath = join(root, "sessions", "moved.jsonl");
+		const rawMeta = JSON.parse(readFileSync(P.metaPath(root, "arch1"), "utf8"));
+		rawMeta.sessionFile = newPath;
+		writeFileSync(P.metaPath(root, "arch1"), JSON.stringify(rawMeta));
+		// Old path must not match the moved view.
+		assert.equal(await svc.syncForegroundEvent(archived.sessionFile, { type: "agent_start" }), false);
+		// After self-heal invalidation, new path resolves cleanly.
+		assert.equal(await svc.syncForegroundEvent(newPath, { type: "agent_start" }), true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("issue #354: resolveViewLaunchPrefs fast-paths null defaults without reading sessionFile and caches scanned capabilities", async () => {
+	const root = freshRoot();
+	clearLaunchPrefsCacheForTests();
+	try {
+		// Null defaults must not need to scan the session file.
+		const metaNull = createView(root, { id: "vnull", name: "null-defaults", cwd: process.cwd(), defaultModel: null, defaultThinking: null });
+		writeFileSync(metaNull.sessionFile, "");
+		const captured = [];
+		const svc = service(root, {
+			scheduleScreenLogGc: false,
+			ptySupport: () => ({ ok: true }),
+			launchHost: (r, cfg) => {
+				captured.push(cfg);
+				return { pid: process.pid, configPath: "/no/cfg.json" };
+			},
+		});
+		const resNull = await svc.ensureHost(metaNull.id);
+		assert.equal(resNull.ok, true);
+		assert.equal(captured[0].model, null);
+		assert.equal(captured[0].thinkingLevel, null);
+
+		// Non-null defaults scan session JSONL, cache capabilities, and still emit diagnostics on drop.
+		const metaWithDefaults = createView(root, {
+			id: "vdef",
+			name: "with-defaults",
+			cwd: process.cwd(),
+			defaultModel: "prov/default-a",
+			defaultThinking: "high",
+		});
+		writeFileSync(
+			metaWithDefaults.sessionFile,
+			`${JSON.stringify({ type: "model_change", id: "e1", parentId: null, provider: "prov", modelId: "picked" })}\n${JSON.stringify({ type: "message", id: "e2", parentId: "e1", message: { role: "assistant", content: "hi" } })}\n`,
+		);
+		const run1 = await svc.ensureHost(metaWithDefaults.id);
+		assert.equal(run1.ok, true);
+		assert.equal(captured[1].model, null, "model dropped on first launch");
+		assert.equal(captured[1].thinkingLevel, "high");
+
+		// Mark exited and relaunch against the unchanged session file (cache hit) — diagnostic must still fire.
+		writeHost(root, {
+			version: 1, viewId: metaWithDefaults.id, mode: "pty", instanceId: "old",
+			runnerPid: null, childPid: null, socketPath: "", state: "exited",
+			startedAt: Date.now() - 5000, lastSeenAt: Date.now() - 4000, endedAt: Date.now() - 4000,
+			exitCode: 0, error: null, cols: 80, rows: 24, attachedClients: 0,
+		});
+		const run2 = await svc.ensureHost(metaWithDefaults.id);
+		assert.equal(run2.ok, true);
+		assert.equal(captured[2].model, null, "cached capability still drops model on relaunch");
+		const dropEvents = readDiagnostics(root, metaWithDefaults.id).filter((e) => e.code === "launch_prefs_from_session");
+		assert.equal(dropEvents.length, 2, "diagnostic recorded on both launches even with capability cache hit");
+	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
