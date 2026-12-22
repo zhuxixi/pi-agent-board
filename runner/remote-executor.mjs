@@ -75,6 +75,7 @@ async function main() {
 			handoff.server.once("error", reject);
 			handoff.server.listen({ fd }, resolve);
 		});
+		if (mode === "host-unified") void executor.warmLaunchContext?.();
 	} catch (error) {
 		retention?.stop();
 		await handoff?.close();

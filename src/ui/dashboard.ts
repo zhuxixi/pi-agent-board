@@ -11,7 +11,7 @@ import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorTheme, KeybindingsManager, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Key, matchesKey, parseKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { requestDashboardRender } from "../core/dashboard-render.mjs";
-import { readFoldedSections, saveFoldedSections } from "../core/dashboard-prefs.mjs";
+import { readFoldedSections, readLastLaunchTarget, saveFoldedSections, saveLastLaunchTarget } from "../core/dashboard-prefs.mjs";
 import { normalizeGenericStatusText } from "../core/derive.mjs";
 import { createFullscreenSelectionSettler } from "../core/fullscreen-selection.mjs";
 import { firstSentence, truncate } from "../core/heuristics.mjs";
@@ -41,6 +41,7 @@ import {
 	planPrewarm,
 	replyNotice,
 	resolveLaunchTarget,
+	selectLaunchWorkspaceTarget,
 } from "./dashboard-decisions.mjs";
 import { ensureCwdStatsSeeded, rankedCwdCandidates, recordCwdLaunch } from "../core/cwd-stats.mjs";
 import { filterRows, formatRemoteHostLabel, groupRowsByFolder, neighborAfterRemoval, rowState, stateGlyph } from "../core/rows.mjs";
@@ -146,11 +147,14 @@ interface LaunchState {
 	workspaces: Array<{ workspaceId: string; displayName?: string; kind?: "remote-host" | "remote" | "local" }>;
 	workspaceIndex: number;
 	explicitLocal: boolean;
+	selectedTargetId: string | null;
 	remoteLoading: boolean;
+	remoteContextInFlight: boolean;
 	remoteHostSupported: boolean;
 	remoteHostError: string | null;
 	remoteHomeDir: string | null;
 	remoteCwd: string;
+	remoteCwdOverridden: boolean;
 	remoteWorktree: boolean;
 	remoteFavorites: CwdCandidate[];
 	remoteChoices: LaunchChoice[];
@@ -159,6 +163,7 @@ interface LaunchState {
 	remoteThinking: ThinkingLevel;
 	remoteThinkingOptions: ThinkingLevel[];
 	remoteModelOverridden: boolean;
+	remoteThinkingOverridden: boolean;
 	remoteDirSeq: number;
 	remoteContextSeq: number;
 	remoteDirsLoading: boolean;
@@ -181,11 +186,13 @@ export interface DashboardDeps {
 		) => Promise<{ ok: boolean; viewId?: string; rowKey?: string; error?: string; hostMode?: "pty" | "json-runner"; fallbackReason?: string }> | { ok: boolean; viewId?: string; rowKey?: string; error?: string; hostMode?: "pty" | "json-runner"; fallbackReason?: string };
 		stop: (id: string, expectedRunId?: string) => ReturnType<Service["stop"]>;
 		prewarmHost?: (id: string) => Promise<{ ok?: boolean } | null> | { ok?: boolean } | null;
+		cachedWorkspaces?: () => unknown[];
 		workspaces?: () => Promise<unknown[]>;
 		mode?: () => string | null;
 		hasHostAccess?: () => boolean;
 		hostLabel?: () => string | null;
-		hostLaunchContext?: (cwd?: string) => Promise<{ supported: boolean; context: RemoteHostLaunchContext | null; error?: string }>;
+		cachedHostLaunchContext?: () => { supported: boolean; context: RemoteHostLaunchContext | null; fetchedAt?: number | null; stale?: boolean };
+		hostLaunchContext?: (cwd?: string, opts?: { maxAgeMs?: number }) => Promise<{ supported: boolean; context: RemoteHostLaunchContext | null; fromCache?: boolean; error?: string }>;
 		listHostDirs?: (prefix: string, limit?: number) => Promise<{ supported: boolean; suggestions: string[] }>;
 		attachTarget?: (id: string) => Promise<unknown>;
 		transcript?: (id: string) => Promise<ReturnType<typeof loadSessionView> & { truncated?: boolean }>;
@@ -233,6 +240,7 @@ export class DashboardComponent implements Component {
 	private inputNotice: InputNotice | null = null;
 	private launch: LaunchState | null = null;
 	private lastLaunchPrefs: { cwd: string | null; model: string | null; thinkingLevel: ThinkingLevel | null } | null = null;
+	private lastLaunchTarget: string | null = null;
 	/** First frame after mount must clear the screen: pi-tui's first render
 	 *  "assumes clean screen" (fullRender(false)) and overlays never get
 	 *  clearOnShrink — crash output / dirty bottoms would persist (issue #88). */
@@ -275,6 +283,7 @@ export class DashboardComponent implements Component {
 		// the component is new each open, so an inline notice cannot travel.
 		if (deps.initialNotice) this.notice(deps.initialNotice, "info");
 		this.foldedSections = new Set(readFoldedSections(deps.root));
+		this.lastLaunchTarget = readLastLaunchTarget(deps.root);
 		try {
 			this.lastLaunchPrefs = this.deps.service.getLaunchPrefs?.() ?? null;
 		} catch {
@@ -854,8 +863,15 @@ export class DashboardComponent implements Component {
 		if (matchesKey(data, Key.enter)) {
 			if (launch.picker === "workspace") {
 				const selected = launch.workspaces[launch.workspaceIndex];
+				launch.selectedTargetId = selected?.workspaceId ?? null;
 				launch.explicitLocal = selected?.workspaceId === LOCAL_LAUNCH_TARGET;
 				launch.picker = null;
+				if (selected?.workspaceId === HOST_UNIFIED_LAUNCH_TARGET && !launch.remoteContextInFlight) {
+					const cachedHost = this.deps.remoteBackend?.cachedHostLaunchContext?.();
+					if (!launch.remoteHostSupported || cachedHost?.stale !== false) {
+						this.revalidateRemoteHostContext(launch);
+					}
+				}
 				const nextFields = this.activeLaunchFields(launch);
 				const wsIdx = nextFields.indexOf("workspace");
 				launch.fieldIndex = wsIdx >= 0 ? wsIdx : 0;
@@ -901,7 +917,7 @@ export class DashboardComponent implements Component {
 			if (selectedThinking) {
 				if (usesRemoteModels) {
 					launch.remoteThinking = selectedThinking;
-					launch.remoteModelOverridden = true;
+					launch.remoteThinkingOverridden = true;
 				} else {
 					launch.thinking = selectedThinking;
 				}
@@ -1023,6 +1039,63 @@ export class DashboardComponent implements Component {
 		}
 	}
 
+	private applyLaunchWorkspaceChoices(
+		launch: LaunchState,
+		rawWorkspaces: Array<{ workspaceId: string; displayName?: string }>,
+		hostUnified: boolean,
+	): void {
+		const choices = buildLaunchWorkspaceChoices(rawWorkspaces, {
+			hasRemoteBackend: true,
+			hostUnified,
+			hostLabel: this.deps.remoteBackend?.hostLabel?.() ?? null,
+		});
+		launch.workspaces = choices;
+		const selection = selectLaunchWorkspaceTarget(choices, {
+			preferredTarget: launch.selectedTargetId,
+			explicitLocal: launch.explicitLocal,
+		});
+		launch.workspaceIndex = selection.workspaceIndex;
+		launch.explicitLocal = selection.explicitLocal;
+		this.clampLaunchFieldIndex(launch);
+	}
+
+	private revalidateRemoteHostContext(launch: LaunchState, opts: { force?: boolean } = {}): void {
+		const backend = this.deps.remoteBackend;
+		if (!backend?.hostLaunchContext) return;
+		const hadCache = launch.remoteHostSupported;
+		if (!hadCache) launch.remoteLoading = true;
+		launch.remoteContextInFlight = true;
+		const reqSeq = ++launch.remoteContextSeq;
+		const callOpts = !opts.force && hadCache ? { maxAgeMs: 30_000 } : undefined;
+		void backend.hostLaunchContext(undefined, callOpts).then((res) => {
+			if (this.launch !== launch || this.disposed || launch.remoteContextSeq !== reqSeq) return;
+			launch.remoteContextInFlight = false;
+			if (res?.supported && res.context) {
+				this.applyRemoteLaunchContext(launch, res.context, { preserveSelection: true });
+			} else if (res && res.supported === false) {
+				// Older server without /v1/host/launch-context: degrade gracefully to workspace-only choices.
+				launch.remoteHostSupported = false;
+				const remoteOnly = launch.workspaces
+					.filter((item) => item.kind === "remote")
+					.map(({ workspaceId, displayName }) => ({ workspaceId, displayName }));
+				this.applyLaunchWorkspaceChoices(launch, remoteOnly, false);
+			} else if (!launch.remoteHostSupported) {
+				launch.remoteHostError = res?.error ?? "Remote host context unavailable";
+			}
+			launch.remoteLoading = false;
+			this.clampLaunchFieldIndex(launch);
+			this.tui.requestRender();
+		}).catch(() => {
+			if (this.launch !== launch || this.disposed || launch.remoteContextSeq !== reqSeq) return;
+			launch.remoteContextInFlight = false;
+			if (!launch.remoteHostSupported) {
+				launch.remoteHostError = "Remote host context unavailable";
+			}
+			launch.remoteLoading = false;
+			this.tui.requestRender();
+		});
+	}
+
 	private openLaunchDialog(): void {
 		const prompt = this.input.trim();
 		if (!prompt) return this.toListMode();
@@ -1036,61 +1109,41 @@ export class DashboardComponent implements Component {
 		this.launch = launch;
 		this.mode = "launch";
 		const backend = this.deps.remoteBackend;
-		if (backend?.workspaces) {
-			launch.remoteLoading = true;
-			void backend.workspaces().then(async (items) => {
-				if (this.launch !== launch || this.disposed) return;
-				const rawWorkspaces = items as Array<{ workspaceId: string; displayName?: string }>;
-				const hostAccess = backend.hasHostAccess?.() === true;
-				const hostLabel = backend.hostLabel?.() ?? null;
-				const wantsHostContext = hostAccess && typeof backend.hostLaunchContext === "function";
-				const applyWorkspaceChoices = (hostUnified: boolean) => {
-					const choices = buildLaunchWorkspaceChoices(rawWorkspaces, {
-						hasRemoteBackend: true,
-						hostUnified,
-						hostLabel,
-					});
-					launch.workspaces = choices;
-					if (launch.explicitLocal) {
-						const localIdx = choices.findIndex((item) => item.workspaceId === LOCAL_LAUNCH_TARGET);
-						launch.workspaceIndex = localIdx >= 0 ? localIdx : 0;
-					} else {
-						launch.workspaceIndex = 0;
+		if (backend) {
+			const wantsHostContextNow = backend.hasHostAccess?.() === true && typeof backend.hostLaunchContext === "function";
+			if (wantsHostContextNow) {
+				const cachedHost = backend.cachedHostLaunchContext?.();
+				if (!cachedHost?.context || cachedHost.stale !== false) {
+					this.revalidateRemoteHostContext(launch);
+				}
+			}
+			if (backend.workspaces) {
+				if (!launch.explicitLocal && !launch.remoteHostSupported && this.currentLaunchTarget(launch).target === "blocked") {
+					launch.remoteLoading = true;
+				}
+				void backend.workspaces().then((items) => {
+					if (this.launch !== launch || this.disposed) return;
+					const rawWorkspaces = items as Array<{ workspaceId: string; displayName?: string }>;
+					const hostAccess = backend.hasHostAccess?.() === true;
+					const wantsHostContext = hostAccess && typeof backend.hostLaunchContext === "function";
+					this.applyLaunchWorkspaceChoices(launch, rawWorkspaces, wantsHostContext);
+					if (wantsHostContext && !launch.remoteContextInFlight) {
+						const cachedHost = backend.cachedHostLaunchContext?.();
+						if (!launch.remoteHostSupported || cachedHost?.stale !== false) {
+							this.revalidateRemoteHostContext(launch);
+						}
+					}
+					if (!launch.remoteContextInFlight) {
+						launch.remoteLoading = false;
 					}
 					this.clampLaunchFieldIndex(launch);
-				};
-				applyWorkspaceChoices(wantsHostContext);
-				this.tui.requestRender();
-
-				if (wantsHostContext) {
-					const reqSeq = ++launch.remoteContextSeq;
-					try {
-						const res = await backend.hostLaunchContext!();
-						if (this.launch !== launch || this.disposed || launch.remoteContextSeq !== reqSeq) return;
-						if (res?.supported && res.context) {
-							this.applyRemoteLaunchContext(launch, res.context, { preserveSelection: false });
-						} else if (res && res.supported === false) {
-							// Older server without /v1/host/launch-context: degrade gracefully to workspace-only choices.
-							launch.remoteHostSupported = false;
-							applyWorkspaceChoices(false);
-						} else {
-							launch.remoteHostSupported = false;
-							launch.remoteHostError = res?.error ?? "Remote host context unavailable";
-						}
-					} catch {
-						if (this.launch !== launch || this.disposed) return;
-						launch.remoteHostSupported = false;
-						launch.remoteHostError = "Remote host context unavailable";
-					}
-				}
-				launch.remoteLoading = false;
-				this.clampLaunchFieldIndex(launch);
-				this.tui.requestRender();
-			}).catch(() => {
-				if (this.launch !== launch || this.disposed) return;
-				launch.remoteLoading = false;
-				this.tui.requestRender();
-			});
+					this.tui.requestRender();
+				}).catch(() => {
+					if (this.launch !== launch || this.disposed) return;
+					if (!launch.remoteContextInFlight) launch.remoteLoading = false;
+					this.tui.requestRender();
+				});
+			}
 		}
 		this.inputNotice = null;
 	}
@@ -1100,10 +1153,11 @@ export class DashboardComponent implements Component {
 		context: RemoteHostLaunchContext,
 		opts: { preserveSelection?: boolean } = {},
 	): void {
+		const preserve = opts.preserveSelection === true;
 		launch.remoteHostSupported = true;
 		launch.remoteHostError = null;
 		launch.remoteHomeDir = typeof context.homeDir === "string" && context.homeDir ? context.homeDir : null;
-		if (!opts.preserveSelection || !launch.remoteCwd) {
+		if (!preserve || !launch.remoteCwd || !launch.remoteCwdOverridden) {
 			launch.remoteCwd = typeof context.defaultCwd === "string" && context.defaultCwd
 				? context.defaultCwd
 				: (launch.remoteHomeDir ?? "");
@@ -1112,8 +1166,8 @@ export class DashboardComponent implements Component {
 		launch.remoteChoices = Array.isArray(context.choices) ? context.choices : [];
 		launch.remoteScopeSource = context.scopeSource === "scoped" ? "scoped" : "all";
 
-		const keepManual = opts.preserveSelection === true && launch.remoteModelOverridden;
-		const preferredRef = keepManual && launch.remoteModel
+		const keepManualModel = preserve && launch.remoteModelOverridden;
+		const preferredRef = keepManualModel && launch.remoteModel
 			? canonicalModelRef(launch.remoteModel)
 			: (context.defaultModel ?? null);
 		const matchedChoice = preferredRef
@@ -1122,9 +1176,12 @@ export class DashboardComponent implements Component {
 		const selectedChoice = matchedChoice ?? launch.remoteChoices[0] ?? null;
 		launch.remoteModel = selectedChoice?.model ?? null;
 		const fallbackThinking = context.defaultThinking ?? "off";
-		const thinkingBase = keepManual
-			? (matchedChoice?.thinkingLevel ?? launch.remoteThinking ?? fallbackThinking)
-			: (matchedChoice?.thinkingLevel ?? fallbackThinking);
+		const keepManualThinking = preserve && launch.remoteThinkingOverridden;
+		const thinkingBase = keepManualThinking
+			? launch.remoteThinking
+			: (keepManualModel
+				? (matchedChoice?.thinkingLevel ?? launch.remoteThinking ?? fallbackThinking)
+				: (matchedChoice?.thinkingLevel ?? fallbackThinking));
 		launch.remoteThinkingOptions = supportedThinkingLevels(launch.remoteModel) as ThinkingLevel[];
 		launch.remoteThinking = clampThinkingLevel(launch.remoteModel, thinkingBase, fallbackThinking);
 	}
@@ -1182,6 +1239,7 @@ export class DashboardComponent implements Component {
 		const launch = this.launch;
 		if (!launch) return;
 		launch.remoteCwd = cwd;
+		launch.remoteCwdOverridden = true;
 		const fields = this.activeLaunchFields(launch);
 		const cwdIdx = fields.indexOf("cwd");
 		if (cwdIdx >= 0) launch.fieldIndex = cwdIdx;
@@ -1270,7 +1328,14 @@ export class DashboardComponent implements Component {
 		const thinkingIndex = Math.max(0, thinkingOptions.indexOf(thinking));
 		const initialHostUnified = this.deps.remoteBackend?.hasHostAccess?.() === true
 			&& typeof this.deps.remoteBackend?.hostLaunchContext === "function";
-		return {
+		const cachedWorkspaces = (this.deps.remoteBackend?.cachedWorkspaces?.() ?? []) as Array<{ workspaceId: string; displayName?: string }>;
+		const workspaces = buildLaunchWorkspaceChoices(cachedWorkspaces, {
+			hasRemoteBackend: Boolean(this.deps.remoteBackend),
+			hostUnified: initialHostUnified,
+			hostLabel: this.deps.remoteBackend?.hostLabel?.() ?? null,
+		});
+		const selection = selectLaunchWorkspaceTarget(workspaces, { preferredTarget: this.lastLaunchTarget });
+		const state: LaunchState = {
 			fieldIndex: 0,
 			picker: null,
 			action: "background",
@@ -1289,18 +1354,17 @@ export class DashboardComponent implements Component {
 			thinking,
 			thinkingOptions,
 			thinkingIndex,
-			workspaces: buildLaunchWorkspaceChoices([], {
-				hasRemoteBackend: Boolean(this.deps.remoteBackend),
-				hostUnified: initialHostUnified,
-				hostLabel: this.deps.remoteBackend?.hostLabel?.() ?? null,
-			}),
-			workspaceIndex: 0,
-			explicitLocal: false,
+			workspaces,
+			workspaceIndex: selection.workspaceIndex,
+			explicitLocal: selection.explicitLocal,
+			selectedTargetId: this.lastLaunchTarget,
 			remoteLoading: false,
+			remoteContextInFlight: false,
 			remoteHostSupported: false,
 			remoteHostError: null,
 			remoteHomeDir: null,
 			remoteCwd: "",
+			remoteCwdOverridden: false,
 			remoteWorktree: false,
 			remoteFavorites: [],
 			remoteChoices: [],
@@ -1309,11 +1373,19 @@ export class DashboardComponent implements Component {
 			remoteThinking: "off",
 			remoteThinkingOptions: ["off"],
 			remoteModelOverridden: false,
+			remoteThinkingOverridden: false,
 			remoteDirSeq: 0,
 			remoteContextSeq: 0,
 			remoteDirsLoading: false,
 			remoteDirDebounceTimer: null,
 		};
+		if (initialHostUnified) {
+			const cachedHost = this.deps.remoteBackend?.cachedHostLaunchContext?.();
+			if (cachedHost?.supported && cachedHost.context) {
+				this.applyRemoteLaunchContext(state, cachedHost.context, { preserveSelection: false });
+			}
+		}
+		return state;
 	}
 
 	private openLaunchPicker(picker: Exclude<LaunchPicker, null>, seed?: string): void {
@@ -1378,11 +1450,16 @@ export class DashboardComponent implements Component {
 		next.workspaces = prev.workspaces;
 		next.workspaceIndex = prev.workspaceIndex;
 		next.explicitLocal = prev.explicitLocal;
-		next.remoteLoading = prev.remoteLoading;
+		next.selectedTargetId = prev.selectedTargetId;
+		// Any in-flight async load bound to `prev` will bail out once `this.launch`
+		// changes to `next`, so clear the in-flight/loading flags on `next`.
+		next.remoteLoading = false;
+		next.remoteContextInFlight = false;
 		next.remoteHostSupported = prev.remoteHostSupported;
 		next.remoteHostError = prev.remoteHostError;
 		next.remoteHomeDir = prev.remoteHomeDir;
 		next.remoteCwd = prev.remoteCwd;
+		next.remoteCwdOverridden = prev.remoteCwdOverridden;
 		next.remoteWorktree = prev.remoteWorktree;
 		next.remoteFavorites = prev.remoteFavorites;
 		next.remoteChoices = prev.remoteChoices;
@@ -1391,6 +1468,7 @@ export class DashboardComponent implements Component {
 		next.remoteThinking = prev.remoteThinking;
 		next.remoteThinkingOptions = prev.remoteThinkingOptions;
 		next.remoteModelOverridden = prev.remoteModelOverridden;
+		next.remoteThinkingOverridden = prev.remoteThinkingOverridden;
 		next.remoteDirSeq = prev.remoteDirSeq;
 		next.remoteContextSeq = prev.remoteContextSeq;
 		const fields = this.activeLaunchFields(next);
@@ -1503,6 +1581,17 @@ export class DashboardComponent implements Component {
 				this.notice(this.launch?.remoteHostError ?? "Remote host directory not loaded yet", "warn");
 				this.refresh();
 				return;
+			}
+		}
+		if (this.deps.remoteBackend) {
+			const confirmedTargetId = launchTarget.target === "local"
+				? LOCAL_LAUNCH_TARGET
+				: (launchTarget.target === "remote-host" ? HOST_UNIFIED_LAUNCH_TARGET : launchTarget.workspaceId);
+			this.lastLaunchTarget = confirmedTargetId;
+			try {
+				saveLastLaunchTarget(this.deps.root, confirmedTargetId);
+			} catch {
+				/* best effort: preference persistence must never block dispatch */
 			}
 		}
 		const launchCwd = isRemoteDispatch

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { readCwdStats } from "../src/core/cwd-stats.mjs";
+import { readLastLaunchTarget, saveLastLaunchTarget } from "../src/core/dashboard-prefs.mjs";
 import { DashboardComponent } from "../src/ui/dashboard.ts";
 import { PtyAttachComponent } from "../src/ui/pty-attach.ts";
 import { EventEmitter } from "node:events";
@@ -159,7 +160,9 @@ try {
 	await sleep(20);
 	const remotePrewarmCallsAfterHover = [...remotePrewarmCalls];
 
-	// 1. Remote backend configured, but workspaces have not loaded yet -> refuse silent local fallback.
+	// 1. Remote backend configured and last target was remote workspace "ws", but workspaces have not loaded yet -> refuse silent local fallback.
+	saveLastLaunchTarget(root, "ws");
+	dashboard.lastLaunchTarget = "ws";
 	dashboard.setInput("run remotely");
 	dashboard.openLaunchDialog();
 	dashboard.confirmLaunch();
@@ -176,7 +179,8 @@ try {
 	const selectedAfterRemoteDispatch = dashboard.selectedId;
 	const localCwdStatsCountAfterRemoteDispatch = Object.keys(readCwdStats(root).entries).length;
 
-	// 3. Explicit "Local (this machine)" opt-in survives delayed remote workspaces resolution and selectLaunchCwd.
+	// 3. Explicit "Local (this machine)" opt-in survives delayed remote workspaces resolution and selectLaunchCwd,
+	// and persists __local__ as the remembered launch target.
 	workspacesDelayMs = 30;
 	dashboard.setInput("run locally on purpose");
 	dashboard.openLaunchDialog();
@@ -194,6 +198,7 @@ try {
 	await sleep(20);
 	const localDispatchesAfterExplicitOptIn = localDispatches;
 	const explicitLocalDispatchCwd = localDispatchCwds.at(-1) ?? null;
+	const rememberedTargetAfterLocalLaunch = readLastLaunchTarget(root);
 
 	// 4. confirmDoneSelection counts skipped among local rows only (not remote rows already excluded).
 	dashboard.mode = "select";
@@ -224,8 +229,10 @@ try {
 
 	dashboard.dispose();
 
-	// 7. Host-unified remote launch dialog (issue #346): remote target first, remote favorites & live dir browse,
-	// project-scoped remote models/thinking, worktree toggle, local target switch, and remote start & attach.
+	// 7. Host-unified remote launch dialog (issues #346, #351): defaults to Local (this machine) on fresh root,
+	// switches to remote host for remote favorites & live dir browse, project-scoped remote models/thinking,
+	// worktree toggle, remembers remote target across reopen, and switches back to Local cleanly.
+	const hostRoot = mkdtempSync(join(tmpdir(), "dashboard-host-ux-"));
 	const hostContextCwds: Array<string | undefined> = [];
 	const hostDirPrefixes: string[] = [];
 	const hostDispatches: Array<{ text: string; opts: any }> = [];
@@ -295,15 +302,24 @@ try {
 	const hostDash: any = new DashboardComponent(tui, theme, {} as never, (result) => { doneResults.push(result); }, {
 		service,
 		remoteBackend: hostUnifiedBackend,
-		root,
+		root: hostRoot,
 		defaultCwd: root,
 		availableModels: [{ provider: "local-prov", id: "local-model", reasoning: false }],
 		currentModel: { provider: "local-prov", id: "local-model", reasoning: false },
 		currentThinkingLevel: "off",
 	});
+	// Fresh root starts on Local (this machine) by default!
 	hostDash.setInput("run on 7700k");
 	hostDash.openLaunchDialog();
 	await sleep(30);
+	const hostDialogDefaultLocal = hostDash.renderLaunch(120).join("\n");
+
+	// Switch workspace (field 1) down from Local (0) to 7700K (remote host) (1).
+	hostDash.launch.fieldIndex = 1;
+	hostDash.activateLaunchField();
+	hostDash.handleLaunchKey("\x1b[B");
+	hostDash.handleLaunchKey("\r");
+	await sleep(20);
 	const hostDialogInitial = hostDash.renderLaunch(120).join("\n");
 
 	// Open cwd picker (field 2), type a non-favorite path to trigger remote dir browse, then select it.
@@ -323,17 +339,101 @@ try {
 	hostDash.activateLaunchField();
 	hostDash.confirmLaunch();
 	await sleep(20);
+	const rememberedTargetAfterRemoteHost = readLastLaunchTarget(hostRoot);
 
-	// Re-open dialog, switch workspace (field 1) to Local (this machine), verify local values appear!
+	// Re-open dialog: remembered remote target starts directly on 7700K (remote host)!
 	hostDash.setInput("run on laptop");
 	hostDash.openLaunchDialog();
 	await sleep(30);
+	const hostDialogReopenedRemembersRemote = hostDash.renderLaunch(120).join("\n");
+
+	// Switch workspace (field 1) up to Local (this machine), verify local values appear!
 	hostDash.launch.fieldIndex = 1;
 	hostDash.activateLaunchField();
-	hostDash.handleLaunchKey("\x1b[B"); // down to Local (this machine)
+	hostDash.handleLaunchKey("\x1b[A"); // up to Local (this machine)
 	hostDash.handleLaunchKey("\r");
 	const hostDialogSwitchedLocal = hostDash.renderLaunch(120).join("\n");
 	hostDash.dispose();
+
+	// 8. Instant cached render + non-clobbering background SWR revalidation (issue #351).
+	let releaseSlowSwr: (() => void) | null = null;
+	const slowSwrGate = new Promise<void>((resolve) => { releaseSlowSwr = resolve; });
+	const cachedHostBackend: any = {
+		...hostUnifiedBackend,
+		cachedWorkspaces: () => [],
+		cachedHostLaunchContext: () => ({
+			supported: true,
+			stale: true,
+			fetchedAt: 1000,
+			context: {
+				homeDir: "/home/elling",
+				defaultCwd: "/home/elling/cached-proj",
+				favorites: [{ path: "/home/elling/cached-proj", count: 3 }],
+				defaultModel: "deepseek/deepseek-flash",
+				defaultThinking: "high",
+				scopeSource: "scoped",
+				choices: [
+					{ model: { provider: "deepseek", id: "deepseek-flash", reasoning: true } },
+					{ model: { provider: "zai-coding-cn", id: "glm-5.4", reasoning: true } },
+				],
+				thinkingOptions: ["off", "low", "medium", "high", "max"],
+			},
+		}),
+		hostLaunchContext: async () => {
+			await slowSwrGate;
+			return {
+				supported: true,
+				context: {
+					homeDir: "/home/elling",
+					defaultCwd: "/home/elling/fresh-proj",
+					favorites: [
+						{ path: "/home/elling/fresh-proj", count: 9 },
+						{ path: "/home/elling/cached-proj", count: 3 },
+					],
+					defaultModel: "deepseek/deepseek-flash",
+					defaultThinking: "low",
+					scopeSource: "scoped",
+					choices: [
+						{ model: { provider: "deepseek", id: "deepseek-flash", reasoning: true } },
+						{ model: { provider: "zai-coding-cn", id: "glm-5.4", reasoning: true } },
+					],
+					thinkingOptions: ["off", "low", "medium", "high", "max"],
+				},
+			};
+		},
+	};
+	// hostRoot already remembers __remote_host__ from step 7.
+	const swrDash: any = new DashboardComponent(tui, theme, {} as never, () => {}, {
+		service,
+		remoteBackend: cachedHostBackend,
+		root: hostRoot,
+		defaultCwd: root,
+		availableModels: [{ provider: "local-prov", id: "local-model", reasoning: false }],
+		currentModel: { provider: "local-prov", id: "local-model", reasoning: false },
+		currentThinkingLevel: "off",
+	});
+	swrDash.setInput("swr test");
+	swrDash.openLaunchDialog();
+	// Immediately (0ms, BEFORE slowSwrGate resolves!) cached remote cwd/model/thinking render with no spinner!
+	const swrImmediateRender = swrDash.renderLaunch(120).join("\n");
+	const swrImmediateLoading = swrDash.launch?.remoteLoading === true;
+	// User manually picks glm-5.4, thinking=max, and manual cwd while SWR is still in flight.
+	swrDash.selectRemoteLaunchModel({ model: { provider: "zai-coding-cn", id: "glm-5.4", reasoning: true } });
+	swrDash.launch.remoteThinking = "max";
+	swrDash.launch.remoteThinkingOverridden = true;
+	swrDash.launch.remoteCwd = "/home/elling/manual-dir";
+	swrDash.launch.remoteCwdOverridden = true;
+	// Now let SWR resolve: favorites update, but manual cwd/model/thinking must NOT be clobbered.
+	releaseSlowSwr?.();
+	await sleep(30);
+	const swrAfterRefresh = {
+		cwd: swrDash.launch?.remoteCwd,
+		model: swrDash.launch?.remoteModel ? `${swrDash.launch.remoteModel.provider}/${swrDash.launch.remoteModel.id}` : null,
+		thinking: swrDash.launch?.remoteThinking,
+		favoritePaths: (swrDash.launch?.remoteFavorites ?? []).map((f: any) => f.path),
+	};
+	swrDash.dispose();
+	rmSync(hostRoot, { recursive: true, force: true });
 
 	console.log(JSON.stringify({
 		localDispatchesWhenMissingWorkspace,
@@ -346,6 +446,7 @@ try {
 		localDispatchesAfterExplicitOptIn,
 		explicitLocalDispatchCwd,
 		expectedAltCwd: altCwd,
+		rememberedTargetAfterLocalLaunch,
 		remoteOriginRowLine,
 		remoteRowLine,
 		remoteFolderHeaderLine,
@@ -358,14 +459,20 @@ try {
 		renderedWithRemoteError,
 		renderedWithRemoteErrorWhileConnected,
 		renderedAfterRemoteRecovery,
+		hostDialogDefaultLocal,
 		hostDialogInitial,
 		hostCwdFavoritesRender,
 		hostDialogAfterRemoteCwd,
+		rememberedTargetAfterRemoteHost,
+		hostDialogReopenedRemembersRemote,
 		hostDialogSwitchedLocal,
 		hostContextCwds,
 		hostDirPrefixes,
 		hostDispatches,
 		hostDoneResults: doneResults,
+		swrImmediateRender,
+		swrImmediateLoading,
+		swrAfterRefresh,
 	}));
 } finally {
 	rmSync(root, { recursive: true, force: true });

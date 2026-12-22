@@ -1269,6 +1269,7 @@ export function createExecutorAdapter({
 				? { ...event, payload: projectLegacySnapshot(event.payload) } : event) };
 		},
 		listSessions, readTranscript, resolveAllowedRepo, resolveAllowedDir, hostLaunchContext, listHostDirs, prewarmSession, recoverOperations, observations, openAttachChannel,
+		warmLaunchContext: () => (isHostUnified && typeof launchContextProvider?.warm === "function" ? launchContextProvider.warm() : Promise.resolve(null)),
 		hostedObservations: (sessionId) => readQueue(sessionId).observations ?? executorStore.listHostedObservations(generation, sessionId),
 		resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
 	};
