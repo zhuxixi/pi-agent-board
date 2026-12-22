@@ -310,10 +310,62 @@ test("classifyLeaseOwner: unparseable, token-less, and pid-less owners never rec
 	assert.equal(classifyLeaseOwner({ identity: { pid: 1, startToken: "s" }, startedAt: 0 }, FIXED_NOW, livePid), "busy", "live-holder path keeps busy even without a token");
 });
 
-test("classifyLeaseOwner: null startToken (non-Linux) uses the identity-less fallback", () => {
-	const stale = { token: "t", pid: DEAD_PID, identity: { pid: DEAD_PID, startToken: null }, startedAt: FIXED_NOW - 10 * 60_000 };
+test("classifyLeaseOwner: null startToken (darwin/win32) reclaims dead pid immediately while keeping live-pid gate (issue #353)", () => {
+	const fresh = { token: "t", pid: DEAD_PID, identity: { pid: DEAD_PID, startToken: null }, startedAt: FIXED_NOW };
+	const stale = { ...fresh, startedAt: FIXED_NOW - 10 * 60_000 };
+	assert.equal(classifyLeaseOwner(fresh, FIXED_NOW, deadPid), "reclaim", "provably dead pid with structured identity must not stall 5 minutes");
 	assert.equal(classifyLeaseOwner(stale, FIXED_NOW, deadPid), "reclaim");
-	assert.equal(classifyLeaseOwner({ ...stale, startedAt: FIXED_NOW }, FIXED_NOW, deadPid), "blocked");
+	assert.equal(classifyLeaseOwner(fresh, FIXED_NOW, livePid), "blocked", "live pid without startToken stays conservative while young");
+	assert.equal(classifyLeaseOwner(stale, FIXED_NOW, livePid), "busy", "live pid without startToken stays busy once aged");
+	const noToken = { pid: DEAD_PID, identity: { pid: DEAD_PID, startToken: null }, startedAt: FIXED_NOW };
+	assert.equal(classifyLeaseOwner(noToken, FIXED_NOW, deadPid), "blocked", "missing token must still refuse quarantine reclaim");
+});
+
+test("fresh darwin/win32 short-hold leases (startToken: null) with a dead pid reclaim immediately (issue #353)", () => {
+	const root = freshRoot();
+	try {
+		for (const lockName of ["host-meta", "host-start"]) {
+			const lockPath = P.viewLockPath(root, "v1", lockName);
+			mkdirSync(lockPath, { recursive: true });
+			writeFileSync(join(lockPath, "owner.json"), JSON.stringify({
+				token: `crashed-${lockName}`,
+				pid: DEAD_PID,
+				identity: { pid: DEAD_PID, startToken: null },
+				startedAt: Date.now(),
+			}));
+			const got = tryAcquireOwnedViewLock(root, "v1", lockName, {
+				identity: { pid: process.pid, startToken: null },
+			});
+			assert.equal(got.acquired, true, `fresh crashed ${lockName} lease must recover immediately`);
+			assert.equal(got.lease.reclaimed?.ownerPid, DEAD_PID);
+			assert.equal(got.lease.isOwner(), true);
+			assert.equal(got.lease.release(), true);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("EPERM publish contention: fresh win32/darwin crashed lease (startToken: null) reclaims immediately (issue #353)", () => {
+	const root = freshRoot();
+	try {
+		const lockPath = P.viewLockPath(root, "v1", "host-start");
+		mkdirSync(lockPath, { recursive: true });
+		writeFileSync(join(lockPath, "owner.json"), JSON.stringify({
+			token: "crashed-win",
+			pid: DEAD_PID,
+			identity: { pid: DEAD_PID, startToken: null },
+			startedAt: Date.now(),
+		}));
+		const got = tryAcquireOwnedViewLock(root, "v1", "host-start", {
+			identity: { pid: process.pid, startToken: null },
+			fs: windowsPublishFs(lockPath),
+		});
+		assert.equal(got.acquired, true, "fresh crashed EPERM lease must recover immediately");
+		assert.equal(got.lease.release(), true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 test("stale identity-less lock (issue #112 residue) is reclaimed via quarantine", () => {

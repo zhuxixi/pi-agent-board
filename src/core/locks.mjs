@@ -289,10 +289,17 @@ function attemptAcquireLease(lockPath, opts) {
  *   and the lock is past `orphanAgeMs`. The age gate keeps millisecond-scale
  *   short-hold leases (`host-meta`, `host-start`) out of this path.
  *
- * Without heartbeat evidence the pre-#224 liveness rules apply unchanged: a
- * full identity (pid + startToken) reclaims exactly when its pid is dead; an
- * identity-less owner is only reclaimable past `orphanAgeMs` with a provably
- * dead pid, so fresh identity-less locks stay blocked (issue #112).
+ * Without heartbeat evidence the liveness rules apply:
+ * - structured identity (`owner.identity` with a positive `pid`, i.e. Linux
+ *   `{ pid, startToken: string }` and macOS/Windows `{ pid, startToken: null }`):
+ *   when `isProcessDead(pid)` is true (`ESRCH`), no live OS process owns `pid`
+ *   so PID reuse cannot have occurred — reclaim immediately instead of stalling
+ *   for 5 minutes (issue #353). When `pid` is alive, a full `startToken` reports
+ *   `busy`, while a null `startToken` keeps the conservative `orphanAgeMs` gate
+ *   for undeclared leases (`blocked` when fresh, `busy` once aged; #112/#224).
+ * - legacy identity-less owner (`owner.identity == null`): only reclaimable past
+ *   `orphanAgeMs` with a provably dead pid, so fresh legacy locks stay blocked
+ *   (issue #112).
  * @param {any} owner parsed owner.json
  * @param {number} now
  * @param {(pid: number) => boolean} isProcessDead
@@ -302,7 +309,8 @@ function attemptAcquireLease(lockPath, opts) {
 export function classifyLeaseOwner(owner, now, isProcessDead, opts = {}) {
 	if (!owner || typeof owner !== "object") return "blocked";
 	const identityPid = Number(owner?.identity?.pid ?? 0);
-	const hasIdentity = Number.isFinite(identityPid) && identityPid > 0 && typeof owner?.identity?.startToken === "string";
+	const hasIdentityPid = Number.isFinite(identityPid) && identityPid > 0;
+	const hasIdentity = hasIdentityPid && typeof owner?.identity?.startToken === "string";
 	const pid = Number(owner?.identity?.pid ?? owner?.pid ?? 0);
 	if (!Number.isFinite(pid) || pid <= 0) return "blocked";
 	// Quarantine-mode reclaim verifies by token that it renamed the lock it
@@ -322,9 +330,11 @@ export function classifyLeaseOwner(owner, now, isProcessDead, opts = {}) {
 		const heartbeatAgeMs = Math.max(0, Number(opts.heartbeatAgeMs));
 		if (heartbeatAgeMs >= heartbeatStaleMs) return reclaimable ? "reclaim" : "blocked";
 	}
-	if (hasIdentity) {
-		if (!isProcessDead(pid)) return "busy";
-		return reclaimable ? "reclaim" : "blocked";
+	if (hasIdentityPid) {
+		if (isProcessDead(pid)) return reclaimable ? "reclaim" : "blocked";
+		if (hasIdentity) return "busy";
+		if (!declared && lockAgeMs < orphanAgeMs) return "blocked";
+		return "busy";
 	}
 	if (!declared && lockAgeMs < orphanAgeMs) return "blocked";
 	if (!isProcessDead(pid)) return "busy";

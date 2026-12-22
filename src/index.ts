@@ -11,6 +11,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolvePiInvocation } from "./core/invocation.mjs";
 import { defaultRoot, resolveControlEndpoint } from "./core/paths.mjs";
 import { listRows } from "./core/store.mjs";
+import { refreshFooterStatus } from "./core/footer-status.mjs";
 import { createService, envInt } from "./runtime/service.mjs";
 import { attachWarmHostSweeper } from "./core/warm-host-sweeper.mjs";
 import { openDashboard, registerAgentBoardCommand } from "./commands/agent-board.js";
@@ -106,28 +107,17 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 		createService({ root, runnerScript: RUNNER_SCRIPT, ptyRunnerScript: PTY_RUNNER_SCRIPT, titleRunnerScript: TITLE_RUNNER_SCRIPT, autoStateRunnerScript: AUTO_STATE_RUNNER_SCRIPT, piCommand, piArgsPrefix, defaultCwd: ctx.cwd, availableModels: availableModelsFor(ctx) });
 
 	const updateStatus = (ctx: ExtensionContext) => {
-		// Remote run identity is authoritative through agent_settled; the legacy
-		// reconcile path may otherwise drain a queue or classify agent_end early.
-		if (isRemoteWorkerChild) return;
-		try {
-			void serviceFor(ctx).reconcile().catch(() => {});
-			const rows = listRows(root);
-			const needs = rows.filter((r) => r.state?.semanticState === "needs_input").length;
-			const working = rows.filter((r) => r.alive).length;
-			const queued = rows.reduce((sum, r) => sum + (r.state?.followUps?.queuedCount ?? 0), 0);
-			if (isHostedChild) return;
-			if (rows.length === 0) {
-				ctx.ui.setStatus("agent-board", undefined);
-				return;
-			}
-			const parts: string[] = [];
-			if (working > 0) parts.push(ctx.ui.theme.fg("accent", `●${working}`));
-			if (needs > 0) parts.push(ctx.ui.theme.fg("warning", `◆${needs}`));
-			if (queued > 0) parts.push(ctx.ui.theme.fg("muted", `q${queued}`));
-			ctx.ui.setStatus("agent-board", parts.length ? `${ctx.ui.theme.fg("muted", "agents")} ${parts.join(" ")}` : undefined);
-		} catch {
-			/* never break the session over a status update */
-		}
+		// Hosted children never show a dashboard footer and remote worker children
+		// keep authoritative state via agent_settled — short-circuit before
+		// instantiating a service, triggering reconcile(), or scanning listRows().
+		refreshFooterStatus({
+			isRemoteWorkerChild,
+			isHostedChild,
+			reconcile: () => serviceFor(ctx).reconcile(),
+			listRows: () => listRows(root),
+			theme: ctx.ui.theme,
+			setStatus: (key, text) => ctx.ui.setStatus(key, text),
+		});
 	};
 
 	async function startHostedFrameWitness(ctx: ExtensionContext): Promise<void> {
