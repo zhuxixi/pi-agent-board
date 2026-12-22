@@ -478,10 +478,14 @@ export function createHostLaunchContextProvider({
 			} catch {
 				cliFailed = true;
 			}
-			const next = { stamp, fetchedAt: now(), cliModels, cliFailed };
-			// Do not replace a good catalog with a transient CLI failure when config has not changed.
+			const finishedAt = now();
+			const next = { stamp, fetchedAt: finishedAt, lastFailedAt: null, cliModels, cliFailed };
+			// Do not replace a good catalog with a transient CLI failure when config has not changed;
+			// stamp lastFailedAt so SWR backs off for FAILED_CATALOG_RETRY_MS instead of respawning on every call.
 			if (!cliFailed || !cachedCatalog || cachedCatalog.stamp !== stamp || cachedCatalog.cliFailed) {
 				cachedCatalog = next;
+			} else {
+				cachedCatalog = { ...cachedCatalog, lastFailedAt: finishedAt };
 			}
 			return next;
 		})().finally(() => {
@@ -497,8 +501,11 @@ export function createHostLaunchContextProvider({
 			const age = ts - cachedCatalog.fetchedAt;
 			if (!cachedCatalog.cliFailed) {
 				if (age < cacheTtlMs) return cachedCatalog;
-				// Stale-while-revalidate: return warm catalog immediately and refresh in background.
-				void refreshCliModels(stamp);
+				// Stale-while-revalidate: return warm catalog immediately and refresh in background,
+				// respecting FAILED_CATALOG_RETRY_MS when the last background refresh failed.
+				if (cachedCatalog.lastFailedAt === null || ts - cachedCatalog.lastFailedAt >= FAILED_CATALOG_RETRY_MS) {
+					void refreshCliModels(stamp);
+				}
 				return cachedCatalog;
 			}
 			if (age < FAILED_CATALOG_RETRY_MS) return cachedCatalog;

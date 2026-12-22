@@ -355,9 +355,10 @@ try {
 	const hostDialogSwitchedLocal = hostDash.renderLaunch(120).join("\n");
 	hostDash.dispose();
 
-	// 8. Instant cached render + non-clobbering background SWR revalidation (issue #351).
+	// 8. Instant cached render + non-clobbering background SWR revalidation + re-entry with manual project cwd (issue #351).
 	let releaseSlowSwr: (() => void) | null = null;
 	const slowSwrGate = new Promise<void>((resolve) => { releaseSlowSwr = resolve; });
+	const swrRequestedCwds: Array<string | null> = [];
 	const cachedHostBackend: any = {
 		...hostUnifiedBackend,
 		cachedWorkspaces: () => [],
@@ -379,7 +380,25 @@ try {
 				thinkingOptions: ["off", "low", "medium", "high", "max"],
 			},
 		}),
-		hostLaunchContext: async () => {
+		hostLaunchContext: async (cwd?: string) => {
+			swrRequestedCwds.push(cwd ?? null);
+			if (cwd === "/home/elling/project-only") {
+				return {
+					supported: true,
+					context: {
+						homeDir: "/home/elling",
+						defaultCwd: "/home/elling/project-only",
+						favorites: [{ path: "/home/elling/project-only", count: 4 }],
+						defaultModel: "project-prov/only-here",
+						defaultThinking: "medium",
+						scopeSource: "scoped",
+						choices: [
+							{ model: { provider: "project-prov", id: "only-here", reasoning: true } },
+						],
+						thinkingOptions: ["off", "medium", "high"],
+					},
+				};
+			}
 			await slowSwrGate;
 			return {
 				supported: true,
@@ -432,6 +451,27 @@ try {
 		thinking: swrDash.launch?.remoteThinking,
 		favoritePaths: (swrDash.launch?.remoteFavorites ?? []).map((f: any) => f.path),
 	};
+	// Pick a manual cwd with a project-only model, then bounce Local -> remote host:
+	// re-entry revalidation must pass the manual cwd and keep project-prov/only-here intact.
+	swrDash.launch.remoteModelOverridden = false;
+	swrDash.selectRemoteLaunchCwd("/home/elling/project-only");
+	await sleep(30);
+	swrDash.selectRemoteLaunchModel({ model: { provider: "project-prov", id: "only-here", reasoning: true } });
+	swrDash.launch.fieldIndex = 1;
+	swrDash.activateLaunchField();
+	swrDash.handleLaunchKey("\x1b[A"); // remote host -> Local
+	swrDash.handleLaunchKey("\r");
+	swrDash.activateLaunchField();
+	swrDash.handleLaunchKey("\x1b[B"); // Local -> remote host (triggers re-entry revalidation)
+	swrDash.handleLaunchKey("\r");
+	await sleep(30);
+	const swrAfterScopedReentry = {
+		cwd: swrDash.launch?.remoteCwd,
+		model: swrDash.launch?.remoteModel ? `${swrDash.launch.remoteModel.provider}/${swrDash.launch.remoteModel.id}` : null,
+		inFlight: swrDash.launch?.remoteContextInFlight === true,
+		loading: swrDash.launch?.remoteLoading === true,
+		requestedCwds: [...swrRequestedCwds],
+	};
 	swrDash.dispose();
 	rmSync(hostRoot, { recursive: true, force: true });
 
@@ -473,6 +513,7 @@ try {
 		swrImmediateRender,
 		swrImmediateLoading,
 		swrAfterRefresh,
+		swrAfterScopedReentry,
 	}));
 } finally {
 	rmSync(root, { recursive: true, force: true });

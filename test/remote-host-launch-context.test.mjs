@@ -340,6 +340,7 @@ test("Issue #351: createHostLaunchContextProvider serves stale-while-revalidate 
 
 	let nowMs = 1_750_000_000_000;
 	let cliCalls = 0;
+	let failNextCli = false;
 	let releaseSecondCall;
 	const secondCallGate = new Promise((resolve) => { releaseSecondCall = resolve; });
 	const provider = createHostLaunchContextProvider({
@@ -350,6 +351,7 @@ test("Issue #351: createHostLaunchContextProvider serves stale-while-revalidate 
 		now: () => nowMs,
 		execFileImpl: async () => {
 			cliCalls += 1;
+			if (failNextCli) throw new Error("transient cli failure");
 			if (cliCalls === 1) {
 				return {
 					stdout: [
@@ -358,7 +360,7 @@ test("Issue #351: createHostLaunchContextProvider serves stale-while-revalidate 
 					].join("\n"),
 				};
 			}
-			await secondCallGate;
+			if (cliCalls === 2) await secondCallGate;
 			return {
 				stdout: [
 					"provider  model           context  max-out  thinking  images",
@@ -389,4 +391,22 @@ test("Issue #351: createHostLaunchContextProvider serves stale-while-revalidate 
 	const refreshed = await provider.getContext();
 	assert.equal(cliCalls, 2);
 	assert.deepEqual(refreshed.choices.map((c) => c.model.id), ["deepseek-flash", "deepseek-v5"]);
+
+	// Failed SWR refresh retains good catalog and backs off for FAILED_CATALOG_RETRY_MS (30s).
+	nowMs += 61_000;
+	failNextCli = true;
+	const retained = await provider.getContext();
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(cliCalls, 3);
+	assert.deepEqual(retained.choices.map((c) => c.model.id), ["deepseek-flash", "deepseek-v5"]);
+	// Within 30s back-off window, repeat getContext() must NOT re-spawn CLI.
+	nowMs += 5_000;
+	await provider.getContext();
+	assert.equal(cliCalls, 3);
+	// After 30s back-off window elapses, SWR retries cleanly.
+	failNextCli = false;
+	nowMs += 30_000;
+	await provider.getContext();
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(cliCalls, 4);
 });

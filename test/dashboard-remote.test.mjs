@@ -436,6 +436,13 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 		thinking: "max",
 		favoritePaths: ["/home/elling/fresh-proj", "/home/elling/cached-proj"],
 	});
+	assert.deepEqual(result.swrAfterScopedReentry, {
+		cwd: "/home/elling/project-only",
+		model: "project-prov/only-here",
+		inFlight: false,
+		loading: false,
+		requestedCwds: [null, "/home/elling/project-only", "/home/elling/project-only"],
+	});
 });
 
 test("Issue #340: host-unified client requests active sessions only, surfaces 503 lastError, and clears it on recovery", async (t) => {

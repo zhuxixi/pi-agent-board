@@ -1066,8 +1066,9 @@ export class DashboardComponent implements Component {
 		if (!hadCache) launch.remoteLoading = true;
 		launch.remoteContextInFlight = true;
 		const reqSeq = ++launch.remoteContextSeq;
-		const callOpts = !opts.force && hadCache ? { maxAgeMs: 30_000 } : undefined;
-		void backend.hostLaunchContext(undefined, callOpts).then((res) => {
+		const scopedCwd = launch.remoteCwdOverridden && launch.remoteCwd ? launch.remoteCwd : undefined;
+		const callOpts = !scopedCwd && !opts.force && hadCache ? { maxAgeMs: 30_000 } : undefined;
+		void backend.hostLaunchContext(scopedCwd, callOpts).then((res) => {
 			if (this.launch !== launch || this.disposed || launch.remoteContextSeq !== reqSeq) return;
 			launch.remoteContextInFlight = false;
 			if (res?.supported && res.context) {
@@ -1244,15 +1245,32 @@ export class DashboardComponent implements Component {
 		const cwdIdx = fields.indexOf("cwd");
 		if (cwdIdx >= 0) launch.fieldIndex = cwdIdx;
 		const backend = this.deps.remoteBackend;
-		if (!backend?.hostLaunchContext) return;
+		if (!backend?.hostLaunchContext) {
+			launch.remoteContextInFlight = false;
+			launch.remoteLoading = false;
+			return;
+		}
+		launch.remoteContextInFlight = true;
 		const seq = ++launch.remoteContextSeq;
 		void backend.hostLaunchContext(cwd).then((res) => {
 			if (this.launch !== launch || this.disposed || launch.remoteContextSeq !== seq) return;
+			launch.remoteContextInFlight = false;
+			launch.remoteLoading = false;
 			if (res?.supported && res.context) {
 				this.applyRemoteLaunchContext(launch, res.context, { preserveSelection: true });
-				this.tui.requestRender();
+			} else if (!launch.remoteHostSupported) {
+				launch.remoteHostError = res?.error ?? "Remote host context unavailable";
 			}
-		}).catch(() => {});
+			this.tui.requestRender();
+		}).catch(() => {
+			if (this.launch !== launch || this.disposed || launch.remoteContextSeq !== seq) return;
+			launch.remoteContextInFlight = false;
+			launch.remoteLoading = false;
+			if (!launch.remoteHostSupported) {
+				launch.remoteHostError = "Remote host context unavailable";
+			}
+			this.tui.requestRender();
+		});
 	}
 
 	private selectRemoteLaunchModel(choice: LaunchChoice): void {
