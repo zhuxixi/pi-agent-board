@@ -643,7 +643,18 @@ export function createTerminalAttachClient({
 						emit("protocolError", { code: "ack_invalid", message: verdict.reason, commandId: msg.commandId });
 					}
 				}
-				emit("cmdAck", { commandId: msg.commandId, type: pending?.type, stage: msg.stage, cols: msg.cols, rows: msg.rows, byCommandId: msg.byCommandId, value: msg.value, exitConfirmed: msg.exitConfirmed, runnerFinalizing: msg.runnerFinalizing });
+				emit("cmdAck", {
+					commandId: msg.commandId,
+					type: pending?.type,
+					stage: msg.stage,
+					cols: msg.cols,
+					rows: msg.rows,
+					byCommandId: msg.byCommandId,
+					value: msg.value,
+					exitConfirmed: msg.exitConfirmed,
+					runnerFinalizing: msg.runnerFinalizing,
+					...(msg.frameWitnessIntent !== undefined ? { frameWitnessIntent: msg.frameWitnessIntent } : {}),
+				});
 				return true;
 			}
 			case "reconcile_result": {

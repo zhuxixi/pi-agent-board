@@ -440,6 +440,7 @@ function readout(h: Harness, state: ScenarioState): Record<string, unknown> {
 			baselineToken: c.baselineToken,
 			parserEpoch: c.parserEpoch,
 			geometryRevision: c.geometryRevision,
+			runnerGeometryRevision: c.runnerGeometryRevision,
 			resizeIntentRequired: c.resizeIntentRequired === true,
 		},
 		committedView:
@@ -538,6 +539,16 @@ async function applyStep(h: Harness, step: Record<string, any>, state: ScenarioS
 			break;
 		case "proofState":
 			applyProofState(h, step);
+			break;
+		case "cmdAck":
+			(h.component as any).handleAttachEvent("cmdAck", {
+				commandId: step.commandId ?? "cmd-1",
+				type: step.type ?? "resize",
+				stage: step.stage ?? "applied",
+				cols: step.cols,
+				rows: step.rows,
+				...(step.frameWitnessIntent !== undefined ? { frameWitnessIntent: step.frameWitnessIntent } : {}),
+			});
 			break;
 		case "geometry":
 			applyGeometry(h, step);

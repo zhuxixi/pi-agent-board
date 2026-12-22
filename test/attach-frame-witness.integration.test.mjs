@@ -1358,3 +1358,47 @@ test("issue #357 (owned main): regular-mode zero-diff after SIGWINCH still prove
 	assert.equal(after.intentId, 1);
 	assert.equal(after.geometryRevision, 1);
 });
+
+test("issue #357 (owned main): enveloped resize cmd_ack reports frameWitnessIntent null pre-witness and {intentId,geometryRevision} post-witness", async (t) => {
+	const { root, viewId, socketPath, socket, messages } = await startHost(t);
+	const instanceId = readHost(root, viewId)?.instanceId;
+	assert.equal(typeof instanceId, "string");
+
+	// 1. Pre-witness enveloped resize -> cmd_ack carries explicit frameWitnessIntent: null.
+	const client = openSocket(socketPath);
+	t.after(() => client.destroy());
+	await once(client, "connect");
+	const clientMessages = listen(client);
+	send(client, {
+		type: "resize",
+		commandId: "c-pre-1",
+		clientId: "test-client",
+		seq: 1,
+		viewId,
+		instanceId,
+		cols: 92,
+		rows: 26,
+	});
+	const preAck = await waitFor(() => clientMessages.find((m) => m.type === "cmd_ack" && m.commandId === "c-pre-1"), 5000);
+	assert.equal(preAck.stage, "applied");
+	assert.equal(preAck.cols, 92);
+	assert.equal(preAck.rows, 26);
+	assert.equal(preAck.frameWitnessIntent, null, "pre-witness resize ack reports explicit null intent");
+
+	// 2. Enable frame reporter, then send post-witness enveloped resize -> cmd_ack reports { intentId: 1, geometryRevision: 1 }.
+	send(socket, { type: "hello", clientId: "frame-reporter", frameWitness: { protocol: 1 } });
+	await waitFor(() => messages.find((m) => m.type === "frame_witness_enable"), 5000);
+	send(client, {
+		type: "resize",
+		commandId: "c-post-2",
+		clientId: "test-client",
+		seq: 2,
+		viewId,
+		instanceId,
+		cols: 110,
+		rows: 32,
+	});
+	const postAck = await waitFor(() => clientMessages.find((m) => m.type === "cmd_ack" && m.commandId === "c-post-2"), 5000);
+	assert.equal(postAck.stage, "applied");
+	assert.deepEqual(postAck.frameWitnessIntent, { intentId: 1, geometryRevision: 1 });
+});

@@ -217,34 +217,25 @@ export function shouldCommitCommittedView(facts) {
 }
 
 /**
- * Issue #357: keep the client's local geometryRevision aligned with the runner's
- * frame-witness revision across warm-host re-attaches and cold-start late enables.
+ * Issue #357: seed the client's local geometryRevision on initial `hello` when
+ * attaching to a warm host that has already processed N > 0 resizes, so the
+ * client's next differing resize advances both sides to `N + 1`.
  *
- * - On initial `hello`, if the host already processed N > 0 resizes before this
- *   client connected (and this client has neither raised an intent nor bound a
- *   committed/proof identity), seed `geometryRevision = N` so the next differing
- *   resize advances both sides to `N + 1`.
- * - On the first-ever `frameWitness.enabled === true` transition (`!witnessLatched
- *   && !wasAvailable`), if the client already raised a pre-witness resize intent
- *   while `runnerGeometryRevision < localGeometryRevision`, the runner had no
- *   reporter when that resize ran and can never emit that intentId — clear the
- *   orphaned pre-witness intent gate and align `geometryRevision` to the runner
- *   (target `cols`/`rows` proof matching in `decideAttachPresentation` still gates
- *   readiness safely).
+ * Pre-witness cold-start intents are NOT decided here via revision comparisons
+ * (an in-flight `status(rev 0)` can arrive after a local resize that the runner
+ * actually processed with the reporter enabled); those are reconciled causally
+ * via `reconcileResizeAppliedAck()` using the runner's correlated `cmd_ack`.
  *
  * Pure by contract.
  * @param {{
  *   messageType: string,
- *   wasAvailable: boolean,
- *   witnessLatched: boolean,
  *   localGeometryRevision: number,
  *   runnerGeometryRevision: unknown,
  *   resizeIntentRequired: boolean,
- *   resizeIntentSatisfied: boolean,
  *   hasCommittedView: boolean,
  *   hasViewProofIdentity: boolean,
  * }} input
- * @returns {{ action: "noop" } | { action: "seed", geometryRevision: number } | { action: "clear-pre-witness-intent", geometryRevision: number }}
+ * @returns {{ action: "noop" } | { action: "seed", geometryRevision: number }}
  */
 export function reconcileWitnessGeometryRevision(input) {
 	if (input === null || typeof input !== "object") return { action: "noop" };
@@ -260,14 +251,62 @@ export function reconcileWitnessGeometryRevision(input) {
 	) {
 		return { action: "seed", geometryRevision: runnerRev };
 	}
+	return { action: "noop" };
+}
+
+/**
+ * Issue #357: reconcile a pending client resize intent against the runner's
+ * authoritative `cmd_ack (stage: "applied")` for `resize`.
+ *
+ * - Explicit `frameWitnessIntent: null` (not `undefined` from an older runner)
+ *   while `!witnessLatched` proves causally that the runner applied this resize
+ *   before any frame reporter existed: clear the orphaned pre-witness intent
+ *   gate and reset `geometryRevision` to `0` (target `cols`/`rows` proof checks
+ *   in `decideAttachPresentation` still gate readiness safely).
+ * - `frameWitnessIntent: { intentId, geometryRevision }` with positive integers
+ *   authoritatively aligns client revision/intentId when another client resized
+ *   concurrently between `hello` and `resize`.
+ * - Missing `frameWitnessIntent`, non-matching dims, non-`applied` stages, or
+ *   already-latched hosts with `null` fail closed (`noop`), preserving `T8 A09 b`.
+ *
+ * Pure by contract.
+ * @param {{
+ *   type?: unknown,
+ *   stage?: unknown,
+ *   cols?: unknown,
+ *   rows?: unknown,
+ *   targetCols: number,
+ *   targetRows: number,
+ *   frameWitnessIntent?: unknown,
+ *   resizeIntentRequired: boolean,
+ *   resizeIntentSatisfied: boolean,
+ *   witnessLatched: boolean,
+ *   localGeometryRevision: number,
+ *   localIntentId: number,
+ * }} input
+ * @returns {{ action: "noop" } | { action: "clear-pre-witness-intent", geometryRevision: number } | { action: "align-intent", geometryRevision: number, intentId: number }}
+ */
+export function reconcileResizeAppliedAck(input) {
+	if (input === null || typeof input !== "object") return { action: "noop" };
+	if (input.type !== "resize" || input.stage !== "applied") return { action: "noop" };
+	if (input.resizeIntentRequired !== true || input.resizeIntentSatisfied === true) return { action: "noop" };
+	if (input.cols !== input.targetCols || input.rows !== input.targetRows) return { action: "noop" };
+	const intent = input.frameWitnessIntent;
+	if (intent === undefined) return { action: "noop" };
+	if (intent === null) {
+		if (input.witnessLatched === true) return { action: "noop" };
+		return { action: "clear-pre-witness-intent", geometryRevision: 0 };
+	}
 	if (
-		input.wasAvailable !== true &&
-		input.witnessLatched !== true &&
-		input.resizeIntentRequired === true &&
-		input.resizeIntentSatisfied !== true &&
-		runnerRev < input.localGeometryRevision
+		typeof intent === "object" &&
+		Number.isInteger(intent.intentId) &&
+		intent.intentId >= 1 &&
+		Number.isInteger(intent.geometryRevision) &&
+		intent.geometryRevision >= 1
 	) {
-		return { action: "clear-pre-witness-intent", geometryRevision: runnerRev };
+		if (intent.geometryRevision !== input.localGeometryRevision || intent.intentId !== input.localIntentId) {
+			return { action: "align-intent", geometryRevision: intent.geometryRevision, intentId: intent.intentId };
+		}
 	}
 	return { action: "noop" };
 }
