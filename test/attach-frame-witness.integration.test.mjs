@@ -1327,3 +1327,34 @@ for (const legacy of [false, true]) {
 		await waitFor(() => readHost(root, viewId)?.frameWitness?.enabled === false, 5000, capture);
 	});
 }
+
+test("issue #357 (owned main): regular-mode zero-diff after SIGWINCH still proves target intent F", async (t) => {
+	const childScript = resolve("test-support/attach-frame-regular-resize-child.mjs");
+	const { root, viewId, socket } = await startHost(t, { script: childScript, scriptIsFile: true });
+	const capture = () => formatPostmortem(capturePostmortem(root, viewId, null));
+	// Wait for the child's initial 80x24 regular-mode proof.
+	await waitFor(
+		() => {
+			const fw = readHost(root, viewId)?.frameWitness;
+			return fw?.enabled === true && fw?.lastProof?.marker === "F" && fw?.lastProof?.cols === 80 ? fw : null;
+		},
+		15000,
+		capture,
+	);
+	// Resize to 100x30: child intentionally runs SIGWINCH zero-diff ahead of intent,
+	// then reporter's one-shot deferred requestRender(true) proves intentId:1 / rev:1.
+	send(socket, { type: "resize", cols: 100, rows: 30 });
+	const after = await waitFor(
+		() => {
+			const lp = readHost(root, viewId)?.frameWitness?.lastProof;
+			return lp?.marker === "F" && lp?.cols === 100 && lp?.rows === 30 && lp?.intentId === 1 && lp?.geometryRevision === 1 ? lp : null;
+		},
+		15000,
+		capture,
+	);
+	assert.equal(after.mode, "regular");
+	assert.equal(after.cols, 100);
+	assert.equal(after.rows, 30);
+	assert.equal(after.intentId, 1);
+	assert.equal(after.geometryRevision, 1);
+});

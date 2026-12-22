@@ -1628,3 +1628,45 @@ test("A3-4 (#294): live wrong-dims F1 -> S0 -> target F0 does not publish", () =
 	assert.equal(final.attaching, false, "the deliverable live matching target F rescues (positive control)");
 	assert.equal(final.readyReason, "complete");
 });
+
+test("issue #357: warm-host hello seeds runner geometryRevision so a differing resize matches rev N+1", () => {
+	const target = { protocol: 1, cols: 100, rows: 30, mode: "regular", rendererEpoch: 1, sessionEpoch: 1, focusPresent: true, overlayPresent: false, intentId: 3, geometryRevision: 3 };
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: true, geometryRevision: 2, generation: "gen-1" },
+			{ op: "snapshot", proof: "unavailable-candidate-open", text: "WARM 80" },
+			{ op: "geometry", cols: 100, rows: 30 },
+			{ op: "output", seq: 2, text: "\u001b[?2026hWARM 100\u001b[?2026l" },
+			{ op: "record", marker: "F", seq: 2, metadata: target },
+		],
+	});
+	assertScenarioOk("i357-warm-reattach", run);
+	const [afterHello, afterSnap, afterGeometry] = readouts(run.parsed).slice(1);
+	assert.equal(afterHello.identity.geometryRevision, 2, "hello seeds local geometryRevision from the warm host");
+	assert.equal(afterSnap.identity.geometryRevision, 2);
+	assert.equal(afterGeometry.identity.geometryRevision, 3, "next differing resize advances to N+1");
+	const final = run.parsed.final;
+	assert.equal(final.attaching, false, "matching F(intentId:3, geometryRevision:3) settles immediately");
+	assert.equal(final.readyReason, "complete");
+});
+
+test("issue #357: cold-start resize sent before frameWitness connects settles on target-size F0", () => {
+	const targetF0 = { protocol: 1, cols: 100, rows: 30, mode: "regular", rendererEpoch: 1, sessionEpoch: 1, focusPresent: true, overlayPresent: false, intentId: 0, geometryRevision: 0 };
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: false, generation: "gen-1" },
+			{ op: "snapshot", text: "COLD 80" },
+			{ op: "geometry", cols: 100, rows: 30 },
+			{ op: "status", witness: true, geometryRevision: 0, generation: "gen-1" },
+			{ op: "output", seq: 2, text: "\u001b[?2026hCOLD 100\u001b[?2026l" },
+			{ op: "record", marker: "F", seq: 2, metadata: targetF0 },
+		],
+	});
+	assertScenarioOk("i357-cold-late-witness", run);
+	const final = run.parsed.final;
+	assert.equal(final.attaching, false, "pre-witness resize does not strand attach once reporter enables");
+	assert.equal(final.readyReason, "complete");
+	assert.equal(final.identity.geometryRevision, 0);
+});

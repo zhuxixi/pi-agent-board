@@ -217,6 +217,62 @@ export function shouldCommitCommittedView(facts) {
 }
 
 /**
+ * Issue #357: keep the client's local geometryRevision aligned with the runner's
+ * frame-witness revision across warm-host re-attaches and cold-start late enables.
+ *
+ * - On initial `hello`, if the host already processed N > 0 resizes before this
+ *   client connected (and this client has neither raised an intent nor bound a
+ *   committed/proof identity), seed `geometryRevision = N` so the next differing
+ *   resize advances both sides to `N + 1`.
+ * - On the first-ever `frameWitness.enabled === true` transition (`!witnessLatched
+ *   && !wasAvailable`), if the client already raised a pre-witness resize intent
+ *   while `runnerGeometryRevision < localGeometryRevision`, the runner had no
+ *   reporter when that resize ran and can never emit that intentId — clear the
+ *   orphaned pre-witness intent gate and align `geometryRevision` to the runner
+ *   (target `cols`/`rows` proof matching in `decideAttachPresentation` still gates
+ *   readiness safely).
+ *
+ * Pure by contract.
+ * @param {{
+ *   messageType: string,
+ *   wasAvailable: boolean,
+ *   witnessLatched: boolean,
+ *   localGeometryRevision: number,
+ *   runnerGeometryRevision: unknown,
+ *   resizeIntentRequired: boolean,
+ *   resizeIntentSatisfied: boolean,
+ *   hasCommittedView: boolean,
+ *   hasViewProofIdentity: boolean,
+ * }} input
+ * @returns {{ action: "noop" } | { action: "seed", geometryRevision: number } | { action: "clear-pre-witness-intent", geometryRevision: number }}
+ */
+export function reconcileWitnessGeometryRevision(input) {
+	if (input === null || typeof input !== "object") return { action: "noop" };
+	const runnerRev = input.runnerGeometryRevision;
+	if (!Number.isInteger(runnerRev) || runnerRev < 0) return { action: "noop" };
+	if (
+		input.messageType === "hello" &&
+		input.localGeometryRevision === 0 &&
+		runnerRev > 0 &&
+		input.resizeIntentRequired !== true &&
+		input.hasCommittedView !== true &&
+		input.hasViewProofIdentity !== true
+	) {
+		return { action: "seed", geometryRevision: runnerRev };
+	}
+	if (
+		input.wasAvailable !== true &&
+		input.witnessLatched !== true &&
+		input.resizeIntentRequired === true &&
+		input.resizeIntentSatisfied !== true &&
+		runnerRev < input.localGeometryRevision
+	) {
+		return { action: "clear-pre-witness-intent", geometryRevision: runnerRev };
+	}
+	return { action: "noop" };
+}
+
+/**
  * Pure §4 presentation decision. It consumes only immutable facts — no clock,
  * timer, terminal or I/O. `deadlineState:"expired"` can only change a WAIT
  * reason; it can never upgrade an incomplete view to publish. Legacy decisions

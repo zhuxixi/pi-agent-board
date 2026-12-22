@@ -514,9 +514,11 @@ async function applyStep(h: Harness, step: Record<string, any>, state: ScenarioS
 		case "hello":
 		case "status": {
 			const c = h.component as any;
+			const frameWitness: Record<string, unknown> = { enabled: step.witness !== false };
+			if (Number.isInteger(step.geometryRevision)) frameWitness.geometryRevision = step.geometryRevision;
 			const line = {
 				type: step.op === "hello" ? "hello" : "status",
-				status: { frameWitness: { enabled: step.witness !== false } },
+				status: { frameWitness },
 				generation: typeof step.generation === "string" ? step.generation : "gen-1",
 			};
 			c.onSocketData(`${JSON.stringify(line)}\n`);

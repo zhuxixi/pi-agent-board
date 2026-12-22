@@ -417,11 +417,16 @@ function legacyMain(config) {
 	// model geometry change announces an intent; same-size/no-op stays silent.
 	const applyResize = (cols, rows) => {
 		const before = { cols: terminalModel.cols, rows: terminalModel.rows };
+		const willChange = Boolean(child && !childExited && (cols !== before.cols || rows !== before.rows));
+		// Announce the frame-witness intent BEFORE resizing the PTY and BEFORE
+		// synchronous host.json writes so the child registers the intent ahead of
+		// SIGWINCH instead of rendering the target size under intentId:0 (#357).
+		if (willChange && frameReporter !== null) {
+			announceFrameIntent(frameReporter, send, cols, rows);
+		}
 		resizeChildAndModel(child, terminalModel, cols, rows);
 		update({ cols, rows });
-		const after = { cols: terminalModel.cols, rows: terminalModel.rows };
-		if (frameReporter !== null && (after.cols !== before.cols || after.rows !== before.rows)) {
-			announceFrameIntent(frameReporter, send, after.cols, after.rows);
+		if (willChange && frameReporter !== null) {
 			frameWitnessSummaryUpdates.flush();
 		}
 	};
@@ -1203,13 +1208,18 @@ async function ownedMain(config) {
 	// child. The raw no-child branch below retains its cachedResize behavior.
 	const applyResize = (cols, rows) => {
 		const before = { cols: terminalModel.cols, rows: terminalModel.rows };
+		const willChange = Boolean(child && !childExited && (cols !== before.cols || rows !== before.rows));
+		// Announce the frame-witness intent BEFORE resizing the PTY / sending SIGWINCH
+		// and BEFORE synchronous host.json writes so the child sees the intent ahead of
+		// SIGWINCH instead of rendering the target size under intentId:0 (#357).
+		if (willChange && frameReporter !== null) {
+			announceFrameIntent(frameReporter, send, cols, rows);
+		}
 		resizeChildAndModel(child, terminalModel, cols, rows);
 		notifyChildResize(childPid);
 		cachedResize = null;
 		ownedUpdate((cur) => ({ ...cur, cols, rows }));
-		const after = { cols: terminalModel.cols, rows: terminalModel.rows };
-		if (frameReporter !== null && (after.cols !== before.cols || after.rows !== before.rows)) {
-			announceFrameIntent(frameReporter, send, after.cols, after.rows);
+		if (willChange && frameReporter !== null) {
 			frameWitnessSummaryUpdates.flush();
 		}
 	};
@@ -1516,10 +1526,9 @@ async function ownedMain(config) {
 	if (cachedResize) {
 		const applyHeld = setTimeout(() => {
 			if (!cachedResize || !child || shutdownStarted) return;
-			// Paired step (CR R1 advisory): model follows the real PTY, never leads.
-			resizeChildAndModel(child, terminalModel, cachedResize.cols, cachedResize.rows);
-			notifyChildResize(childPid);
+			const held = cachedResize;
 			cachedResize = null;
+			applyResize(held.cols, held.rows);
 		}, 500);
 		applyHeld.unref?.();
 	}

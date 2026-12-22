@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { canPublishAttachView, decideAttachPresentation } from "../src/core/pty-attach-render.mjs";
+import { canPublishAttachView, decideAttachPresentation, reconcileWitnessGeometryRevision } from "../src/core/pty-attach-render.mjs";
 
 const PARSER = { id: "parser-1" };
 const ID = {
@@ -267,4 +267,96 @@ test("A1b: a wrong-size ordinary head still waits on proof-geometry-mismatch", (
 test("A1b: a head carrying the intent itself keeps the original publish path", () => {
 	const intentMeta = { ...META, intentId: 7, geometryRevision: 2 };
 	assert.deepEqual(decide(armed({ viewProof: { ...COVERED, proof: { ...COVERED.proof, metadata: intentMeta } } })), { action: "publish", reason: "complete" });
+});
+
+test("issue #357: reconcileWitnessGeometryRevision seeds warm-host re-attach and clears pre-witness cold-start intents", () => {
+	// Warm host already resized twice before this client attached.
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "hello",
+			wasAvailable: false,
+			witnessLatched: false,
+			localGeometryRevision: 0,
+			runnerGeometryRevision: 2,
+			resizeIntentRequired: false,
+			resizeIntentSatisfied: false,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "seed", geometryRevision: 2 },
+	);
+	// Never seed on non-hello status or after committedView / viewProofIdentity already bound.
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "status",
+			wasAvailable: false,
+			witnessLatched: false,
+			localGeometryRevision: 0,
+			runnerGeometryRevision: 2,
+			resizeIntentRequired: false,
+			resizeIntentSatisfied: false,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "noop" },
+	);
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "hello",
+			wasAvailable: false,
+			witnessLatched: false,
+			localGeometryRevision: 0,
+			runnerGeometryRevision: 2,
+			resizeIntentRequired: false,
+			resizeIntentSatisfied: false,
+			hasCommittedView: true,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "noop" },
+	);
+	// Cold start: client resized before reporter enabled; first enable reports rev 0 < local rev 1.
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "status",
+			wasAvailable: false,
+			witnessLatched: false,
+			localGeometryRevision: 1,
+			runnerGeometryRevision: 0,
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "clear-pre-witness-intent", geometryRevision: 0 },
+	);
+	// Already latched (e.g., capability loss and re-enable): NEVER clears the geometry gate (T8 A09 b).
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "status",
+			wasAvailable: false,
+			witnessLatched: true,
+			localGeometryRevision: 1,
+			runnerGeometryRevision: 0,
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "noop" },
+	);
+	// Missing/non-integer runnerGeometryRevision stays noop.
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "status",
+			wasAvailable: false,
+			witnessLatched: false,
+			localGeometryRevision: 1,
+			runnerGeometryRevision: undefined,
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "noop" },
+	);
 });

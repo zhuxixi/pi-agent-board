@@ -12,7 +12,7 @@ import { resolveAttachDetachChord } from "../core/attach-detach.mjs";
 import { createAttachScreenOwnerState, installAttachScreenOwnerObservers } from "../core/attach-screen-owner.mjs";
 import { createPtyKittyImages } from "../core/pty-kitty-images.mjs";
 import { findHttpUrlAtCells, findWordRangeAtCells } from "../core/pty-links.mjs";
-import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, resizeIntentEvidenceFromRecords, shouldCommitCommittedView, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
+import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, reconcileWitnessGeometryRevision, resizeIntentEvidenceFromRecords, shouldCommitCommittedView, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
 import { evaluateAttachReconnect, shouldEscapeAttach } from "../core/pty-attach-reconnect.mjs";
 import { installImeCursorCoalesce } from "../core/ime-cursor-coalesce.mjs";
 import { createJiggleRetryController } from "../core/pty-attach-jiggle-controller.mjs";
@@ -3032,9 +3032,43 @@ export class PtyAttachComponent implements Component {
 						}
 					}
 					this.status = "attached";
-					const status = (msg.status ?? msg) as { frameWitness?: { enabled?: unknown } };
+					const status = (msg.status ?? msg) as { frameWitness?: { enabled?: unknown; geometryRevision?: unknown } };
 					if (status.frameWitness?.enabled === true) {
 						const wasAvailable = this.frameWitnessAvailable;
+						const wasLatched = this.witnessLatched;
+						const reconciled = reconcileWitnessGeometryRevision({
+							messageType: msg.type,
+							wasAvailable,
+							witnessLatched: wasLatched,
+							localGeometryRevision: this.geometryRevision,
+							runnerGeometryRevision: status.frameWitness.geometryRevision,
+							resizeIntentRequired: this.resizeIntentRequired,
+							resizeIntentSatisfied: this.resizeIntentSatisfied,
+							hasCommittedView: this.committedView !== null,
+							hasViewProofIdentity: this.viewProofIdentity !== null,
+						});
+						if (reconciled.action === "seed") {
+							this.geometryRevision = reconciled.geometryRevision;
+						} else if (reconciled.action === "clear-pre-witness-intent") {
+							this.commitGateDeadlineElapsed = false;
+							this.commitGateBlockedEmitted = false;
+							this.commitOnOpenPending = false;
+							if (this.commitGateDeadlineTimer !== null) {
+								this.clock.clear(this.commitGateDeadlineTimer);
+								this.commitGateDeadlineTimer = null;
+							}
+							this.resizeIntentRequired = false;
+							this.resizeIntentSatisfied = false;
+							this.resizeIntentId = 0;
+							this.resizeIntentProofSeq = null;
+							this.geometryRevision = reconciled.geometryRevision;
+							if (this.committedView !== null && this.committedView.identity.geometryRevision !== this.geometryRevision) {
+								this.committedView = null;
+							}
+							if (this.viewProofIdentity !== null && this.viewProofIdentity.geometryRevision !== this.geometryRevision) {
+								this.viewProofIdentity = null;
+							}
+						}
 						this.frameWitnessAvailable = true;
 						// Latch on the first observation of this attach (idempotent):
 						// later losses may not strand the attach on the legacy path.
