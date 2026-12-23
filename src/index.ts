@@ -127,47 +127,20 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 
 	async function startHostedFrameWitness(ctx: ExtensionContext): Promise<void> {
 		if (hostedFrameWitness !== null || !hostedViewId || !ctx.hasUI || !ctx.ui) return;
-		const { createHostedFrameWitness } = await import("./core/hosted-frame-witness.mjs");
+		const { createHostedFrameWitnessSupervisor } = await import("./core/hosted-frame-witness.mjs");
 		const socketPath = resolveControlEndpoint({
 			envSocketPath: process.env.AGENT_BOARD_CONTROL_SOCKET,
 			platform: process.platform as "win32" | "linux" | "darwin",
 			root,
 			viewId: hostedViewId,
 		});
-		const { reporter, socket, cleanup } = createHostedFrameWitness({
+		const supervisor = createHostedFrameWitnessSupervisor({
 			socketPath,
 			sessionEpoch: hostedSessionEpoch,
 			ui: ctx.ui as never,
-			onUnavailable: (reason: string) => {
-				// Internal failure revokes the capability: close the socket so the runner
-				// cleans up and broadcasts frameWitness.enabled:false.
-				cleanup(`reporter-unavailable:${reason}`);
-			},
 		});
-		let installed = false;
-		let buffer = "";
-		socket.on("connect", () => reporter.announce());
-		socket.on("data", (chunk: Buffer) => {
-			buffer += chunk.toString("utf8");
-			let newline = buffer.indexOf("\n");
-			while (newline >= 0) {
-				const line = buffer.slice(0, newline);
-				buffer = buffer.slice(newline + 1);
-				try {
-					const message = JSON.parse(line) as { type?: string };
-					if (message.type === "frame_witness_enable") {
-						const negotiation = reporter.handleMessage(message);
-						if (negotiation.status === "enabled" && !installed) installed = reporter.install();
-					} else if (message.type === "frame_witness_intent") {
-						reporter.applyIntent(message);
-					}
-				} catch {
-					/* malformed runner message: ignore, the capability stays as it is */
-				}
-				newline = buffer.indexOf("\n");
-			}
-		});
-		hostedFrameWitness = { stop: () => cleanup("session-shutdown") };
+		supervisor.start();
+		hostedFrameWitness = { stop: () => supervisor.stop("session-shutdown") };
 	}
 
 	pi.on("session_start", async (event, ctx) => {
