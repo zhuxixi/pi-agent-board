@@ -76,6 +76,23 @@ function classifyCsi(body, final) {
 	return { kind: "unknown-control", family: `csi:${body}${final}` };
 }
 
+const KITTY_GRAPHICS_APC = /^G[A-Za-z]+=[A-Za-z0-9_-]+(?:,[A-Za-z]+=[A-Za-z0-9_-]+)*(?:;[A-Za-z0-9+/=]*)?$/;
+const ITERM2_FILE_OSC = /^1337;File=[A-Za-z0-9=;+_./%-]*:[A-Za-z0-9+/=]*$/;
+
+/**
+ * Classify a complete APC body (the part between `ESC _` and ST `ESC \`).
+ *
+ * Pi's fullscreen renderer emits Kitty graphics commands (e.g. `\x1b_Ga=d,d=A,q=2\x1b\\`
+ * on every `fullRedraw` under WezTerm/Ghostty/Kitty/Warp, plus image uploads/placements)
+ * strictly inside its `?2026h ... ?2026l` synchronized frame. Valid Kitty graphics APCs
+ * are classified as `graphics` (permitted only inside the active sync block, never as
+ * cursor evidence or post-close output); every other APC fails closed as `unknown-control`.
+ */
+function classifyApc(body) {
+	if (KITTY_GRAPHICS_APC.test(body)) return { kind: "graphics", family: "kitty-graphics" };
+	return { kind: "unknown-control", family: "apc" };
+}
+
 /**
  * Classify a complete OSC body (the part between `ESC ]` and the terminator).
  *
@@ -88,6 +105,7 @@ function classifyCsi(body, final) {
 function classifyOsc(body) {
 	if (/^8;;/.test(body)) return { kind: "annotation", family: "osc-hyperlink" };
 	if (/^8;/.test(body)) return { kind: "unknown-control", family: "osc8-malformed" };
+	if (ITERM2_FILE_OSC.test(body)) return { kind: "graphics", family: "iterm2-image" };
 	if (/^0;/.test(body)) return { kind: "allowed-control", family: "osc-title" };
 	if (/^9;4;/.test(body)) return { kind: "allowed-control", family: "osc-progress" };
 	if (/^7501;/.test(body)) return { kind: "allowed-control", family: "osc-program-status" };
@@ -192,6 +210,42 @@ export function scanWrite(text, pending = null, { baseOffset = 0 } = {}) {
 			const raw = combined.slice(at, end);
 			if (next === "P") push({ kind: "unknown-control", offset: at, raw, family: "dcs" });
 			else push({ ...classifyOsc(body), offset: at, raw });
+			index = end;
+			textStart = index;
+			continue;
+		}
+		if (next === "_") {
+			// APC (ECMA-48): terminated strictly by ST (`ESC \`), never BEL.
+			let cursor = index + 2;
+			let end = -1;
+			let abortedEsc = -1;
+			while (cursor < combined.length) {
+				if (combined[cursor] === ESC) {
+					if (cursor + 1 >= combined.length) break;
+					if (combined[cursor + 1] === "\\") {
+						end = cursor + 2;
+						break;
+					}
+					abortedEsc = cursor;
+					break;
+				}
+				cursor += 1;
+			}
+			if (abortedEsc >= 0) {
+				push({ kind: "unknown-control", offset: at, raw: combined.slice(at, abortedEsc), family: "apc-malformed" });
+				index = abortedEsc;
+				textStart = index;
+				continue;
+			}
+			if (end < 0) {
+				if (combined.length - at > MAX_PENDING_TAIL) return { tokens, pending: null, overflow: true };
+				tail = { kind: "apc", raw: combined.slice(at), startOffset: baseOffset - startedEarlierLength + at };
+				index = combined.length;
+				break;
+			}
+			const body = combined.slice(index + 2, end - 2);
+			const raw = combined.slice(at, end);
+			push({ ...classifyApc(body), offset: at, raw });
 			index = end;
 			textStart = index;
 			continue;
@@ -725,7 +779,50 @@ export class FrameCandidateEvaluator {
 		candidate.writeCount += 1;
 		const writeIndex = candidate.writeCount;
 		if (this.#applyAnnotations(candidate, tokens, writeIndex)) return;
+		if (this.#validateGraphics(candidate, tokens, writeIndex)) return;
 		this.#handleWrite(candidate, tokens, writeIndex, insertions);
+	}
+
+	/**
+	 * Inline graphics commands (Kitty APC / iTerm2 OSC 1337) are permitted strictly inside
+	 * the candidate's active synchronized block (`sync-open` .. `sync-close`). Graphics
+	 * outside the sync block or after `sync-close` abort fail-closed, and graphics never
+	 * count as cursor or parking evidence.
+	 */
+	#validateGraphics(candidate, tokens, writeIndex) {
+		if (!tokens.some((token) => token.kind === "graphics")) return false;
+		const openIndex = candidate.syncOpenSeen ? -1 : tokens.findIndex((token) => token.kind === "sync-open");
+		const openToken = openIndex >= 0 ? tokens[openIndex] : undefined;
+		const closeToken = candidate.syncOpenSeen
+			? tokens.find((token) => token.kind === "sync-close")
+			: openIndex >= 0
+				? tokens.slice(openIndex + 1).find((token) => token.kind === "sync-close")
+				: undefined;
+		for (const token of tokens) {
+			if (token.kind !== "graphics") continue;
+			const afterCloseFromEarlier = candidate.syncCloseSeen && candidate.closeWriteIndex !== writeIndex;
+			const afterCloseInThisWrite =
+				closeToken !== undefined &&
+				(closeToken.offset === null
+					? token.offset !== null
+					: token.offset !== null && token.offset > closeToken.offset);
+			if (afterCloseFromEarlier || afterCloseInThisWrite) {
+				this.#abortCandidate("graphics-after-close");
+				return true;
+			}
+			if (!candidate.syncOpenSeen) {
+				const insideThisWriteSync =
+					openToken !== undefined &&
+					openToken.offset !== null &&
+					token.offset !== null &&
+					token.offset > openToken.offset;
+				if (!insideThisWriteSync) {
+					this.#abortCandidate("graphics-outside-sync");
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**

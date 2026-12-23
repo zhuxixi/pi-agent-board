@@ -1488,3 +1488,41 @@ for (const legacy of [false, true]) {
 		void subscriberMessages;
 	});
 }
+
+test("issue #360 (owned main): fullscreen Kitty fullRedraw with \\x1b_Ga=d,d=A,q=2\\x1b\\\\ proves initial and resized intent F", async (t) => {
+	const childScript = resolve("test-support/attach-frame-kitty-fullscreen-child.mjs");
+	const { root, viewId, socket } = await startHost(t, { script: childScript, scriptIsFile: true });
+	const capture = () => formatPostmortem(capturePostmortem(root, viewId, null));
+	// Initial 80x24 fullRedraw emits Kitty clear APC inside ?2026h ... ?2026l and still proves F.
+	const initial = await waitFor(
+		() => {
+			const lp = readHost(root, viewId)?.frameWitness?.lastProof;
+			return lp?.marker === "F" && lp?.cols === 80 && lp?.rows === 24 ? lp : null;
+		},
+		15000,
+		capture,
+	);
+	assert.equal(initial.mode, "fullscreen");
+	assert.equal(initial.intentId, 0);
+
+	// Resize to 179x36: fullRedraw emits Kitty clear APC again and must prove intentId:1 / geometryRevision:1 immediately.
+	send(socket, { type: "resize", cols: 179, rows: 36 });
+	const resized = await waitFor(
+		() => {
+			const lp = readHost(root, viewId)?.frameWitness?.lastProof;
+			return lp?.marker === "F" && lp?.cols === 179 && lp?.rows === 36 && lp?.intentId === 1 && lp?.geometryRevision === 1 ? lp : null;
+		},
+		15000,
+		capture,
+	);
+	assert.equal(resized.mode, "fullscreen");
+	assert.equal(resized.cols, 179);
+	assert.equal(resized.rows, 36);
+	assert.equal(resized.intentId, 1);
+	assert.equal(resized.geometryRevision, 1);
+
+	// Runner strips frame-witness DCS markers while preserving the Kitty graphics APC in screen.log.
+	const screenLog = readFileSync(P.screenLogPath(root, viewId), "utf8");
+	assert.equal(screenLog.includes("\u001b_Ga=d,d=A,q=2\u001b\\"), true, "Kitty clear APC preserved in PTY output");
+	assert.equal(screenLog.includes("agent-board-frame"), false, "frame-witness markers stripped");
+});
