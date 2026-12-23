@@ -2993,6 +2993,10 @@ export function createService(opts) {
 					// finalize cleanly if the foreground Pi process exited without agent_end.
 					if (s.foregroundPid != null) {
 						if (isAlive(s.foregroundPid)) continue;
+						// Another board process may already have claimed/started a live PTY host
+						// after loadRow saw the dead foregroundPid; never finalize over it.
+						if (row.hostActive || row.hostAlive) continue;
+						const deadForegroundPid = s.foregroundPid;
 						const result = await sendLifecycleCommand({
 							type: "state_command",
 							viewId: row.meta.id,
@@ -3021,7 +3025,7 @@ export function createService(opts) {
 								writeState(root, s);
 							} else continue;
 						}
-						appendDiagnostic(root, row.meta.id, { source: "service", level: "info", code: "foreground_reconciled", message: "Foreground session process exited before final event", details: { foregroundPid: s.foregroundPid } });
+						appendDiagnostic(root, row.meta.id, { source: "service", level: "info", code: "foreground_reconciled", message: "Foreground session process exited before final event", details: { foregroundPid: deadForegroundPid } });
 						fixed += 1;
 						continue;
 					}

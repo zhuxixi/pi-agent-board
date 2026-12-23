@@ -268,7 +268,7 @@ test("issue #362: a dead foregroundPid self-heals via loadRow and reconcile", as
 	assert.equal(finalized?.processState, "exited");
 	assert.equal(finalized?.foregroundPid, null);
 
-	// Pure coordinator reducer parity: reconcile_finalize clears foregroundPid when present.
+	// Pure coordinator reducer parity: reconcile_finalize and adopt_session clear foregroundPid when present.
 	const decision = decideStateTransition(
 		{ type: "state_command", commandId: "c1", viewId: "v1", runId: null, source: "service", kind: "reconcile_finalize", expectedRevision: null, payload: { semanticState: "idle", summary: "Foreground session exited", reason: null } },
 		{ version: 1, viewId: "v1", currentRunId: null, semanticState: "working", processState: "alive", foregroundPid: 999_999_999, summary: "Running in foreground…" },
@@ -277,4 +277,67 @@ test("issue #362: a dead foregroundPid self-heals via loadRow and reconcile", as
 	);
 	assert.equal(decision.action, "apply");
 	assert.equal(decision.mutate.state.foregroundPid, null);
+
+	const adoptClear = decideStateTransition(
+		{ type: "state_command", commandId: "c2", viewId: "v1", runId: null, source: "dashboard-user", kind: "adopt_session", expectedRevision: null, payload: {} },
+		{ version: 1, viewId: "v1", currentRunId: null, semanticState: "completed", processState: "exited", foregroundPid: 999_999_999, summary: "Done" },
+		null,
+		1000,
+	);
+	assert.equal(adoptClear.action, "apply");
+	assert.equal(adoptClear.mutate.state.foregroundPid, null);
+
+	const adoptClean = decideStateTransition(
+		{ type: "state_command", commandId: "c3", viewId: "v1", runId: null, source: "dashboard-user", kind: "adopt_session", expectedRevision: null, payload: {} },
+		{ version: 1, viewId: "v1", currentRunId: null, semanticState: "completed", processState: "exited", summary: "Done" },
+		null,
+		1000,
+	);
+	assert.equal(adoptClean.action, "apply");
+	assert.equal(Object.hasOwn(adoptClean.mutate.state, "foregroundPid"), false);
+});
+
+test("issue #362 (CR advisory #1): reconcile does not finalize a dead foregroundPid when a fresh PTY host is already active", async (t) => {
+	resetCaches();
+	const prevCoord = process.env.AGENT_BOARD_COORDINATOR;
+	process.env.AGENT_BOARD_COORDINATOR = "off";
+	const { dir, cleanup } = makeTempRoot();
+	t.after(() => {
+		if (prevCoord === undefined) delete process.env.AGENT_BOARD_COORDINATOR;
+		else process.env.AGENT_BOARD_COORDINATOR = prevCoord;
+		resetCaches();
+		cleanup();
+	});
+
+	const sessionFile = join(dir, "race-fg-host.jsonl");
+	writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: "s4", cwd: dir })}\n`);
+	const svc = makeService(dir);
+
+	const adopted = await svc.adoptSession({ sessionFile, cwd: dir, foregroundActive: true, foregroundPid: 999_999_999 });
+	assert.equal(adopted.ok, true);
+
+	// Simulate another board process claiming/starting a replacement PTY host before reconcile runs.
+	writeHost(dir, {
+		version: 1,
+		viewId: adopted.viewId,
+		mode: "pty",
+		instanceId: "inst-fresh-host",
+		runnerPid: process.pid,
+		childPid: process.pid,
+		socketPath: join(dir, "fresh.sock"),
+		state: "alive",
+		startedAt: Date.now(),
+		lastSeenAt: Date.now(),
+		endedAt: null,
+		exitCode: null,
+		error: null,
+		cols: 80,
+		rows: 24,
+		attachedClients: 1,
+	});
+
+	assert.equal(await svc.reconcile(), 0, "reconcile must skip dead foregroundPid when a live/active PTY host already owns the row");
+	const stateAfter = readState(dir, adopted.viewId);
+	assert.equal(stateAfter?.semanticState, "working");
+	assert.equal(stateAfter?.summary, "Running in foreground…");
 });

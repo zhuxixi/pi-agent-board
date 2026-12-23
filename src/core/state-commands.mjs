@@ -629,6 +629,7 @@ export function decideStateTransition(command, currentState, currentStatus, now 
 					state: {
 						semanticState: "idle",
 						processState: "exited",
+						...(currentState.foregroundPid != null ? { foregroundPid: null } : {}),
 						needsInput: false,
 						hasError: false,
 						question: null,
