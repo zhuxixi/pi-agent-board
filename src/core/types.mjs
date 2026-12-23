@@ -140,6 +140,7 @@ export const GROUP_LABELS = {
  * @property {AutoStateClassification|null} [autoState] Latest automatic terminal-state classification.
  * @property {number} [materializedRevision] Coordinator-stamped monotonic revision (issue #91). Absent on legacy rows until the View State Coordinator first materializes the view.
  * @property {number} [foregroundStamp] Monotonic stamp of the last applied `sync_foreground` projection (issue #320). The coordinator rejects a strictly older projection as `stale_projection`; only `sync_foreground` writes it. Absent on rows no foreground mirror has touched since the guard shipped.
+ * @property {number|null} [foregroundPid] PID of the interactive foreground Pi process actively running a turn on this session file without a PTY host (issue #362). Cleared to null when the turn ends or the process exits.
  */
 
 /**

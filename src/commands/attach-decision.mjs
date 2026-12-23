@@ -11,23 +11,35 @@
 /** Default message surfaced when the resolver reports pending without a reason. */
 export const ATTACH_PENDING_DEFAULT_MESSAGE = "Session host is starting — try again shortly.";
 
+/** Message surfaced when a row is actively running a turn in a foreground Pi process (issue #362). */
+export const FOREGROUND_RUNNING_ATTACH_MESSAGE =
+	"Session is still running in the foreground — wait for the current turn to finish or press v for the read-only transcript.";
+
 /**
  * Prelude facts as observed from a dashboard row.
- * @typedef {{ rowAlive: boolean, rowHostActive: boolean, stopFirst: boolean }} AttachPreludeFacts
+ * @typedef {{ rowAlive: boolean, rowHostActive: boolean, stopFirst: boolean, foregroundBusy?: boolean }} AttachPreludeFacts
  */
 
 /**
  * Map the attach prelude guards to a plan.
  *
- * The prelude only guards live JSON-runner rows (alive with no host claim):
- * a row with an active host (starting/alive/stopping) passes straight
+ * Issue #362: a foreground-running session (no PTY host, no detached runner
+ * runId) cannot be stopped by `service.stop()` or live-taken-over by a second
+ * PTY Pi process; always return `warn-foreground-running`, even when
+ * `stopFirst` is true.
+ *
+ * Otherwise the prelude only guards live JSON-runner rows (alive with no host
+ * claim): a row with an active host (starting/alive/stopping) passes straight
  * through to the async resolver — attaching must not block or warn while a
  * host is starting (issue #70).
  *
  * @param {AttachPreludeFacts} facts
- * @returns {{ plan: "warn-running" } | { plan: "stop-first" } | { plan: "proceed" }}
+ * @returns {{ plan: "warn-foreground-running" } | { plan: "warn-running" } | { plan: "stop-first" } | { plan: "proceed" }}
  */
-export function planAttachPrelude({ rowAlive, rowHostActive, stopFirst }) {
+export function planAttachPrelude({ rowAlive, rowHostActive, stopFirst, foregroundBusy = false }) {
+	if (foregroundBusy) {
+		return { plan: "warn-foreground-running" };
+	}
 	if (rowAlive && !rowHostActive) {
 		return stopFirst ? { plan: "stop-first" } : { plan: "warn-running" };
 	}

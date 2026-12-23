@@ -62,7 +62,7 @@ import {
 } from "../core/store.mjs";
 import { diagnoseNodePtyFailure, ensureNodePtySpawnHelperExecutable, nodePtyFallbackMessage, probeNodePtyEnvironment } from "../core/pty-support.mjs";
 import { normalizeScreenLogMaxBytes, pruneScreenLogs } from "../core/screen-log-gc.mjs";
-import { canAutoDrain, hasPendingQuestions, isAgentBusy, selectIdleHostsToEvict } from "../core/warm-host-sweeper.mjs";
+import { canAutoDrain, hasPendingQuestions, isAgentBusy, isForegroundBusy, selectIdleHostsToEvict } from "../core/warm-host-sweeper.mjs";
 import { resolveTestMs } from "../core/test-knobs.mjs";
 
 /** @typedef {import("../core/types.mjs").RunKind} RunKind */
@@ -780,6 +780,7 @@ export function createService(opts) {
 		const target = state ?? readState(root, viewId) ?? blankState(viewId);
 		target.semanticState = "idle";
 		target.processState = "exited";
+		if (target.foregroundPid != null) target.foregroundPid = null;
 		target.needsInput = false;
 		target.hasError = false;
 		target.question = null;
@@ -803,6 +804,29 @@ export function createService(opts) {
 			payload: {},
 		}, viewId);
 		if (result.reason === "coordinator_disabled") adoptStateDirect(viewId, state);
+	}
+
+	/**
+	 * Issue #362: adopt an interactive session while a foreground turn is still
+	 * running. Uses sync_foreground with `dashboard-user` source so the row stays
+	 * working/alive with the foreground process PID and never triggers prewarm or
+	 * a second PTY host until `agent_end` (or foreground process exit).
+	 * @param {import("../core/store.mjs").Row} row
+	 * @param {number} foregroundPid
+	 */
+	async function adoptForegroundActiveState(row, foregroundPid) {
+		const now = Date.now();
+		const status = statusFromRow(row);
+		status.semanticState = "working";
+		status.processState = "alive";
+		status.foregroundPid = foregroundPid;
+		status.currentTool = null;
+		status.question = null;
+		status.pendingQuestions = [];
+		status.error = null;
+		status.summary = "Running in foreground…";
+		status.lastActivityAt = now;
+		await writeForegroundState(row, status, { source: "dashboard-user" });
 	}
 
 	/** Legacy direct-write completion — only reachable when the coordinator is
@@ -1590,6 +1614,7 @@ export function createService(opts) {
 		// probe process on every keypress-driven prewarm when PTY support is broken.
 		const pty = ptySupport();
 		if (!pty.ok) return { ok: false, error: "PTY unavailable", fallbackReason: nodePtyFallbackMessage(pty) };
+		if (isForegroundBusy(row)) return { ok: false, error: "Session is still running in the foreground; wait for the current turn to finish before launching a PTY host" };
 		if (isAgentBusy(row)) return { ok: false, error: "A non-live background run is active for this session" };
 		if (!existsSync(row.meta.sessionFile)) return { ok: false, error: "Session file isn't ready yet" };
 
@@ -1750,6 +1775,9 @@ export function createService(opts) {
 			// No active claim: live JSON runners pend (no parallel PTY child); otherwise
 			// ensure exactly one host start per invocation, then fall through to probing.
 			if (!host || !row.hostActive) {
+				if (isForegroundBusy(row)) {
+					return pending(sessionFile, "Session is still running in the foreground — wait for the current turn to finish or press v for the read-only transcript.");
+				}
 				if (isAgentBusy(row)) return pending(sessionFile, "background run active");
 				// A claim that turned terminal AFTER our adopt attempt (spawn failed —
 				// adoptClaimedHost marks it failed fenced) may be re-claimed, at most
@@ -2045,12 +2073,16 @@ export function createService(opts) {
 	 * Coordinator command socket (fire-and-forget callers are fine — the returned
 	 * promise resolves after the classification outcome is known).
 	 * @param {import("../core/store.mjs").Row} row @param {any} event
+	 * @param {{ foregroundPid?: number | null }} [syncOpts]
 	 * @returns {Promise<boolean>} whether a managed row was updated
 	 */
-	async function syncRowEvent(row, event) {
+	async function syncRowEvent(row, event, syncOpts = {}) {
 		if (row.meta.remote && event.type === "agent_end") return false;
 		const now = Date.now();
 		const status = statusFromRow(row);
+		const fgPid = typeof syncOpts.foregroundPid === "number" && Number.isInteger(syncOpts.foregroundPid) && syncOpts.foregroundPid > 0
+			? syncOpts.foregroundPid
+			: null;
 		// Issue #113: the previous event's projection may still be in flight (the
 		// coordinator journals + fsyncs before materializing), so a disk rebuild
 		// can lag the freshest known preview/activity. Restore read-your-writes
@@ -2074,6 +2106,7 @@ export function createService(opts) {
 		if (event.type === "input" || event.type === "before_agent_start" || event.type === "agent_start") {
 			status.semanticState = "working";
 			status.processState = "alive";
+			if (fgPid !== null) status.foregroundPid = fgPid;
 			status.currentTool = null;
 			status.question = null;
 			status.pendingQuestions = [];
@@ -2126,6 +2159,7 @@ export function createService(opts) {
 				return false;
 			}
 			finalizeRun(status, { exitCode: 0 }, now);
+			if (status.foregroundPid !== undefined || row.state?.foregroundPid != null) status.foregroundPid = null;
 			finalizeEvidence(evidence, status, now);
 			const steering = readSteering(root, row.meta.id);
 			let classificationQueued = false;
@@ -2166,6 +2200,7 @@ export function createService(opts) {
 
 		if (reduceEvent(status, event, now, { interactive: true })) {
 			status.processState = "alive";
+			if (fgPid !== null) status.foregroundPid = fgPid;
 			// Throughput path: periodic self-healing mirror, fire-and-forget.
 			void writeForegroundState(row, status);
 			return true;
@@ -2656,19 +2691,48 @@ export function createService(opts) {
 			return { kind: "session", sessionFile: row.meta.sessionFile };
 		},
 
+		/**
+		 * @param {{
+		 *   sessionFile?: string,
+		 *   cwd?: string,
+		 *   model?: string | null,
+		 *   thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null,
+		 *   name?: string,
+		 *   foregroundActive?: boolean,
+		 *   foregroundPid?: number | null,
+		 * }} [adoptOpts]
+		 * @returns {Promise<{ ok: true, viewId: string, reused: boolean, foregroundActive?: boolean } | { ok: false, error: string }>}
+		 */
 		async adoptSession(adoptOpts = {}) {
 			const sessionFile = String(adoptOpts.sessionFile || "").trim();
 			if (!sessionFile) return { ok: false, error: "No session file to adopt" };
+			const foregroundActive = adoptOpts.foregroundActive === true;
+			const foregroundPid = typeof adoptOpts.foregroundPid === "number" && Number.isInteger(adoptOpts.foregroundPid) && adoptOpts.foregroundPid > 0
+				? adoptOpts.foregroundPid
+				: process.pid;
 			const existing = rowForSession(sessionFile);
 			if (existing) {
 				existing.meta.archived = false;
 				if (adoptOpts.name) existing.meta.name = String(adoptOpts.name).trim() || existing.meta.name;
 				writeMeta(root, existing.meta);
-				if (!isAgentBusy(existing)) {
+				if (foregroundActive) {
+					// Issue #362: if an idle warm host from an earlier attach is still
+					// sitting on this sessionFile while the foreground Pi is actively
+					// running a turn, revoke it so two Pi processes never share the file.
+					if (existing.hostActive && !isAgentBusy(existing)) {
+						stopHostRow(existing, "foreground_active");
+					}
+					await adoptForegroundActiveState(existing, foregroundPid);
+				} else if (!isAgentBusy(existing)) {
 					await adoptIdleState(existing.meta.id, readState(root, existing.meta.id) ?? existing.state ?? blankState(existing.meta.id));
 				}
-				appendDiagnostic(root, existing.meta.id, { source: "service", code: "session_adopted", message: "Existing session adopted into Agent Board", details: { reused: true } });
-				return { ok: true, viewId: existing.meta.id, reused: true };
+				appendDiagnostic(root, existing.meta.id, {
+					source: "service",
+					code: "session_adopted",
+					message: "Existing session adopted into Agent Board",
+					details: { reused: true, ...(foregroundActive ? { foregroundActive: true, foregroundPid } : {}) },
+				});
+				return { ok: true, viewId: existing.meta.id, reused: true, ...(foregroundActive ? { foregroundActive: true } : {}) };
 			}
 			const cwd = adoptOpts.cwd ?? opts.defaultCwd;
 			const id = newViewId();
@@ -2687,9 +2751,19 @@ export function createService(opts) {
 				sessionFile,
 			});
 			const state = readState(root, id) ?? blankState(id);
-			await adoptIdleState(id, state);
-			appendDiagnostic(root, id, { source: "service", code: "session_adopted", message: "Current session adopted into Agent Board", details: { reused: false } });
-			return { ok: true, viewId: meta.id, reused: false };
+			if (foregroundActive) {
+				const freshRow = loadRow(root, id) ?? { meta, state, alive: false, hostAlive: false, hostActive: false, hostReady: false, host: null };
+				await adoptForegroundActiveState(freshRow, foregroundPid);
+			} else {
+				await adoptIdleState(id, state);
+			}
+			appendDiagnostic(root, id, {
+				source: "service",
+				code: "session_adopted",
+				message: "Current session adopted into Agent Board",
+				details: { reused: false, ...(foregroundActive ? { foregroundActive: true, foregroundPid } : {}) },
+			});
+			return { ok: true, viewId: meta.id, reused: false, ...(foregroundActive ? { foregroundActive: true } : {}) };
 		},
 
 		getRoot() {
@@ -2914,7 +2988,48 @@ export function createService(opts) {
 				const looksActive = s?.processState === "alive" || s?.semanticState === "queued" || s?.semanticState === "working";
 				if (!s || !looksActive) continue;
 				if (!s.currentRunId) {
-				if (row.host && !row.hostAlive && (row.host.state === "starting" || row.host.state === "alive" || row.host.state === "exited" || row.host.state === "failed")) {
+					// Issue #362: a live foreground Pi process owns this active turn.
+					// Keep it protected from stale exited-host cleanup while alive, and
+					// finalize cleanly if the foreground Pi process exited without agent_end.
+					if (s.foregroundPid != null) {
+						if (isAlive(s.foregroundPid)) continue;
+						// Another board process may already have claimed/started a live PTY host
+						// after loadRow saw the dead foregroundPid; never finalize over it.
+						if (row.hostActive || row.hostAlive) continue;
+						const deadForegroundPid = s.foregroundPid;
+						const result = await sendLifecycleCommand({
+							type: "state_command",
+							viewId: row.meta.id,
+							runId: null,
+							source: "service",
+							kind: "reconcile_finalize",
+							expectedRevision: null,
+							payload: {
+								semanticState: "idle",
+								summary: "Foreground session exited",
+								reason: null,
+							},
+						}, row.meta.id);
+						if (result.status !== "applied") {
+							if (result.reason === "coordinator_disabled") {
+								s.semanticState = "idle";
+								s.processState = "exited";
+								s.foregroundPid = null;
+								s.needsInput = false;
+								s.hasError = false;
+								s.question = null;
+								s.pendingQuestions = [];
+								s.error = null;
+								s.summary = "Foreground session exited";
+								s.updatedAt = now;
+								writeState(root, s);
+							} else continue;
+						}
+						appendDiagnostic(root, row.meta.id, { source: "service", level: "info", code: "foreground_reconciled", message: "Foreground session process exited before final event", details: { foregroundPid: deadForegroundPid } });
+						fixed += 1;
+						continue;
+					}
+					if (row.host && !row.hostAlive && (row.host.state === "starting" || row.host.state === "alive" || row.host.state === "exited" || row.host.state === "failed")) {
 					// A starting claim inside the launch grace is a normal cold start (issue #70):
 					// its runner pid may legitimately be absent — never finalize it to failed yet.
 					if (row.host.state === "starting" && now - (row.host.claimAt ?? row.host.startedAt ?? 0) < resolveHostStartGraceMs()) continue;
@@ -3071,7 +3186,7 @@ export function createService(opts) {
 			if (!sessionFile || !event?.type) return Promise.resolve(false);
 			const row = rowForSession(sessionFile);
 			if (!row) return Promise.resolve(false);
-			return syncRowEvent(row, event);
+			return syncRowEvent(row, event, row.hostActive ? {} : { foregroundPid: process.pid });
 		},
 
 		/** @param {string|undefined} viewId @param {any} event */

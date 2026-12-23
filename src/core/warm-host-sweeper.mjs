@@ -26,6 +26,28 @@ export function isAgentBusy(row) {
 }
 
 /**
+ * Issue #362: whether a local row is actively executing a turn inside an
+ * interactive foreground Pi process (explicit positive `foregroundPid`, no
+ * managed PTY host claim, no detached job-runner `currentRunId`, and alive +
+ * busy). A separate PTY runner cannot live-takeover an in-flight foreground
+ * turn on the same sessionFile; callers must block host launch and present
+ * read-only transcript viewing until the turn completes.
+ * @param {import("./store.mjs").Row | null | undefined} row
+ */
+export function isForegroundBusy(row) {
+	if (!row || row.meta?.remote) return false;
+	const fgPid = row.state?.foregroundPid;
+	return Boolean(
+		!row.hostActive &&
+		!row.state?.currentRunId &&
+		typeof fgPid === "number" &&
+		Number.isInteger(fgPid) &&
+		fgPid > 0 &&
+		isAgentBusy(row),
+	);
+}
+
+/**
  * Whether queued follow-ups may auto-drain for this row (issue #145).
  * Deliberately an allow-list: a manual verdict state outside {idle, completed}
  * (today: holding) must never be woken by the follow-up queue — only the user

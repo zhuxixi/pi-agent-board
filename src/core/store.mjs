@@ -476,9 +476,14 @@ export function loadRow(root, viewId, preloadedMeta = null) {
 		alive = isAlive(pid);
 	}
 	// A managed session can also be active in the foreground after the user attaches
-	// and types a follow-up. In that path there is no detached runner pid for us to
-	// poll, but foreground extension events mirror processState into state.json.
-	if (!alive && !runnerPidRecorded && enrichedState?.processState === "alive") alive = true;
+	// and types a follow-up, or after /bg adopts an in-flight foreground turn
+	// (issue #362). In that path there is no detached runner pid for us to poll,
+	// so foreground extension events mirror processState into state.json; when a
+	// foregroundPid is recorded, verify the foreground Pi process is still alive
+	// so a crashed/killed foreground session self-heals instead of locking attach.
+	if (!alive && !runnerPidRecorded && enrichedState?.processState === "alive") {
+		alive = enrichedState.foregroundPid != null ? isAlive(enrichedState.foregroundPid) : true;
+	}
 	const host = readHost(root, viewId);
 	// New-protocol records carry an explicit runnerPid (null until spawn
 	// confirms); only legacy records without the property fall back to the

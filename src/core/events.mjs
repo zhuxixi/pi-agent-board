@@ -359,6 +359,11 @@ export function projectViewState(status, now, previousState = null) {
 		autoState: status.autoState ?? previousState?.autoState ?? null,
 		followUps: previousState?.followUps,
 		steering: previousState?.steering,
+		...(status.foregroundPid !== undefined
+			? { foregroundPid: status.foregroundPid }
+			: previousState?.foregroundPid !== undefined
+				? { foregroundPid: status.processState === "alive" ? previousState.foregroundPid : null }
+				: {}),
 	};
 }
 
