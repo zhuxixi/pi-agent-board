@@ -536,3 +536,119 @@ test("markEmitted prevents re-collection", () => {
 	const again = e.collectTerminalDecisions();
 	assert(!again.some(d => d.seq === firstSeq));
 });
+
+// ---------------------------------------------------------------------------
+// Issue #360: synchronized-frame Kitty graphics APC and iTerm2 inline images
+// ---------------------------------------------------------------------------
+
+test("issue #360: Kitty graphics APCs and iTerm2 inline images inside a sync frame prove S and F", () => {
+	const sequences = [
+		["kitty-delete-all", "\u001b_Ga=d,d=A,q=2\u001b\\"],
+		["kitty-delete-placements", "\u001b_Ga=d,d=a,q=2\u001b\\"],
+		["kitty-delete-id", "\u001b_Ga=d,d=I,i=42,q=2\u001b\\"],
+		["kitty-upload-chunks", "\u001b_Ga=T,f=100,q=2,C=1,c=40,r=10,i=7,m=1;iVBORw0K\u001b\\\u001b_Gm=0;g==\u001b\\"],
+		["kitty-placement", "\u001b_Ga=p,i=7,q=2,c=40,r=10,C=1,z=-1\u001b\\"],
+		["iterm2-bel", "\u001b]1337;File=inline=1;size=3;width=40;preserveAspectRatio=0:YWJj\u0007"],
+		["iterm2-st", "\u001b]1337;File=inline=1;size=3:YWJj\u001b\\"],
+	];
+	for (const [label, seq] of sequences) {
+		const e = evaluator("fullscreen");
+		e.setIntent({ intentId: 1, geometryRevision: 1, cols: 179, rows: 36 });
+		openCandidate(e, { cols: 179, rows: 36 });
+		const written = e.op({ kind: "write", text: `${OPEN}${seq}\u001b[2J${CUP}hello${HIDE}${CLOSE}` });
+		assert.deepEqual(kinds(written.decisions), ["S"], `${label}: emits S`);
+		const finished = e.finishWrite(FACT);
+		assert.deepEqual(kinds(finished), ["F"], `${label}: emits F`);
+		const meta = e.metadataFor(finished[0]);
+		assert.equal(meta.cols, 179);
+		assert.equal(meta.rows, 36);
+		assert.equal(meta.intentId, 1);
+		assert.equal(meta.geometryRevision, 1);
+	}
+	// Previous frame's CLOSE before THIS frame's OPEN + Kitty graphics still proves.
+	const afterPrevClose = evaluator("fullscreen");
+	openCandidate(afterPrevClose);
+	const res = write(afterPrevClose, `${CLOSE}${OPEN}\u001b_Ga=d,d=A,q=2\u001b\\\u001b[2J${CUP}ok${CLOSE}`);
+	assert.deepEqual(kinds(res.decisions), ["S", "F"]);
+});
+
+test("issue #360: split Kitty APC and split ST terminator across writes complete inside sync block", () => {
+	const splitBody = evaluator("regular");
+	openCandidate(splitBody, { fact: { ...FACT, mode: "regular" } });
+	const first = splitBody.op({ kind: "write", text: `${OPEN}\u001b_Ga=d,` });
+	assert.deepEqual(kinds(first.decisions), ["S"]);
+	const second = splitBody.op({ kind: "write", text: `d=A,q=2\u001b\\hello${CLOSE}` });
+	assert.deepEqual(second.decisions, []);
+	splitBody.op({ kind: "write", text: CUP });
+	const fin = splitBody.op({ kind: "write", text: HIDE });
+	assert.deepEqual(kinds([...fin.decisions, ...splitBody.finishWrite({ ...FACT, mode: "regular" })]), ["F"]);
+
+	// Split right between ESC and backslash of ST terminator.
+	const splitSt = evaluator("regular");
+	openCandidate(splitSt, { fact: { ...FACT, mode: "regular" } });
+	splitSt.op({ kind: "write", text: `${OPEN}\u001b_Ga=d,d=A,q=2\u001b` });
+	const completed = splitSt.op({ kind: "write", text: `\\hello${CLOSE}` });
+	assert.deepEqual(completed.decisions, []);
+	splitSt.op({ kind: "write", text: CUP });
+	const fin2 = splitSt.op({ kind: "write", text: HIDE });
+	assert.deepEqual(kinds([...fin2.decisions, ...splitSt.finishWrite({ ...FACT, mode: "regular" })]), ["F"]);
+});
+
+test("issue #360 negative: graphics never count as cursor evidence, and invalid APC/OSC or out-of-sync graphics fail closed", () => {
+	// 1. Graphics-only fullscreen frame (no cursor) must not prove.
+	const noCursor = evaluator("fullscreen");
+	openCandidate(noCursor);
+	const noCursorRes = write(noCursor, `${OPEN}\u001b_Ga=d,d=A,q=2\u001b\\\u001b[2J${CLOSE}`);
+	assert.equal(kinds(noCursorRes.decisions).includes("S"), false);
+	assert.match(noCursorRes.decisions.at(-1).reason, /fullscreen-frame-without-cursor/);
+
+	// 2. Non-Kitty APC, empty G, BEL inside APC, embedded ESC inside APC, malformed OSC 1337 -> unknown-control.
+	for (const bad of [
+		"\u001b_custom\u001b\\",
+		"\u001b_G\u001b\\",
+		"\u001b_Ga=d\u0007\u001b\\",
+		"\u001b_Ga=d\u001b[1;1H",
+		"\u001b]1337;File=missingcolon\u0007",
+		"\u001b]1337;SetMark\u0007",
+	]) {
+		const e = evaluator("fullscreen");
+		openCandidate(e);
+		const res = write(e, `${OPEN}${bad}${CUP}x${CLOSE}`);
+		assert.equal(kinds(res.decisions).includes("S"), false, `${JSON.stringify(bad)} must not prove`);
+		assert.match(res.decisions.at(-1).reason, /^unknown-control/, `${JSON.stringify(bad)} aborts as unknown-control`);
+	}
+
+	// 3. Graphics before sync-open or without sync-open -> graphics-outside-sync.
+	const beforeOpen = evaluator("fullscreen");
+	openCandidate(beforeOpen);
+	const beforeOpenRes = write(beforeOpen, `\u001b_Ga=d,d=A,q=2\u001b\\${OPEN}${CUP}x${CLOSE}`);
+	assert.equal(kinds(beforeOpenRes.decisions).includes("S"), false);
+	assert.match(beforeOpenRes.decisions.at(-1).reason, /^graphics-outside-sync/);
+
+	const noOpen = evaluator("fullscreen");
+	openCandidate(noOpen);
+	const noOpenRes = write(noOpen, "\u001b_Ga=d,d=A,q=2\u001b\\");
+	assert.match(noOpenRes.decisions.at(-1).reason, /^graphics-outside-sync/);
+
+	// 4. Graphics after sync-close (same write or later write, including split CLOSE) -> graphics-after-close.
+	const afterCloseSame = evaluator("fullscreen");
+	openCandidate(afterCloseSame);
+	const afterCloseSameRes = write(afterCloseSame, `${OPEN}${CUP}x${CLOSE}\u001b_Ga=d,d=A,q=2\u001b\\`);
+	assert.equal(kinds(afterCloseSameRes.decisions).includes("S"), false);
+	assert.match(afterCloseSameRes.decisions.at(-1).reason, /^graphics-after-close/);
+
+	const afterCloseRegular = evaluator("regular");
+	openCandidate(afterCloseRegular, { fact: { ...FACT, mode: "regular" } });
+	write(afterCloseRegular, `${OPEN}content`, { ...FACT, mode: "regular" });
+	afterCloseRegular.op({ kind: "write", text: "\u001b[?202" });
+	const splitAfterClose = afterCloseRegular.op({ kind: "write", text: `6l\u001b_Ga=d,d=A,q=2\u001b\\` });
+	assert.equal(splitAfterClose.decisions.at(-1).reason, "graphics-after-close");
+	assert.equal(publishedFrameDecisions(afterCloseRegular.decisions).filter((entry) => entry.kind === "F").length, 0);
+
+	// 5. Unterminated oversized APC -> pending-escape-overflow.
+	const overflow = evaluator("fullscreen");
+	openCandidate(overflow);
+	const hugeApc = `\u001b_Ga=T;${"A".repeat(5000)}`;
+	const overflowRes = overflow.op({ kind: "write", text: hugeApc });
+	assert.match(overflowRes.decisions.at(-1).reason, /^pending-escape-overflow/);
+});
