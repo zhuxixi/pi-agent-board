@@ -23,15 +23,25 @@ export function planPrewarm({ hostActive, agentBusy }) {
 	return { action: "prewarm" };
 }
 
+/** Dashboard flash notice when attaching to a row still executing in a foreground Pi process (issue #362). */
+export const FOREGROUND_RUNNING_DASHBOARD_NOTICE =
+	"Session is running in the foreground — showing live read-only transcript until the current turn finishes (Esc to return to it).";
+
 /**
- * Attach prelude for a dashboard row. A hostActive row attaches directly — the
- * async resolver owns starting/stopping wait, so no interrupt confirmation is
- * offered even when the row is busy. A busy row WITHOUT a host claim keeps the
- * existing stopFirst confirm; everything else attaches directly.
- * @param {{ hostActive?: boolean, agentBusy?: boolean }} row
- * @returns {{ plan: "attach" | "confirm-stop-first" }}
+ * Attach prelude for a dashboard row.
+ * - Issue #362: a foreground-running row (`foregroundBusy`) cannot be
+ *   live-taken-over or stopped by a second PTY host; open the live read-only
+ *   transcript instead of spawning a duplicate Pi or showing a dead stop prompt.
+ * - A hostActive row attaches directly — the async resolver owns
+ *   starting/stopping wait, so no interrupt confirmation is offered even when
+ *   the row is busy (issue #70 A14).
+ * - A busy non-foreground row WITHOUT a host claim (detached JSON runner) keeps
+ *   the existing stopFirst confirm; everything else attaches directly.
+ * @param {{ hostActive?: boolean, agentBusy?: boolean, foregroundBusy?: boolean }} row
+ * @returns {{ plan: "attach" | "confirm-stop-first" | "open-readonly-transcript" }}
  */
-export function planDashboardAttach({ hostActive, agentBusy }) {
+export function planDashboardAttach({ hostActive, agentBusy, foregroundBusy = false }) {
+	if (foregroundBusy) return { plan: "open-readonly-transcript" };
 	if (!hostActive && agentBusy) return { plan: "confirm-stop-first" };
 	return { plan: "attach" };
 }

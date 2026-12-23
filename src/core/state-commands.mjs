@@ -554,6 +554,7 @@ export function decideStateTransition(command, currentState, currentStatus, now 
 			stateClone.pendingQuestions = [];
 			stateClone.error = command.payload.reason ?? null;
 			stateClone.summary = command.payload.summary;
+			if (stateClone.foregroundPid != null) stateClone.foregroundPid = null;
 			const mutate = { state: diffFields(currentState, stateClone) };
 			if (currentStatus) {
 				const statusClone = cloneJson(currentStatus);

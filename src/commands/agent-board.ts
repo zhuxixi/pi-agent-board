@@ -11,7 +11,8 @@ import { requestDashboardRender } from "../core/dashboard-render.mjs";
 import { groupRowsByFolder, neighborAfterRemoval, nextVisibleIdAfterRemoval } from "../core/rows.mjs";
 import type { Row } from "../core/store.mjs";
 import { createService } from "../runtime/service.mjs";
-import { planAttachPrelude, planAttachResolved } from "./attach-decision.mjs";
+import { FOREGROUND_RUNNING_ATTACH_MESSAGE, planAttachPrelude, planAttachResolved } from "./attach-decision.mjs";
+import { isForegroundBusy } from "../core/warm-host-sweeper.mjs";
 import { screenLogPath } from "../core/paths.mjs";
 import { appendDiagnostic } from "../core/diagnostics.mjs";
 import { createRemoteAttachTransportFactory } from "../core/remote-client-loader.mjs";
@@ -159,10 +160,11 @@ export async function dashboardAttachLoop(
 	initialSelectedId: string | null,
 	getThinkingLevel?: () => "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max",
 	remoteBackend?: RemoteAttachBackend | null,
+	initialNotice?: string,
 ): Promise<void> {
 	let selectedId = initialSelectedId;
 	let again = true;
-	let pendingNotice: string | undefined;
+	let pendingNotice: string | undefined = initialNotice;
 	while (again) {
 		const currentId = currentViewId(ctx, service);
 		if (currentId) void service.markVisited?.(currentId)?.catch(() => {});
@@ -231,7 +233,16 @@ async function attach(
 		ctx.ui.notify("Session no longer exists.", "warning");
 		return { action: "none" };
 	}
-	const prelude = planAttachPrelude({ rowAlive: row.alive, rowHostActive: row.hostActive, stopFirst });
+	const prelude = planAttachPrelude({
+		rowAlive: row.alive,
+		rowHostActive: row.hostActive,
+		stopFirst,
+		foregroundBusy: isForegroundBusy(row),
+	});
+	if (prelude.plan === "warn-foreground-running") {
+		ctx.ui.notify(FOREGROUND_RUNNING_ATTACH_MESSAGE, "info");
+		return { action: "none" };
+	}
 	if (prelude.plan === "warn-running") {
 		ctx.ui.notify("Session is still running. Stop it before attaching, or confirm from the dashboard.", "warning");
 		return { action: "none" };

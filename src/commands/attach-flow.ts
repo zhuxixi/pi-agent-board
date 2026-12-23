@@ -11,7 +11,8 @@ import { resolve } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { createService } from "../runtime/service.mjs";
-import { planAttachPrelude, planAttachResolved } from "./attach-decision.mjs";
+import { FOREGROUND_RUNNING_ATTACH_MESSAGE, planAttachPrelude, planAttachResolved } from "./attach-decision.mjs";
+import { isForegroundBusy } from "../core/warm-host-sweeper.mjs";
 import { screenLogPath } from "../core/paths.mjs";
 import { appendDiagnostic } from "../core/diagnostics.mjs";
 import { PtyAttachComponent, type PtyAttachResult } from "../ui/pty-attach.js";
@@ -130,7 +131,16 @@ export async function attach(
 		ctx.ui.notify("Session no longer exists.", "warning");
 		return { action: "none" };
 	}
-	const prelude = planAttachPrelude({ rowAlive: row.alive, rowHostActive: row.hostActive, stopFirst });
+	const prelude = planAttachPrelude({
+		rowAlive: row.alive,
+		rowHostActive: row.hostActive,
+		stopFirst,
+		foregroundBusy: isForegroundBusy(row),
+	});
+	if (prelude.plan === "warn-foreground-running") {
+		ctx.ui.notify(FOREGROUND_RUNNING_ATTACH_MESSAGE, "info");
+		return { action: "none" };
+	}
 	if (prelude.plan === "warn-running") {
 		ctx.ui.notify("Session is still running. Stop it before attaching, or confirm from the dashboard.", "warning");
 		return { action: "none" };

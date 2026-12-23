@@ -34,6 +34,7 @@ import {
 	buildLaunchFields,
 	buildLaunchWorkspaceChoices,
 	expandPathWithHome,
+	FOREGROUND_RUNNING_DASHBOARD_NOTICE,
 	formatDisplayPath,
 	HOST_UNIFIED_LAUNCH_TARGET,
 	LOCAL_LAUNCH_TARGET,
@@ -43,6 +44,7 @@ import {
 	resolveLaunchTarget,
 	selectLaunchWorkspaceTarget,
 } from "./dashboard-decisions.mjs";
+import { isForegroundBusy } from "../core/warm-host-sweeper.mjs";
 import { ensureCwdStatsSeeded, rankedCwdCandidates, recordCwdLaunch } from "../core/cwd-stats.mjs";
 import { filterRows, formatRemoteHostLabel, groupRowsByFolder, neighborAfterRemoval, rowState, stateGlyph } from "../core/rows.mjs";
 import { loadSessionView } from "../core/session-view.mjs";
@@ -2034,8 +2036,18 @@ export class DashboardComponent implements Component {
 		const remote = row.meta.remote ? { remote: true, rowKey: rowKey(row) } : {};
 		// hostActive rows (starting/alive/stopping) attach directly — the async
 		// resolver owns the starting/stopping wait, so no interrupt confirm even
-		// when the row is busy (issue #70 A14).
-		const plan = planDashboardAttach({ hostActive: row.hostActive, agentBusy: isAgentBusy(row) });
+		// when the row is busy (issue #70 A14). Foreground-running rows open the
+		// live read-only transcript until the foreground turn finishes (issue #362).
+		const plan = planDashboardAttach({
+			hostActive: row.hostActive,
+			agentBusy: isAgentBusy(row),
+			foregroundBusy: isForegroundBusy(row),
+		});
+		if (plan.plan === "open-readonly-transcript") {
+			this.notice(FOREGROUND_RUNNING_DASHBOARD_NOTICE, "info");
+			this.openSessionView();
+			return;
+		}
 		if (plan.plan === "confirm-stop-first") {
 			this.pending = {
 				prompt: `"${row.meta.name}" is running. Interrupt and attach? (y/N)`,

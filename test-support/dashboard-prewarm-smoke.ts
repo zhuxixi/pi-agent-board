@@ -6,11 +6,11 @@ import { DashboardComponent } from "../src/ui/dashboard.ts";
 
 const now = Date.now();
 
-function fakeRow(id: string, { hostActive = false, alive = false, semanticState = null }: { hostActive?: boolean; alive?: boolean; semanticState?: string | null } = {}) {
+function fakeRow(id: string, { hostActive = false, alive = false, semanticState = null, foregroundPid = null }: { hostActive?: boolean; alive?: boolean; semanticState?: string | null; foregroundPid?: number | null } = {}) {
 	return {
 		meta: { id, name: id, cwd: "/r", updatedAt: now },
 		state: semanticState
-			? { viewId: id, semanticState, processState: alive ? "alive" : "exited", pendingQuestions: [], updatedAt: now }
+			? { viewId: id, semanticState, processState: alive ? "alive" : "exited", pendingQuestions: [], updatedAt: now, ...(foregroundPid != null ? { foregroundPid } : {}) }
 			: null,
 		alive,
 		hostAlive: false,
@@ -110,6 +110,23 @@ async function main(): Promise<void> {
 		dash.requestAttach(dash.selectedRow());
 		results.busyAttachDoneCalled = done.length > 0;
 		results.busyAttachModeConfirm = dash.mode === "confirm";
+	}
+
+	// S5 (issue #362): foreground-running row skips prewarm and opens read-only transcript on attach.
+	{
+		const done: any[] = [];
+		const { dash, getPrewarmCalls } = makeDashboard(
+			[fakeRow("fg1", { alive: true, semanticState: "working", foregroundPid: process.pid })],
+			{ doneCapture: done },
+		);
+		dash.selectedId = "fg1";
+		dash.mode = "list";
+		dash.prewarmSelected();
+		dash.requestAttach(dash.selectedRow());
+		results.fgPrewarmCalls = getPrewarmCalls();
+		results.fgAttachDoneCalled = done.length > 0;
+		results.fgAttachMode = dash.mode;
+		results.fgFlashText = dash.flash?.text ?? null;
 	}
 	// Issue #301: prewarmHost is async now; flush until the pending promise
 	// settles (one microtask turn is not enough) before serializing.

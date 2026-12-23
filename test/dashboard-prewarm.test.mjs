@@ -96,4 +96,8 @@ test("dashboard wiring: prewarm idempotence and attach prelude (hostActive seman
 	assert.equal(parsed.hostActiveAttachModeConfirm, false, "hostActive row must not enter the confirm prompt");
 	assert.equal(parsed.busyAttachDoneCalled, false, "busy non-host row must not attach before confirmation");
 	assert.equal(parsed.busyAttachModeConfirm, true, "busy non-host row must enter the confirm prompt");
+	assert.equal(parsed.fgPrewarmCalls, 0, "foreground-running row must never prewarm a duplicate PTY host");
+	assert.equal(parsed.fgAttachDoneCalled, false, "foreground-running row must not trigger attach done()");
+	assert.equal(parsed.fgAttachMode, "session", "foreground-running row must open read-only transcript view");
+	assert.match(parsed.fgFlashText ?? "", /foreground/i, "foreground-running row must explain read-only mode");
 });
