@@ -42,6 +42,7 @@ export const ATTACH_FRAME_WIDGET_KEY = "agent-board-frame-witness";
 
 const SENTINEL_KEYS = ["columns", "rows", "write", "hideCursor", "showCursor", "start", "stop"];
 const MODES = new Set(["fullscreen", "regular"]);
+const NO_SYNC_RETRY_REASONS = new Set(["no-sync-block", "hideCursor-cursor-only-no-proof", "showCursor-cursor-only-no-proof"]);
 
 function ownDescriptor(target, key) {
 	return Object.getOwnPropertyDescriptor(target, key);
@@ -121,8 +122,10 @@ export class AttachFrameReporter {
 	#onUnavailable = () => {};
 	#failCapabilityCalled = false;
 	#stashedEvaluator = null; // old evaluator with deferred decisions, drained after #attachTerminal
+	#scheduleRetry;
+	#forcedRetryRequestId = null;
 
-	constructor({ ui, send = (_message) => {}, mode = "fullscreen", rendererEpoch = 1, sessionEpoch = 0, now = () => Date.now(), onUnavailable = () => {} }) {
+	constructor({ ui, send = (_message) => {}, mode = "fullscreen", rendererEpoch = 1, sessionEpoch = 0, now = () => Date.now(), onUnavailable = () => {}, scheduleRetry = (fn) => queueMicrotask(fn) }) {
 		if (!ui || typeof ui.setWidget !== "function") throw new Error("AttachFrameReporter requires ctx.ui.setWidget");
 		if (!MODES.has(mode)) throw new Error(`unknown renderer mode: ${mode}`);
 		this.#ui = ui;
@@ -132,6 +135,7 @@ export class AttachFrameReporter {
 		this.#sessionEpoch = sessionEpoch;
 		this.#now = now;
 		this.#onUnavailable = onUnavailable;
+		this.#scheduleRetry = scheduleRetry;
 		this.#evaluator = new FrameCandidateEvaluator({ mode, rendererEpoch, sessionEpoch, frameIdCounter: this.#frameIdCounter });
 	}
 
@@ -255,10 +259,14 @@ export class AttachFrameReporter {
 	/**
 	 * Runner frame-witness intent (FW-04). Validated strictly: a wrong instance, a
 	 * non-string requestId, a non-monotonic geometryRevision or non-positive dims are
-	 * rejected without touching the renderer. A valid intent is stored and a NORMAL
-	 * public `tui.requestRender()` is requested — never a private doRender, force reset
-	 * or extra resize. `applied` from the runner is NOT completion; only the complete
-	 * target-geometry frame can prove.
+	 * rejected without touching the renderer. A valid intent is stored and a normal
+	 * public `tui.requestRender()` is requested first. If a regular-mode renderer
+	 * already painted the target geometry ahead of the intent (SIGWINCH beat the
+	 * socket) and therefore emits a zero-diff cursor-only pass without a sync block,
+	 * `#maybeRetryNoSyncIntent` schedules at most one deferred public
+	 * `tui.requestRender(true)` so a real target-geometry frame can prove (#357).
+	 * `applied` from the runner is NOT completion; only the complete target-geometry
+	 * frame can prove.
 	 */
 	applyIntent(message) {
 		if (this.#state !== "enabled") return { ok: false, reason: "capability-off" };
@@ -300,11 +308,12 @@ export class AttachFrameReporter {
 		return { ok: true, requested, geometryRevision: this.#geometryRevision };
 	}
 
-	#requestRender() {
+	#requestRender(force = false) {
 		const tui = this.#sentinelTui;
 		if (tui !== null && typeof tui.requestRender === "function") {
 			try {
-				tui.requestRender();
+				if (force) tui.requestRender(true);
+				else tui.requestRender();
 				return true;
 			} catch {
 				return false;
@@ -612,8 +621,30 @@ export class AttachFrameReporter {
 	}
 
 	#proveOnOperation(kind, text) {
-		const { insertions } = this.#evaluator.op({ kind, text });
+		const { decisions, insertions } = this.#evaluator.op({ kind, text });
+		this.#maybeRetryNoSyncIntent(decisions);
 		return { insertions };
+	}
+
+	/**
+	 * Issue #357: when SIGWINCH beats `frame_witness_intent` in regular mode
+	 * (TuiMainScreen), the follow-up `tui.requestRender()` diffs zero changed
+	 * lines and writes only cursor-parking escapes without a `?2026` sync block
+	 * (`no-sync-block` / `*-cursor-only-no-proof`). Schedule at most one deferred
+	 * public `tui.requestRender(true)` per intent (after the current render stack
+	 * unwinds) so the renderer emits a real synchronized frame at the target size.
+	 */
+	#maybeRetryNoSyncIntent(decisions) {
+		if (this.#state !== "enabled") return;
+		const requestId = this.#intentRequestId;
+		if (requestId === null || this.#consumedRequestIds.has(requestId) || this.#forcedRetryRequestId === requestId) return;
+		if (!this.#evaluator.openCandidateMatchesIntent()) return;
+		if (!decisions.some((decision) => decision.kind === "none" && NO_SYNC_RETRY_REASONS.has(decision.reason))) return;
+		this.#forcedRetryRequestId = requestId;
+		this.#scheduleRetry(() => {
+			if (this.#state !== "enabled" || this.#intentRequestId !== requestId || this.#consumedRequestIds.has(requestId)) return;
+			this.#requestRender(true);
+		});
 	}
 
 	#writeMarker(text) {

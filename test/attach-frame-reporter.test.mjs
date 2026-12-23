@@ -661,3 +661,118 @@ test("stashed evaluator: torn-escape + stop + same-mode install() delivers defer
 	assert.equal(openFrameId, null, "no open candidate after same-mode install()");
 	assert.equal(diagnostics.length, 0, `no protocol errors: ${JSON.stringify(diagnostics)}`);
 });
+
+// Issue #357: regular-mode zero-diff render recovery after SIGWINCH beats frame_witness_intent.
+test("issue #357: regular-mode zero-diff write (no-sync-block) triggers one deferred forced render and proves intent F", () => {
+	const { terminal, written } = createTerminalDouble();
+	const { ui, widgets, tui } = createUiDouble(terminal);
+	tui.mode = "regular";
+	const renderCalls = [];
+	const scheduledRetries = [];
+	tui.requestRender = (force) => {
+		renderCalls.push(force);
+	};
+	const reporter = new AttachFrameReporter({
+		ui,
+		mode: "regular",
+		sessionEpoch: 1,
+		send: () => {},
+		scheduleRetry: (fn) => scheduledRetries.push(fn),
+	});
+	reporter.announce();
+	assert.equal(reporter.handleMessage({ type: "frame_witness_enable", protocol: 1, token: TOKEN, instanceId: "inst-1", sessionEpoch: 1 }).status, "enabled");
+	assert.equal(reporter.install(), true);
+	const widget = widgets.get(ATTACH_FRAME_WIDGET_KEY);
+	const renderPass = () => {
+		void terminal.columns;
+		void terminal.rows;
+		widget.component.render(80);
+	};
+
+	// Runner intent arrives after SIGWINCH already painted 80x24: normal requestRender() first.
+	const applied = reporter.applyIntent({ type: "frame_witness_intent", instanceId: "inst-1", requestId: "fw-1", geometryRevision: 1, cols: 80, rows: 24 });
+	assert.equal(applied.ok, true);
+	assert.equal(applied.requested, true);
+	assert.deepEqual(renderCalls, [undefined], "applyIntent requests a normal (non-forced) render first");
+	assert.equal(scheduledRetries.length, 0);
+
+	// TuiMainScreen firstChanged === -1: writes only cursor column escape + hideCursor, no ?2026 sync block.
+	renderPass();
+	terminal.write("\u001b[5G");
+	terminal.hideCursor();
+	assert.equal(scheduledRetries.length, 1, "zero-diff cursor-only render schedules exactly one deferred forced retry");
+	assert.deepEqual(renderCalls, [undefined], "forced retry is deferred until the render stack unwinds");
+
+	// Deferred retry runs and calls tui.requestRender(true).
+	scheduledRetries.shift()();
+	assert.deepEqual(renderCalls, [undefined, true], "deferred retry invokes public tui.requestRender(true)");
+
+	// Forced fullRender emits synchronized block + cursor parking + visibility, completing intent F.
+	renderPass();
+	terminal.write(`${OPEN}content`);
+	terminal.write(CLOSE);
+	terminal.write("\u001b[1G");
+	terminal.hideCursor();
+	const fMarkers = markerKinds(written).filter((marker) => marker.kind === "F");
+	assert.equal(fMarkers.length, 1);
+	assert.equal(fMarkers[0].metadata.intentId, 1);
+	assert.equal(fMarkers[0].metadata.geometryRevision, 1);
+	assert.equal(fMarkers[0].metadata.cols, 80);
+	assert.equal(fMarkers[0].metadata.rows, 24);
+	assert.deepEqual(reporter.intentStats.consumedRequestIds, ["fw-1"]);
+	assert.equal(scheduledRetries.length, 0, "no further retries after completion");
+});
+
+test("issue #357: hideCursor-only zero-diff triggers one retry; retries are strictly bounded and respect mismatched dims or disposal", () => {
+	const { terminal } = createTerminalDouble();
+	const { ui, widgets, tui } = createUiDouble(terminal);
+	tui.mode = "regular";
+	const renderCalls = [];
+	const scheduledRetries = [];
+	tui.requestRender = (force) => {
+		renderCalls.push(force);
+	};
+	const reporter = new AttachFrameReporter({
+		ui,
+		mode: "regular",
+		sessionEpoch: 1,
+		send: () => {},
+		scheduleRetry: (fn) => scheduledRetries.push(fn),
+	});
+	reporter.announce();
+	reporter.handleMessage({ type: "frame_witness_enable", protocol: 1, token: TOKEN, instanceId: "inst-1", sessionEpoch: 1 });
+	reporter.install();
+	const widget = widgets.get(ATTACH_FRAME_WIDGET_KEY);
+	const renderPass = () => {
+		void terminal.columns;
+		void terminal.rows;
+		widget.component.render(80);
+	};
+
+	// Mismatched dims (intent 100x30 vs terminal 80x24): never schedules a forced retry.
+	reporter.applyIntent({ type: "frame_witness_intent", instanceId: "inst-1", requestId: "fw-1", geometryRevision: 1, cols: 100, rows: 30 });
+	renderPass();
+	terminal.hideCursor();
+	assert.equal(scheduledRetries.length, 0, "mismatched geometry does not schedule a forced retry");
+
+	// Matching dims with hideCursor-only pass: schedules at most one retry for fw-2.
+	reporter.applyIntent({ type: "frame_witness_intent", instanceId: "inst-1", requestId: "fw-2", geometryRevision: 2, cols: 80, rows: 24 });
+	renderPass();
+	terminal.hideCursor();
+	assert.equal(scheduledRetries.length, 1);
+	// Running retry once, then another no-sync pass for the same intent never loops.
+	scheduledRetries.shift()();
+	assert.equal(renderCalls.filter((arg) => arg === true).length, 1);
+	renderPass();
+	terminal.write("\u001b[5G");
+	assert.equal(scheduledRetries.length, 0, "bounded to at most one forced retry per requestId");
+
+	// Disposal before a queued retry fires cancels the retry cleanly.
+	reporter.applyIntent({ type: "frame_witness_intent", instanceId: "inst-1", requestId: "fw-3", geometryRevision: 3, cols: 80, rows: 24 });
+	renderPass();
+	terminal.write("\u001b[5G");
+	assert.equal(scheduledRetries.length, 1);
+	reporter.dispose("test");
+	scheduledRetries.shift()();
+	assert.equal(renderCalls.filter((arg) => arg === true).length, 1, "disposed reporter never invokes requestRender(true)");
+});

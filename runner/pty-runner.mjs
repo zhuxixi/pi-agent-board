@@ -153,10 +153,11 @@ function splitFrameChunk(data, frameReporter) {
 }
 
 /**
- * Announce a frame-witness intent after an ACTUAL differing-size resize reached applied.
- * Same-size requests do not call this at all (zero resize, no new revision). Each intent
- * carries the current instance, a unique requestId, a monotonically increasing
- * geometryRevision and the exact target cols/rows.
+ * Announce a frame-witness intent before a differing-size resize delivers SIGWINCH
+ * to the child so the child registers the intent ahead of its resize redraw (#357).
+ * Same-size requests do not call this at all (zero resize, no new revision). Each
+ * intent carries the current instance, a unique requestId, a monotonically
+ * increasing geometryRevision and the exact target cols/rows.
  */
 function announceFrameIntent(frameReporter, send, cols, rows) {
 	if (!frameReporter) return null;
@@ -413,17 +414,40 @@ function legacyMain(config) {
 	// legacy-mode main: no instance fence exists, so EVERY envelope claims a
 	// foreign instance and is rejected with `instance_mismatch` (documented
 	// contract — legacy-mode hosts serve only envelope-less clients).
-	// Shared by the control runtime and the plain resize message. Only an ACTUAL
-	// model geometry change announces an intent; same-size/no-op stays silent.
+	// Shared by the control runtime and the plain resize message. Announces a
+	// differing-size intent ahead of SIGWINCH so the child does not redraw the new
+	// dims under intentId:0; same-size/no-op stays silent.
 	const applyResize = (cols, rows) => {
 		const before = { cols: terminalModel.cols, rows: terminalModel.rows };
+		const willChange = Boolean(child && !childExited && (cols !== before.cols || rows !== before.rows));
+		let announcedIntent = null;
+		// Announce the frame-witness intent BEFORE resizing the PTY and BEFORE
+		// synchronous host.json writes so the child registers the intent ahead of
+		// SIGWINCH instead of rendering the target size under intentId:0 (#357).
+		if (willChange && frameReporter !== null) {
+			const intent = announceFrameIntent(frameReporter, send, cols, rows);
+			if (intent !== null) announcedIntent = { intentId: frameReporter.requestSeq, geometryRevision: intent.geometryRevision };
+		}
 		resizeChildAndModel(child, terminalModel, cols, rows);
 		update({ cols, rows });
-		const after = { cols: terminalModel.cols, rows: terminalModel.rows };
-		if (frameReporter !== null && (after.cols !== before.cols || after.rows !== before.rows)) {
-			announceFrameIntent(frameReporter, send, after.cols, after.rows);
-			frameWitnessSummaryUpdates.flush();
+		const applied = terminalModel.cols === cols && terminalModel.rows === rows;
+		if (announcedIntent !== null) {
+			if (applied) {
+				frameWitnessSummaryUpdates.flush();
+			} else {
+				try {
+					appendDiagnostic(config.root, config.viewId, {
+						source: "runner",
+						level: "warn",
+						code: "resize_intent_unapplied",
+						message: "Announced frame-witness intent did not reach target dims",
+						details: { cols, rows, actualCols: terminalModel.cols, actualRows: terminalModel.rows, geometryRevision: announcedIntent.geometryRevision },
+					});
+				} catch { /* diagnostics must never kill the host */ }
+				announcedIntent = null;
+			}
 		}
+		return announcedIntent;
 	};
 	const control = createControlRuntime({
 		viewId: config.viewId,
@@ -1203,15 +1227,35 @@ async function ownedMain(config) {
 	// child. The raw no-child branch below retains its cachedResize behavior.
 	const applyResize = (cols, rows) => {
 		const before = { cols: terminalModel.cols, rows: terminalModel.rows };
+		const willChange = Boolean(child && !childExited && (cols !== before.cols || rows !== before.rows));
+		let announcedIntent = null;
+		// Announce the frame-witness intent BEFORE resizing the PTY / sending SIGWINCH
+		// and BEFORE synchronous host.json writes so the child sees the intent ahead of
+		// SIGWINCH instead of rendering the target size under intentId:0 (#357).
+		if (willChange && frameReporter !== null) {
+			const intent = announceFrameIntent(frameReporter, send, cols, rows);
+			if (intent !== null) announcedIntent = { intentId: frameReporter.requestSeq, geometryRevision: intent.geometryRevision };
+		}
 		resizeChildAndModel(child, terminalModel, cols, rows);
 		notifyChildResize(childPid);
 		cachedResize = null;
 		ownedUpdate((cur) => ({ ...cur, cols, rows }));
-		const after = { cols: terminalModel.cols, rows: terminalModel.rows };
-		if (frameReporter !== null && (after.cols !== before.cols || after.rows !== before.rows)) {
-			announceFrameIntent(frameReporter, send, after.cols, after.rows);
-			frameWitnessSummaryUpdates.flush();
+		const applied = terminalModel.cols === cols && terminalModel.rows === rows;
+		if (announcedIntent !== null) {
+			if (applied) {
+				frameWitnessSummaryUpdates.flush();
+			} else {
+				diag("resize_intent_unapplied", "Announced frame-witness intent did not reach target dims", {
+					cols,
+					rows,
+					actualCols: terminalModel.cols,
+					actualRows: terminalModel.rows,
+					geometryRevision: announcedIntent.geometryRevision,
+				});
+				announcedIntent = null;
+			}
 		}
+		return announcedIntent;
 	};
 	const control = createControlRuntime({
 		viewId: config.viewId,
@@ -1516,10 +1560,9 @@ async function ownedMain(config) {
 	if (cachedResize) {
 		const applyHeld = setTimeout(() => {
 			if (!cachedResize || !child || shutdownStarted) return;
-			// Paired step (CR R1 advisory): model follows the real PTY, never leads.
-			resizeChildAndModel(child, terminalModel, cachedResize.cols, cachedResize.rows);
-			notifyChildResize(childPid);
+			const held = cachedResize;
 			cachedResize = null;
+			applyResize(held.cols, held.rows);
 		}, 500);
 		applyHeld.unref?.();
 	}
@@ -2024,18 +2067,34 @@ function createControlRuntime({ viewId, root, instanceId, send, diag, actions })
 					// deliberately NOT set here — the original resolved synchronously,
 					// so a re-pointed entry would be a stale leak.)
 					const cached = resizes.resultFor(msg.commandId);
-					if (cached) reply(socket, { type: "cmd_ack", commandId: msg.commandId, stage: "applied", cols: cached.cols, rows: cached.rows });
+					if (cached) {
+						reply(socket, {
+							type: "cmd_ack",
+							commandId: msg.commandId,
+							stage: "applied",
+							cols: cached.cols,
+							rows: cached.rows,
+							...(cached.frameWitnessIntent !== undefined ? { frameWitnessIntent: cached.frameWitnessIntent } : {}),
+						});
+					}
 					return;
 				}
 				pendingResizeSockets.set(msg.commandId, socket);
-				actions.applyResize(cols, rows);
+				const announcedIntent = actions.applyResize(cols, rows) ?? null;
 				// The paired resize step keeps the model mirroring the REAL PTY
 				// (reflow only on successful child.resize), so the model's dims are
 				// the honest applied value — even when the PTY kept its old geometry.
 				const dims = actions.currentDims();
-				resizes.applied(msg.commandId, dims.cols, dims.rows);
+				resizes.applied(msg.commandId, dims.cols, dims.rows, { frameWitnessIntent: announcedIntent });
 				pendingResizeSockets.delete(msg.commandId);
-				reply(socket, { type: "cmd_ack", commandId: msg.commandId, stage: "applied", cols: dims.cols, rows: dims.rows });
+				reply(socket, {
+					type: "cmd_ack",
+					commandId: msg.commandId,
+					stage: "applied",
+					cols: dims.cols,
+					rows: dims.rows,
+					frameWitnessIntent: announcedIntent,
+				});
 				return;
 			}
 			case "interrupt": {

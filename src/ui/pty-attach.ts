@@ -12,7 +12,7 @@ import { resolveAttachDetachChord } from "../core/attach-detach.mjs";
 import { createAttachScreenOwnerState, installAttachScreenOwnerObservers } from "../core/attach-screen-owner.mjs";
 import { createPtyKittyImages } from "../core/pty-kitty-images.mjs";
 import { findHttpUrlAtCells, findWordRangeAtCells } from "../core/pty-links.mjs";
-import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, resizeIntentEvidenceFromRecords, shouldCommitCommittedView, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
+import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, reconcileResizeAppliedAck, reconcileWitnessGeometryRevision, resizeIntentEvidenceFromRecords, shouldCommitCommittedView, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
 import { evaluateAttachReconnect, shouldEscapeAttach } from "../core/pty-attach-reconnect.mjs";
 import { installImeCursorCoalesce } from "../core/ime-cursor-coalesce.mjs";
 import { createJiggleRetryController } from "../core/pty-attach-jiggle-controller.mjs";
@@ -492,6 +492,10 @@ export class PtyAttachComponent implements Component {
 	private viewProofIdentity: ReturnType<PtyAttachComponent["currentViewIdentity"]> | null = null;
 	/** Local geometry revision: incremented once per real differing-size transition. */
 	private geometryRevision = 0;
+	/** Runner frame-witness geometry revision expected on F proofs (issue #357).
+	 *  Tracks local resizes and reconciles authoritatively from hello/cmdAck
+	 *  without mutating the monotonic local view-identity geometryRevision. */
+	private runnerGeometryRevision = 0;
 	private resizeIntentRequired = false;
 	private resizeIntentSatisfied = false;
 	/** Issue #294: seq of the F record that proved the current intent (gate
@@ -1982,7 +1986,7 @@ export class PtyAttachComponent implements Component {
 			targetCols: this.cols,
 			targetRows: this.rows,
 			geometryRevision: this.geometryRevision,
-			requiredGeometryRevision: this.resizeIntentRequired ? this.geometryRevision : undefined,
+			requiredGeometryRevision: this.resizeIntentRequired ? this.runnerGeometryRevision : undefined,
 			resizeIntentRequired: this.resizeIntentRequired,
 			resizeIntentSatisfied: this.resizeIntentSatisfied,
 			resizeIntentProofSeq: this.resizeIntentProofSeq,
@@ -2828,7 +2832,8 @@ export class PtyAttachComponent implements Component {
 			this.pendingEarlySyncTarget = null;
 		}
 		this.geometryRevision += 1;
-		this.resizeIntentId = this.geometryRevision;
+		this.runnerGeometryRevision += 1;
+		this.resizeIntentId = this.runnerGeometryRevision;
 		this.resizeIntentRequired = true;
 		this.resizeIntentSatisfied = false;
 		// Issue #312 C4: every new intent re-closes the commit gate and starts a
@@ -3032,9 +3037,21 @@ export class PtyAttachComponent implements Component {
 						}
 					}
 					this.status = "attached";
-					const status = (msg.status ?? msg) as { frameWitness?: { enabled?: unknown } };
+					const status = (msg.status ?? msg) as { frameWitness?: { enabled?: unknown; geometryRevision?: unknown } };
 					if (status.frameWitness?.enabled === true) {
 						const wasAvailable = this.frameWitnessAvailable;
+						const reconciled = reconcileWitnessGeometryRevision({
+							messageType: msg.type,
+							localGeometryRevision: this.geometryRevision,
+							runnerGeometryRevision: status.frameWitness.geometryRevision,
+							resizeIntentRequired: this.resizeIntentRequired,
+							hasCommittedView: this.committedView !== null,
+							hasViewProofIdentity: this.viewProofIdentity !== null,
+						});
+						if (reconciled.action === "seed") {
+							this.runnerGeometryRevision = reconciled.geometryRevision;
+							if (this.parserWritesInFlight === 0) this.geometryRevision = reconciled.geometryRevision;
+						}
 						this.frameWitnessAvailable = true;
 						// Latch on the first observation of this attach (idempotent):
 						// later losses may not strand the attach on the legacy path.
@@ -3237,7 +3254,7 @@ export class PtyAttachComponent implements Component {
 			this.viewProofTrailing.reset();
 			this.recentProtocolOutput = [];
 			const evidence = resizeIntentEvidenceFromRecords(
-				{ required: this.resizeIntentRequired, geometryRevision: this.geometryRevision, intentId: this.resizeIntentId, cols: this.cols, rows: this.rows },
+				{ required: this.resizeIntentRequired, geometryRevision: this.runnerGeometryRevision, intentId: this.resizeIntentId, cols: this.cols, rows: this.rows },
 				records,
 			);
 			this.resizeIntentSatisfied = evidence.satisfied;
@@ -3316,7 +3333,7 @@ export class PtyAttachComponent implements Component {
 					// re-evaluates through the same pure predicate (full validation
 					// incl. target dims); a non-match leaves the evidence untouched.
 					const evidence = resizeIntentEvidenceFromRecords(
-						{ required: this.resizeIntentRequired, geometryRevision: this.geometryRevision, intentId: this.resizeIntentId, cols: this.cols, rows: this.rows },
+						{ required: this.resizeIntentRequired, geometryRevision: this.runnerGeometryRevision, intentId: this.resizeIntentId, cols: this.cols, rows: this.rows },
 						[record],
 					);
 					if (evidence.satisfied) {
@@ -3327,6 +3344,61 @@ export class PtyAttachComponent implements Component {
 					}
 				}
 				this.evaluateAttachReady();
+			}
+			return;
+		}
+		if (event === "cmdAck") {
+			if (payload !== null && typeof payload === "object") {
+				const ack = payload as {
+					type?: unknown;
+					stage?: unknown;
+					cols?: unknown;
+					rows?: unknown;
+					frameWitnessIntent?: unknown;
+				};
+				const reconciled = reconcileResizeAppliedAck({
+					type: ack.type,
+					stage: ack.stage,
+					cols: ack.cols,
+					rows: ack.rows,
+					targetCols: this.cols,
+					targetRows: this.rows,
+					frameWitnessIntent: ack.frameWitnessIntent,
+					resizeIntentRequired: this.resizeIntentRequired,
+					resizeIntentSatisfied: this.resizeIntentSatisfied,
+					witnessLatched: this.witnessLatched,
+					localGeometryRevision: this.runnerGeometryRevision,
+					localIntentId: this.resizeIntentId,
+				});
+				if (reconciled.action === "clear-pre-witness-intent") {
+					this.commitGateDeadlineElapsed = false;
+					this.commitGateBlockedEmitted = false;
+					this.commitOnOpenPending = false;
+					if (this.commitGateDeadlineTimer !== null) {
+						this.clock.clear(this.commitGateDeadlineTimer);
+						this.commitGateDeadlineTimer = null;
+					}
+					this.resizeIntentRequired = false;
+					this.resizeIntentSatisfied = false;
+					this.resizeIntentId = 0;
+					this.resizeIntentProofSeq = null;
+					this.runnerGeometryRevision = reconciled.geometryRevision;
+					this.evaluateAttachReady();
+				} else if (reconciled.action === "align-intent") {
+					this.runnerGeometryRevision = reconciled.geometryRevision;
+					this.resizeIntentId = reconciled.intentId;
+					const evidence = resizeIntentEvidenceFromRecords(
+						{ required: this.resizeIntentRequired, geometryRevision: this.runnerGeometryRevision, intentId: this.resizeIntentId, cols: this.cols, rows: this.rows },
+						this.viewProofRecords,
+					);
+					if (evidence.satisfied) {
+						this.resizeIntentSatisfied = true;
+						this.resizeIntentProofSeq = evidence.proofSeq;
+						this.noteCommitGateOpened();
+						this.serviceCommitOnOpenNow();
+					}
+					this.evaluateAttachReady();
+				}
 			}
 			return;
 		}

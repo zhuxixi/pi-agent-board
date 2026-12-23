@@ -1628,3 +1628,94 @@ test("A3-4 (#294): live wrong-dims F1 -> S0 -> target F0 does not publish", () =
 	assert.equal(final.attaching, false, "the deliverable live matching target F rescues (positive control)");
 	assert.equal(final.readyReason, "complete");
 });
+
+test("issue #357: warm-host hello seeds runner geometryRevision so a differing resize matches rev N+1", () => {
+	const target = { protocol: 1, cols: 100, rows: 30, mode: "regular", rendererEpoch: 1, sessionEpoch: 1, focusPresent: true, overlayPresent: false, intentId: 3, geometryRevision: 3 };
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: true, geometryRevision: 2, generation: "gen-1" },
+			{ op: "snapshot", proof: "unavailable-candidate-open", text: "WARM 80" },
+			{ op: "geometry", cols: 100, rows: 30 },
+			{ op: "output", seq: 2, text: "\u001b[?2026hWARM 100\u001b[?2026l" },
+			{ op: "record", marker: "F", seq: 2, metadata: target },
+		],
+	});
+	assertScenarioOk("i357-warm-reattach", run);
+	const [afterHello, afterSnap, afterGeometry] = readouts(run.parsed).slice(1);
+	assert.equal(afterHello.identity.geometryRevision, 2, "hello seeds local geometryRevision from the warm host");
+	assert.equal(afterSnap.identity.geometryRevision, 2);
+	assert.equal(afterGeometry.identity.geometryRevision, 3, "next differing resize advances to N+1");
+	const final = run.parsed.final;
+	assert.equal(final.attaching, false, "matching F(intentId:3, geometryRevision:3) settles immediately");
+	assert.equal(final.readyReason, "complete");
+});
+
+test("issue #357: cold-start resize confirmed pre-witness via cmdAck(frameWitnessIntent:null) settles on target-size F0", () => {
+	const targetF0 = { protocol: 1, cols: 100, rows: 30, mode: "regular", rendererEpoch: 1, sessionEpoch: 1, focusPresent: true, overlayPresent: false, intentId: 0, geometryRevision: 0 };
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: false, generation: "gen-1" },
+			{ op: "snapshot", text: "COLD 80" },
+			{ op: "geometry", cols: 100, rows: 30 },
+			{ op: "cmdAck", type: "resize", stage: "applied", cols: 100, rows: 30, frameWitnessIntent: null },
+			{ op: "status", witness: true, geometryRevision: 0, generation: "gen-1" },
+			{ op: "output", seq: 2, text: "\u001b[?2026hCOLD 100\u001b[?2026l" },
+			{ op: "record", marker: "F", seq: 2, metadata: targetF0 },
+		],
+	});
+	assertScenarioOk("i357-cold-late-witness", run);
+	const final = run.parsed.final;
+	assert.equal(final.attaching, false, "pre-witness resize confirmed by cmdAck settles once reporter enables");
+	assert.equal(final.readyReason, "complete");
+	assert.equal(final.identity.runnerGeometryRevision, 0);
+	assert.equal(final.identity.resizeIntentRequired, false);
+});
+
+test("issue #357 (CR R1): in-flight status(rev 0) after local resize does not clear a live intent (1/1 still matches)", () => {
+	const target1 = { protocol: 1, cols: 100, rows: 30, mode: "regular", rendererEpoch: 1, sessionEpoch: 1, focusPresent: true, overlayPresent: false, intentId: 1, geometryRevision: 1 };
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: false, generation: "gen-1" },
+			{ op: "snapshot", text: "LIVE 80" },
+			// Client resizes locally while runner's status(enabled:true, rev:0) is still in flight.
+			{ op: "geometry", cols: 100, rows: 30 },
+			// In-flight status(rev:0) arrives before cmdAck(rev:1): MUST NOT reset geometryRevision to 0.
+			{ op: "status", witness: true, geometryRevision: 0, generation: "gen-1" },
+			{ op: "cmdAck", type: "resize", stage: "applied", cols: 100, rows: 30, frameWitnessIntent: { intentId: 1, geometryRevision: 1 } },
+			{ op: "output", seq: 2, text: "\u001b[?2026hLIVE 100\u001b[?2026l" },
+			{ op: "record", marker: "F", seq: 2, metadata: target1 },
+		],
+	});
+	assertScenarioOk("i357-inflight-status-rev0", run);
+	const afterStatus = readouts(run.parsed)[4];
+	assert.equal(afterStatus.identity.geometryRevision, 1, "in-flight status(rev 0) preserves live geometryRevision 1");
+	assert.equal(afterStatus.identity.resizeIntentRequired, true, "in-flight status(rev 0) preserves live resize-intent gate");
+	const final = run.parsed.final;
+	assert.equal(final.attaching, false, "live F(intentId:1, geometryRevision:1) matches and settles");
+	assert.equal(final.readyReason, "complete");
+});
+
+test("issue #357: cmdAck aligns local intent when another client bumped runner geometryRevision concurrently", () => {
+	const target3 = { protocol: 1, cols: 100, rows: 30, mode: "regular", rendererEpoch: 1, sessionEpoch: 1, focusPresent: true, overlayPresent: false, intentId: 3, geometryRevision: 3 };
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: true, geometryRevision: 0, generation: "gen-1" },
+			{ op: "snapshot", proof: "unavailable-candidate-open", text: "CONC 80" },
+			{ op: "geometry", cols: 100, rows: 30 },
+			{ op: "cmdAck", type: "resize", stage: "applied", cols: 100, rows: 30, frameWitnessIntent: { intentId: 3, geometryRevision: 3 } },
+			{ op: "output", seq: 2, text: "\u001b[?2026hCONC 100\u001b[?2026l" },
+			{ op: "record", marker: "F", seq: 2, metadata: target3 },
+		],
+	});
+	assertScenarioOk("i357-concurrent-align", run);
+	const afterAck = readouts(run.parsed)[4];
+	assert.equal(afterAck.identity.runnerGeometryRevision, 3);
+	assert.equal(afterAck.identity.resizeIntentRequired, true);
+	const final = run.parsed.final;
+	assert.equal(final.attaching, false);
+	assert.equal(final.readyReason, "complete");
+});

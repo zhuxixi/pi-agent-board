@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { canPublishAttachView, decideAttachPresentation } from "../src/core/pty-attach-render.mjs";
+import { canPublishAttachView, decideAttachPresentation, reconcileResizeAppliedAck, reconcileWitnessGeometryRevision } from "../src/core/pty-attach-render.mjs";
 
 const PARSER = { id: "parser-1" };
 const ID = {
@@ -267,4 +267,176 @@ test("A1b: a wrong-size ordinary head still waits on proof-geometry-mismatch", (
 test("A1b: a head carrying the intent itself keeps the original publish path", () => {
 	const intentMeta = { ...META, intentId: 7, geometryRevision: 2 };
 	assert.deepEqual(decide(armed({ viewProof: { ...COVERED, proof: { ...COVERED.proof, metadata: intentMeta } } })), { action: "publish", reason: "complete" });
+});
+
+test("issue #357: reconcileWitnessGeometryRevision seeds warm-host hello only and never clears on status(rev 0)", () => {
+	// Warm host already resized twice before this client attached.
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "hello",
+			localGeometryRevision: 0,
+			runnerGeometryRevision: 2,
+			resizeIntentRequired: false,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "seed", geometryRevision: 2 },
+	);
+	// Never seed on non-hello status or after committedView / viewProofIdentity already bound.
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "status",
+			localGeometryRevision: 0,
+			runnerGeometryRevision: 2,
+			resizeIntentRequired: false,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "noop" },
+	);
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "hello",
+			localGeometryRevision: 0,
+			runnerGeometryRevision: 2,
+			resizeIntentRequired: false,
+			hasCommittedView: true,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "noop" },
+	);
+	// In-flight status(rev 0) arriving after a local resize MUST NOT clear the gate (CR R1 issue-1).
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "status",
+			localGeometryRevision: 1,
+			runnerGeometryRevision: 0,
+			resizeIntentRequired: true,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "noop" },
+	);
+	// Missing/non-integer runnerGeometryRevision stays noop.
+	assert.deepEqual(
+		reconcileWitnessGeometryRevision({
+			messageType: "hello",
+			localGeometryRevision: 0,
+			runnerGeometryRevision: undefined,
+			resizeIntentRequired: false,
+			hasCommittedView: false,
+			hasViewProofIdentity: false,
+		}),
+		{ action: "noop" },
+	);
+});
+
+test("issue #357: reconcileResizeAppliedAck causally clears pre-witness intents and aligns concurrent runner revisions", () => {
+	// Explicit frameWitnessIntent:null while !witnessLatched proves pre-witness resize.
+	assert.deepEqual(
+		reconcileResizeAppliedAck({
+			type: "resize",
+			stage: "applied",
+			cols: 100,
+			rows: 30,
+			targetCols: 100,
+			targetRows: 30,
+			frameWitnessIntent: null,
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			witnessLatched: false,
+			localGeometryRevision: 1,
+			localIntentId: 1,
+		}),
+		{ action: "clear-pre-witness-intent", geometryRevision: 0 },
+	);
+	// Already latched (T8 A09 b): null intent never clears the geometry gate.
+	assert.deepEqual(
+		reconcileResizeAppliedAck({
+			type: "resize",
+			stage: "applied",
+			cols: 100,
+			rows: 30,
+			targetCols: 100,
+			targetRows: 30,
+			frameWitnessIntent: null,
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			witnessLatched: true,
+			localGeometryRevision: 1,
+			localIntentId: 1,
+		}),
+		{ action: "noop" },
+	);
+	// Older runner omitting frameWitnessIntent (undefined) stays noop.
+	assert.deepEqual(
+		reconcileResizeAppliedAck({
+			type: "resize",
+			stage: "applied",
+			cols: 100,
+			rows: 30,
+			targetCols: 100,
+			targetRows: 30,
+			frameWitnessIntent: undefined,
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			witnessLatched: false,
+			localGeometryRevision: 1,
+			localIntentId: 1,
+		}),
+		{ action: "noop" },
+	);
+	// Concurrent client bumped runner rev ahead of local rev: align to runner's authoritative intent.
+	assert.deepEqual(
+		reconcileResizeAppliedAck({
+			type: "resize",
+			stage: "applied",
+			cols: 100,
+			rows: 30,
+			targetCols: 100,
+			targetRows: 30,
+			frameWitnessIntent: { intentId: 3, geometryRevision: 3 },
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			witnessLatched: true,
+			localGeometryRevision: 1,
+			localIntentId: 1,
+		}),
+		{ action: "align-intent", geometryRevision: 3, intentId: 3 },
+	);
+	// Already aligned intent or non-matching dims / non-applied stages are noop.
+	assert.deepEqual(
+		reconcileResizeAppliedAck({
+			type: "resize",
+			stage: "applied",
+			cols: 100,
+			rows: 30,
+			targetCols: 100,
+			targetRows: 30,
+			frameWitnessIntent: { intentId: 1, geometryRevision: 1 },
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			witnessLatched: true,
+			localGeometryRevision: 1,
+			localIntentId: 1,
+		}),
+		{ action: "noop" },
+	);
+	assert.deepEqual(
+		reconcileResizeAppliedAck({
+			type: "resize",
+			stage: "applied",
+			cols: 90,
+			rows: 30,
+			targetCols: 100,
+			targetRows: 30,
+			frameWitnessIntent: null,
+			resizeIntentRequired: true,
+			resizeIntentSatisfied: false,
+			witnessLatched: false,
+			localGeometryRevision: 1,
+			localIntentId: 1,
+		}),
+		{ action: "noop" },
+	);
 });
