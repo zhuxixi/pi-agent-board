@@ -175,6 +175,7 @@ const VIEW_PROOF_PRESETS: Record<string, () => Record<string, unknown>> = {
 	"no-proof": () => ({ status: "unknown", reason: "no-proof", proof: null, throughSeq: null, cursorVisible: null }),
 	"no-output": () => ({ status: "unknown", reason: "no-output", proof: null, throughSeq: null, cursorVisible: null }),
 	"output-gap": () => ({ status: "unknown", reason: "output-gap", proof: null, throughSeq: null, cursorVisible: null }),
+	"journal-evicted": () => ({ status: "unknown", reason: "journal-evicted", proof: null, throughSeq: null, cursorVisible: null }),
 	// Issue #288 trailing-family arrival shapes (spec §1): the runner snapshot
 	// form (coverageFor `unavailable + trailing-unsafe`) and the UI live form
 	// (noteViewProofOutput → `unknown + view-proof-trailing-<identifier>`).
@@ -249,6 +250,7 @@ async function applySnapshot(h: Harness, step: Record<string, any>, state: Scena
 		generation: typeof step.generation === "string" ? step.generation : "gen-1",
 		snapshotSeq: beginSeq,
 		...(step.empty === true ? { empty: true } : {}),
+		...(typeof step.externalOutputActive === "boolean" ? { externalOutputActive: step.externalOutputActive } : {}),
 	})}\n`);
 	const frame = frameFor(step);
 	if (typeof frame === "string") c.onSocketData(`${JSON.stringify({ type: "snapshot_frame", data: frame })}\n`);
@@ -494,6 +496,7 @@ function readout(h: Harness, state: ScenarioState): Record<string, unknown> {
 		capRecoverable: (c.proofHardInvalidatedThisBaseline ?? null) !== c.baselineToken,
 		// Issue #284 §3.4: which path settled this attach (null while waiting).
 		readyReason: c.readyReason ?? null,
+		externalOutputActive: c.externalOutputActive === true,
 		diagnosticsCount: h.diagnostics.length,
 		viewProofRecordCount: c.viewProofRecordCount,
 		lastSeq: c.attachClient.getLastSeq(),

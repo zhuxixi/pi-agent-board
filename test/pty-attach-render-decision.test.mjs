@@ -440,3 +440,89 @@ test("issue #357: reconcileResizeAppliedAck causally clears pre-witness intents 
 		{ action: "noop" },
 	);
 });
+
+test("issue #334: externalOutputActive publishes external-output past proof/resize/committed gates", () => {
+	const evicted = { status: "unknown", reason: "journal-evicted", proof: null, throughSeq: null, cursorVisible: null };
+	const externalEvicted = {
+		externalOutputActive: true,
+		viewProof: evicted,
+		contentAvailable: false,
+		contentKind: "unknown",
+		resizeIntentRequired: true,
+		resizeIntentSatisfied: false,
+		intentId: 3,
+		requiredGeometryRevision: 3,
+		witnessLatched: true,
+		committedViewValid: false,
+		committedViewSource: "none",
+		committedContentKind: "unknown",
+		proofStatus: "invalid",
+		capRecoverable: false,
+		budgetElapsed: false,
+	};
+	assert.deepEqual(decide(externalEvicted), { action: "publish", reason: "external-output" });
+	// Even after deadline expiry, valid external state still publishes external-output.
+	assert.deepEqual(decide({ ...externalEvicted, deadlineState: "expired" }), { action: "publish", reason: "external-output" });
+	// Valid empty baseline with live seq >= 1 publishes external-output.
+	assert.deepEqual(decide({ ...externalEvicted, baselineState: "valid-empty", localSeq: 1 }), { action: "publish", reason: "external-output" });
+});
+
+test("issue #334: externalOutputActive still enforces baseline, parse, sync-frame, and geometry gates without falling into degraded chain", () => {
+	const base = {
+		externalOutputActive: true,
+		viewProof: { status: "unknown", reason: "journal-evicted", proof: null, throughSeq: null, cursorVisible: null },
+		witnessLatched: true,
+		committedViewValid: true,
+		committedViewSource: "snapshot",
+		committedViewCols: 80,
+		committedViewRows: 24,
+		committedContentKind: "complete",
+		proofStatus: "none",
+		budgetElapsed: true,
+	};
+	for (const [over, reason] of [
+		[{ baselineState: "hydrating" }, "baseline-hydrating"],
+		[{ baselineState: "unverified" }, "baseline-unverified"],
+		[{ baselineState: "undecided" }, "baseline-unknown"],
+		[{ localParseComplete: false }, "local-parse-incomplete"],
+		[{ frameState: "open" }, "sync-open"],
+		[{ frameState: "unknown" }, "frame-incomplete"],
+		[{ openSyncBlock: true }, "sync-open"],
+		[{ baselineState: "valid-empty", localSeq: 0 }, "empty-baseline-needs-live-complete"],
+		[{ targetCols: 0 }, "geometry-unknown"],
+		[{ targetRows: undefined }, "geometry-unknown"],
+	]) {
+		assert.deepEqual(decide({ ...base, ...over }), { action: "wait", reason }, JSON.stringify(over));
+	}
+	assert.deepEqual(decide({ ...base, localParseComplete: false, deadlineState: "expired" }), {
+		action: "wait",
+		reason: "deadline-expired:local-parse-incomplete",
+	});
+});
+
+test("issue #334: non-external or non-boolean externalOutputActive stays fail-closed on journal-evicted", () => {
+	const evictedWithRecovery = {
+		viewProof: { status: "unknown", reason: "journal-evicted", proof: null, throughSeq: null, cursorVisible: null },
+		contentAvailable: false,
+		contentKind: "unknown",
+		witnessLatched: true,
+		committedViewValid: true,
+		committedViewSource: "snapshot",
+		committedViewCols: 80,
+		committedViewRows: 24,
+		committedContentKind: "complete",
+		proofStatus: "invalid",
+		capRecoverable: false,
+		budgetElapsed: true,
+	};
+	for (const flag of [false, undefined, "true", 1]) {
+		assert.deepEqual(decide({ ...evictedWithRecovery, externalOutputActive: flag }), {
+			action: "wait",
+			reason: "proof-status-invalid",
+		});
+		assert.deepEqual(decide({ ...evictedWithRecovery, externalOutputActive: flag, deadlineState: "expired" }), {
+			action: "wait",
+			reason: "deadline-expired:proof-status-invalid",
+		});
+	}
+});

@@ -646,6 +646,22 @@ test("A5: a healthy externally owned buffer keeps the raw live projection", () =
 	assert.equal(byLabel.attached.render.body.some((line) => line.includes("LIVE")), true, "the live buffer is projected");
 });
 
+test("issue #334 + #316: an overflowed initial external snapshot must not settle via external-output", () => {
+	const { byLabel } = readouts({
+		terminal: { cols: 175, rows: 38 },
+		steps: [
+			{ op: "hello", witness: true },
+			{ op: "connect" },
+			{ op: "snapshot", raw: overflowingMarkerFrame("DIRTY"), externalOutputActive: true, label: "overflowed", render: true },
+		],
+	});
+	assert.equal(byLabel.overflowed.hydrateOverflowSkip, true);
+	assert.equal(byLabel.overflowed.attaching, true, "overflowed external parser must not settle");
+	assert.equal(byLabel.overflowed.usesCommittedProjection, true, "overflow recovery keeps the damaged parser hidden");
+	assert.equal(byLabel.overflowed.render.body.some((line) => line.includes("DIRTY")), false, "rejected buffer is never painted");
+	assert.ok(byLabel.overflowed.render.header.includes("Recovering terminal snapshot…"), byLabel.overflowed.render.header);
+});
+
 test("A5: the real raw Ctrl+\\ chord detaches from the failure view", () => {
 	const { byLabel } = readouts({
 		terminal: { cols: 175, rows: 38 },

@@ -333,9 +333,19 @@ export function reconcileResizeAppliedAck(input) {
  * value — including undefined — fails closed, and pending deadlines keep the
  * exact #284 pass set.
  *
+ * Issue #334 adds an explicit external-ownership publish branch: when
+ * `externalOutputActive === true` (e.g. Ctrl+G Nvim owns the child terminal
+ * and does not emit Pi's `?2026` synchronized frames), protocol readiness only
+ * checks baseline validity, local parse completion, closed sync frame state,
+ * and valid target geometry, then publishes with `reason: "external-output"` —
+ * skipping proof, resize-intent, and committed-view gates and never falling
+ * through to the degraded chain. Non-external states keep the exact fail-closed
+ * behavior.
+ *
  * @param {{
  *   closed?: boolean,
  *   mode?: "undecided" | "protocol" | "legacy" | "raw" | string,
+ *   externalOutputActive?: boolean,
  *   baselineState?: "unverified" | "hydrating" | "valid-empty" | "valid-content" | "undecided" | string,
  *   localParseComplete?: boolean,
  *   frameState?: "unknown" | "open" | "complete" | string,
@@ -378,9 +388,29 @@ export function decideAttachPresentation(state) {
 		reason: state.deadlineState === "expired" ? `deadline-expired:${reason}` : reason,
 	});
 	if (state.mode !== "protocol") return wait(`mode-${state.mode ?? "unknown"}`);
+	if (state.externalOutputActive === true) return externalOutputDecision(state, wait);
 	const full = fullViewDecision(state, wait);
 	if (full.action === "publish") return full;
 	return degradedViewDecision(state, wait) ?? full;
+}
+
+/** Issue #334: external-ownership publish branch (never enters degraded chain). */
+function externalOutputDecision(state, wait) {
+	if (state.baselineState !== "valid-content" && state.baselineState !== "valid-empty") {
+		if (state.baselineState === "hydrating") return wait("baseline-hydrating");
+		if (state.baselineState === "unverified") return wait("baseline-unverified");
+		return wait("baseline-unknown");
+	}
+	if (state.localParseComplete !== true) return wait("local-parse-incomplete");
+	if (state.frameState === "open") return wait("sync-open");
+	if (state.frameState !== "complete") return wait("frame-incomplete");
+	if (state.openSyncBlock === true) return wait("sync-open");
+	if (state.baselineState === "valid-empty") {
+		if (!Number.isInteger(state.localSeq) || state.localSeq < 1) return wait("empty-baseline-needs-live-complete");
+	}
+	if (!Number.isInteger(state.targetCols) || state.targetCols < 1) return wait("geometry-unknown");
+	if (!Number.isInteger(state.targetRows) || state.targetRows < 1) return wait("geometry-unknown");
+	return { action: "publish", reason: "external-output" };
 }
 
 /** The full-view (F) predicate chain. */
