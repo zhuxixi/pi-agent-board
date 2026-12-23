@@ -1719,3 +1719,88 @@ test("issue #357: cmdAck aligns local intent when another client bumped runner g
 	assert.equal(final.attaching, false);
 	assert.equal(final.readyReason, "complete");
 });
+
+test("issue #334: externalOutputActive snapshot with journal-evicted settles immediately via external-output", () => {
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: true, generation: "gen-1" },
+			{ op: "snapshot", proof: "journal-evicted", externalOutputActive: true, text: "NVIM LIVE" },
+		],
+	});
+	assertScenarioOk("i334-external-journal-evicted", run);
+	const final = run.parsed.final;
+	assert.equal(final.attaching, false, "external editor reattach must not stall on journal-evicted");
+	assert.equal(final.settledAt, 0, "external-output settles immediately without waiting for budget or cap");
+	assert.equal(final.readyReason, "external-output");
+	assert.equal(final.externalOutputActive, true);
+	assert.equal(final.receivedOutput, true);
+	// Preserve truthful proof diagnostics — no fake F recovery.
+	assert.equal(final.proofStatus, "invalid");
+	assert.equal(final.stickyInvalid, true);
+	assert.equal(final.hardInvalidated, true);
+	const settle = run.parsed.diagnostics.filter((event) => event.code === "attach_settle_ready");
+	assert.equal(settle.length, 1);
+	assert.equal(settle[0].details.readyReason, "external-output");
+	assert.equal(settle[0].details.proofStatus, "invalid");
+	assert.equal(settle[0].details.proofStickyInvalid, true);
+	assert.deepEqual(settle[0].details.latestViewProof, { status: "unknown", reason: "journal-evicted" });
+	const waitExpired = run.parsed.diagnostics.filter((event) => event.code === "attach_wait_expired");
+	assert.equal(waitExpired.length, 0);
+});
+
+test("issue #334: non-external snapshot with identical journal-evicted proof remains fail-closed past cap", () => {
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: true, generation: "gen-1" },
+			{ op: "snapshot", proof: "journal-evicted", externalOutputActive: false, text: "PI NO EXTERNAL" },
+			{ op: "advance", ms: 250 },
+			{ op: "advance", ms: 2250 },
+		],
+	});
+	assertScenarioOk("i334-non-external-journal-evicted", run);
+	const [afterSnapshot, atBudget, atCap] = readouts(run.parsed).slice(2);
+	assert.equal(afterSnapshot.attaching, true);
+	assert.equal(atBudget.attaching, true);
+	assert.equal(atBudget.notReadyReason, "proof-status-invalid");
+	assert.equal(atCap.attaching, true, "non-external hard invalidation must still fail closed past cap");
+	assert.equal(atCap.readyReason, null);
+	assert.equal(atCap.notReadyReason, "deadline-expired:proof-status-invalid");
+});
+
+test("issue #334: externalOutputActive reattach at a different terminal geometry settles without waiting for F resize-intent", () => {
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: true, generation: "gen-1" },
+			// Runner snapshot size (120x36) differs from attach viewport (80x24) -> opens resizeIntentRequired
+			// and blocks commitCommittedView, leaving committedView null while externalOutputActive=true.
+			{ op: "snapshot", cols: 120, rows: 36, proof: "journal-evicted", externalOutputActive: true, text: "NVIM RESIZED" },
+		],
+	});
+	assertScenarioOk("i334-external-different-geometry", run);
+	const final = run.parsed.final;
+	assert.equal(final.attaching, false, "external reattach across terminal sizes must settle immediately");
+	assert.equal(final.readyReason, "external-output");
+	assert.equal(final.identity.resizeIntentRequired, true);
+	assert.equal(final.committedView, null, "committedView stays null under external bypass");
+	assert.equal(final.externalOutputActive, true);
+});
+
+test("issue #334: externalOutputActive empty baseline waits for live output before settling", () => {
+	const run = runScenario({
+		steps: [
+			{ op: "connect" },
+			{ op: "hello", witness: true, generation: "gen-1" },
+			{ op: "snapshot", empty: true, externalOutputActive: true },
+			{ op: "output", seq: 1, text: "NVIM FIRST BYTE", syncClose: false },
+		],
+	});
+	assertScenarioOk("i334-external-empty-then-live", run);
+	const [afterEmpty, afterLive] = readouts(run.parsed).slice(2);
+	assert.equal(afterEmpty.attaching, true, "empty external baseline must wait for live output");
+	assert.equal(afterEmpty.notReadyReason, "empty-baseline-needs-live-complete");
+	assert.equal(afterLive.attaching, false, "first live external output settles immediately");
+	assert.equal(afterLive.readyReason, "external-output");
+});

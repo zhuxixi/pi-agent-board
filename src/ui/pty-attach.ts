@@ -50,8 +50,8 @@ export interface AttachSettleDiagnosticPatch {
 	details: { probeApi?: string; outcome: string; report?: string; late?: boolean };
 }
 
-/** Issue #284 §3.4: which path settled this attach (recorded as readyReason). */
-export type AttachReadyReason = "complete" | "committed-degraded" | "legacy-settle" | "legacy-cap";
+/** Issue #284 §3.4 / #334: which path settled this attach (recorded as readyReason). */
+export type AttachReadyReason = "complete" | "committed-degraded" | "external-output" | "legacy-settle" | "legacy-cap";
 
 /** Issue #284 §3.4/D5: recovery facts recorded at attach settle (and, from
  *  issue #288 D2, at each attach WAIT phase expiry). Numbers and finite
@@ -1949,17 +1949,26 @@ export class PtyAttachComponent implements Component {
 		if (!this.modernCommittedMode()) return;
 		const proofStatus = this.classifyLatestProof();
 		if (this.parserWritesInFlight > 0) return;
-		// Issue #312 C4: under a pending resize intent the commit gate holds the
-		// view empty by design, so the intent is the accurate wait reason —
-		// report it before the view-missing check. The #288 D2 prefix mirrors the
-		// policy's wait() helper once the deadline state has expired.
-		if (this.frameWitnessAvailable && this.resizeIntentRequired && !this.resizeIntentSatisfied) {
-			this.notReadyReason = this.deadlineState === "expired" ? "deadline-expired:resize-intent" : "resize-intent";
-			return;
-		}
-		if (this.committedView === null) {
-			this.notReadyReason = "committed-view-missing";
-			return;
+		// Issue #334: while an external editor owns the screen (and the hydrated
+		// parser has not overflowed under #316), external output does not emit Pi
+		// F proofs or ?2026l committed views; skip the Pi-only resize-intent and
+		// committed-view pre-checks so decideAttachPresentation can evaluate the
+		// explicit external-output path. Non-external and overflowed parsers keep
+		// the exact fail-closed pre-checks.
+		const externalBypass = this.externalOutputActive && !this.hydrateOverflowSkip;
+		if (!externalBypass) {
+			// Issue #312 C4: under a pending resize intent the commit gate holds the
+			// view empty by design, so the intent is the accurate wait reason —
+			// report it before the view-missing check. The #288 D2 prefix mirrors the
+			// policy's wait() helper once the deadline state has expired.
+			if (this.frameWitnessAvailable && this.resizeIntentRequired && !this.resizeIntentSatisfied) {
+				this.notReadyReason = this.deadlineState === "expired" ? "deadline-expired:resize-intent" : "resize-intent";
+				return;
+			}
+			if (this.committedView === null) {
+				this.notReadyReason = "committed-view-missing";
+				return;
+			}
 		}
 		const coverage = this.latestViewProof as { status?: string; proof?: { metadata?: unknown } | null } | null;
 		const proof = coverage?.status === "covered" && coverage.proof !== null ? coverage.proof : null;
@@ -1974,9 +1983,11 @@ export class PtyAttachComponent implements Component {
 		const decision = decideAttachPresentation({
 			closed: this.closed,
 			mode: this.attachMode,
+			externalOutputActive: externalBypass,
 			baselineState,
 			localParseComplete: this.parserWritesInFlight === 0 && this.localHydrationState !== "hydrating",
 			frameState: this.parserSyncOpen ? "open" : this.parserWritesInFlight > 0 ? "unknown" : "complete",
+			openSyncBlock: this.parserSyncOpen,
 			contentAvailable: this.receivedOutput === true && proof !== null,
 			contentKind: proof === null ? "unknown" : "complete",
 			localSeq,
@@ -1997,10 +2008,10 @@ export class PtyAttachComponent implements Component {
 			// protocol call into the degraded chain inside the policy.
 			witnessLatched: this.witnessLatched,
 			committedViewValid: this.committedViewValid(),
-			committedViewSource: committedView.source,
-			committedViewCols: committedView.sourceCols,
-			committedViewRows: committedView.sourceRows,
-			committedContentKind: committedView.contentKind,
+			committedViewSource: committedView?.source ?? "none",
+			committedViewCols: committedView?.sourceCols,
+			committedViewRows: committedView?.sourceRows,
+			committedContentKind: committedView?.contentKind ?? "unknown",
 			proofStatus,
 			// Issue #288 D1 cap floor: the hard-latch absence is the policy's
 			// recoverability fact — a trailing-only invalidation may pass
@@ -2010,18 +2021,26 @@ export class PtyAttachComponent implements Component {
 		});
 		this.notReadyReason = decision.action === "wait" ? decision.reason : null;
 		if (decision.action === "publish") {
-			// Issue #284 §3.1.1 recovery is publish-only: the covered
-			// classification precedes the full-view gates, so ONLY a policy
-			// "publish" — a fully valid F for the current baseline/identity —
-			// may clear the sticky failure fact. A wrong-geometry/intent F that
-			// merely covers the proof channel must keep the degraded path
-			// blocked (a covered-but-unpublishable F is exactly the shape the
-			// degraded chain refuses via proof-status-covered).
-			this.proofInvalidatedBaselineToken = null;
-			this.proofHardInvalidatedThisBaseline = null;
-			this.lastProofStickyInvalid = false;
-			this.publishabilityState = "ready";
-			this.finishAttachTransition("complete");
+			if (decision.reason === "external-output") {
+				// Issue #334: external-output settles without a valid F proof, so keep
+				// the sticky/hard proof latches intact (preserving #284 publish-only
+				// recovery semantics and truthful settle diagnostics).
+				this.publishabilityState = "ready";
+				this.finishAttachTransition("external-output");
+			} else {
+				// Issue #284 §3.1.1 recovery is publish-only: the covered
+				// classification precedes the full-view gates, so ONLY a policy
+				// "publish" — a fully valid F for the current baseline/identity —
+				// may clear the sticky failure fact. A wrong-geometry/intent F that
+				// merely covers the proof channel must keep the degraded path
+				// blocked (a covered-but-unpublishable F is exactly the shape the
+				// degraded chain refuses via proof-status-covered).
+				this.proofInvalidatedBaselineToken = null;
+				this.proofHardInvalidatedThisBaseline = null;
+				this.lastProofStickyInvalid = false;
+				this.publishabilityState = "ready";
+				this.finishAttachTransition("complete");
+			}
 		} else if (decision.action === "publish-degraded") {
 			this.publishabilityState = "ready";
 			this.finishAttachTransition("committed-degraded");
@@ -3569,6 +3588,9 @@ export class PtyAttachComponent implements Component {
 					this.screenOwnerResyncPending = false;
 					this.resyncScreenOwnerAdapter(term, parserEpoch);
 				}
+				// Mark output received before commitCommittedView triggers
+				// evaluateAttachReady so a synchronous settle renders the hydrated grid.
+				this.receivedOutput = true;
 				if (!this.parserSyncOpen) this.commitCommittedView(term, parserEpoch, "snapshot");
 			}
 			this.receivedOutput = true;
