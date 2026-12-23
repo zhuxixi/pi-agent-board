@@ -399,6 +399,14 @@ export class FrameCandidateEvaluator {
 		return this.#candidate === null ? null : this.#candidate.frameId;
 	}
 
+	/** True when an open candidate has a fresh sentinel and sampled the exact pending intent geometry. */
+	openCandidateMatchesIntent() {
+		const candidate = this.#candidate;
+		if (candidate === null || candidate.sentinel === null) return false;
+		if (candidate.intentId < 1 || candidate.intentCols === null || candidate.intentRows === null) return false;
+		return candidate.sampledCols === candidate.intentCols && candidate.sampledRows === candidate.intentRows;
+	}
+
 	get intentRefused() {
 		return this.#intentRefused;
 	}

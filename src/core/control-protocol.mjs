@@ -377,8 +377,8 @@ export function createResizeTracker({ keep = RESIZE_TRACKER_KEEP_DEFAULT } = {})
 			forgetOldest();
 			return { superseded, duplicate: false };
 		},
-		applied(commandId, cols, rows) {
-			results.set(commandId, { cols, rows });
+		applied(commandId, cols, rows, extra = undefined) {
+			results.set(commandId, extra === undefined ? { cols, rows } : { cols, rows, ...extra });
 			for (const [clientId, pending] of pendingByClient) {
 				if (pending.commandId === commandId) pendingByClient.delete(clientId);
 			}

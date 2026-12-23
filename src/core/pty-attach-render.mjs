@@ -217,6 +217,101 @@ export function shouldCommitCommittedView(facts) {
 }
 
 /**
+ * Issue #357: seed the client's local geometryRevision on initial `hello` when
+ * attaching to a warm host that has already processed N > 0 resizes, so the
+ * client's next differing resize advances both sides to `N + 1`.
+ *
+ * Pre-witness cold-start intents are NOT decided here via revision comparisons
+ * (an in-flight `status(rev 0)` can arrive after a local resize that the runner
+ * actually processed with the reporter enabled); those are reconciled causally
+ * via `reconcileResizeAppliedAck()` using the runner's correlated `cmd_ack`.
+ *
+ * Pure by contract.
+ * @param {{
+ *   messageType: string,
+ *   localGeometryRevision: number,
+ *   runnerGeometryRevision: unknown,
+ *   resizeIntentRequired: boolean,
+ *   hasCommittedView: boolean,
+ *   hasViewProofIdentity: boolean,
+ * }} input
+ * @returns {{ action: "noop" } | { action: "seed", geometryRevision: number }}
+ */
+export function reconcileWitnessGeometryRevision(input) {
+	if (input === null || typeof input !== "object") return { action: "noop" };
+	const runnerRev = input.runnerGeometryRevision;
+	if (!Number.isInteger(runnerRev) || runnerRev < 0) return { action: "noop" };
+	if (
+		input.messageType === "hello" &&
+		input.localGeometryRevision === 0 &&
+		runnerRev > 0 &&
+		input.resizeIntentRequired !== true &&
+		input.hasCommittedView !== true &&
+		input.hasViewProofIdentity !== true
+	) {
+		return { action: "seed", geometryRevision: runnerRev };
+	}
+	return { action: "noop" };
+}
+
+/**
+ * Issue #357: reconcile a pending client resize intent against the runner's
+ * authoritative `cmd_ack (stage: "applied")` for `resize`.
+ *
+ * - Explicit `frameWitnessIntent: null` (not `undefined` from an older runner)
+ *   while `!witnessLatched` proves causally that the runner applied this resize
+ *   before any frame reporter existed: clear the orphaned pre-witness intent
+ *   gate and reset `geometryRevision` to `0` (target `cols`/`rows` proof checks
+ *   in `decideAttachPresentation` still gate readiness safely).
+ * - `frameWitnessIntent: { intentId, geometryRevision }` with positive integers
+ *   authoritatively aligns client revision/intentId when another client resized
+ *   concurrently between `hello` and `resize`.
+ * - Missing `frameWitnessIntent`, non-matching dims, non-`applied` stages, or
+ *   already-latched hosts with `null` fail closed (`noop`), preserving `T8 A09 b`.
+ *
+ * Pure by contract.
+ * @param {{
+ *   type?: unknown,
+ *   stage?: unknown,
+ *   cols?: unknown,
+ *   rows?: unknown,
+ *   targetCols: number,
+ *   targetRows: number,
+ *   frameWitnessIntent?: unknown,
+ *   resizeIntentRequired: boolean,
+ *   resizeIntentSatisfied: boolean,
+ *   witnessLatched: boolean,
+ *   localGeometryRevision: number,
+ *   localIntentId: number,
+ * }} input
+ * @returns {{ action: "noop" } | { action: "clear-pre-witness-intent", geometryRevision: number } | { action: "align-intent", geometryRevision: number, intentId: number }}
+ */
+export function reconcileResizeAppliedAck(input) {
+	if (input === null || typeof input !== "object") return { action: "noop" };
+	if (input.type !== "resize" || input.stage !== "applied") return { action: "noop" };
+	if (input.resizeIntentRequired !== true || input.resizeIntentSatisfied === true) return { action: "noop" };
+	if (input.cols !== input.targetCols || input.rows !== input.targetRows) return { action: "noop" };
+	const intent = input.frameWitnessIntent;
+	if (intent === undefined) return { action: "noop" };
+	if (intent === null) {
+		if (input.witnessLatched === true) return { action: "noop" };
+		return { action: "clear-pre-witness-intent", geometryRevision: 0 };
+	}
+	if (
+		typeof intent === "object" &&
+		Number.isInteger(intent.intentId) &&
+		intent.intentId >= 1 &&
+		Number.isInteger(intent.geometryRevision) &&
+		intent.geometryRevision >= 1
+	) {
+		if (intent.geometryRevision !== input.localGeometryRevision || intent.intentId !== input.localIntentId) {
+			return { action: "align-intent", geometryRevision: intent.geometryRevision, intentId: intent.intentId };
+		}
+	}
+	return { action: "noop" };
+}
+
+/**
  * Pure §4 presentation decision. It consumes only immutable facts — no clock,
  * timer, terminal or I/O. `deadlineState:"expired"` can only change a WAIT
  * reason; it can never upgrade an incomplete view to publish. Legacy decisions

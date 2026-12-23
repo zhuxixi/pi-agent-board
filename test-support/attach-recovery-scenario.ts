@@ -440,6 +440,7 @@ function readout(h: Harness, state: ScenarioState): Record<string, unknown> {
 			baselineToken: c.baselineToken,
 			parserEpoch: c.parserEpoch,
 			geometryRevision: c.geometryRevision,
+			runnerGeometryRevision: c.runnerGeometryRevision,
 			resizeIntentRequired: c.resizeIntentRequired === true,
 		},
 		committedView:
@@ -514,9 +515,11 @@ async function applyStep(h: Harness, step: Record<string, any>, state: ScenarioS
 		case "hello":
 		case "status": {
 			const c = h.component as any;
+			const frameWitness: Record<string, unknown> = { enabled: step.witness !== false };
+			if (Number.isInteger(step.geometryRevision)) frameWitness.geometryRevision = step.geometryRevision;
 			const line = {
 				type: step.op === "hello" ? "hello" : "status",
-				status: { frameWitness: { enabled: step.witness !== false } },
+				status: { frameWitness },
 				generation: typeof step.generation === "string" ? step.generation : "gen-1",
 			};
 			c.onSocketData(`${JSON.stringify(line)}\n`);
@@ -536,6 +539,16 @@ async function applyStep(h: Harness, step: Record<string, any>, state: ScenarioS
 			break;
 		case "proofState":
 			applyProofState(h, step);
+			break;
+		case "cmdAck":
+			(h.component as any).handleAttachEvent("cmdAck", {
+				commandId: step.commandId ?? "cmd-1",
+				type: step.type ?? "resize",
+				stage: step.stage ?? "applied",
+				cols: step.cols,
+				rows: step.rows,
+				...(step.frameWitnessIntent !== undefined ? { frameWitnessIntent: step.frameWitnessIntent } : {}),
+			});
 			break;
 		case "geometry":
 			applyGeometry(h, step);
