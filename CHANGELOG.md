@@ -5,6 +5,52 @@ conventional commits by `scripts/release_helper.mjs`. Entries are
 forward-only: they begin with the first release after this file landed —
 for earlier history, see the git log and the pull-request list.
 
+## [0.15.0] - 2026-12-23
+
+### Features
+
+- **dashboard**: default Start session to Local, remember last target, and cache remote launch context (#352)
+- **dashboard**: put target first and sync remote host cwd/model/thinking in launch dialog (#348)
+- **remote**: add host launch context, directory browse, and direct-cwd/model create (#347)
+- **remote**: mark remote groups/rows clearly and speed up remote attach (#345)
+- **remote**: host-native bundle mode, systemd templates, and deployment runbook (#336)
+- **remote**: host-unified control, dynamic repoPath worktrees, and local picker (#335)
+- **remote**: add host-unified read projection, SSE sync, and cold-wake attach (issue #332) (#333)
+- **remote**: host Pi sessions on a remote workstation (issue #314) (#327)
+
+### Fixes
+
+- **attach**: allow synchronized-frame Kitty graphics APC and iTerm2 images in frame-witness scanner (#361)
+- **attach**: reconnect lost frame-witness reporter with backoff and log loss diagnostics (#359)
+- **attach**: prevent resize-intent race, regular-mode zero-diff deadlock, and geometryRevision desync (#358)
+- **locks/startup**: reclaim dead non-Linux leases immediately and short-circuit hosted-child status (#355)
+- **dashboard**: show host-unified remote cwd and group by full remote path (#350)
+- **remote**: clear stale on idle SSE reconnect and fix NaNd age (#344)
+- **remote**: avoid >256 archived session 503 and align host-unified client (#341)
+- **attach**: preserve OSC 8 hyperlinks across snapshot redraw (#339)
+- **remote**: keep host-native runners free of pi-coding-agent imports (#337)
+- **remote**: harden client timeouts, mutation eviction, API recovery exit, and retention (issue #314) (#331)
+- **attach**: do not arm legacy jiggle while attachMode is undecided (issue #267) (#329)
+- **state**: reject stale foreground projections so a finished session leaves RUNNING (issue #320) (#326)
+- **attach**: decode the attach socket with a stateful UTF-8 decoder (issue #321) (#323)
+- **attach**: keep overflowed snapshots off screen (issue #316) (#317)
+- **attach**: gate commits on the frame's render geometry (#313)
+- **host**: make the terminal-host replace gate identity-aware (#302)
+
+### Performance
+
+- **runtime/store**: reuse extension service, index session files, and cache hot I/O (#356)
+
+### Changes
+
+- **attach**: fix 21A delayed-B covered-snapshot and undecided drain races (issue #315) (#330)
+- extend the D2 timeout evidence with snapshot, host witness and policy facts (issue #315) (#328)
+- retain attach failure evidence in CI (issue #315) (#318)
+- serialize the process phase in the suite runner (issue #306) (#310)
+- skip B/Q real-time budgets under coverage instrumentation (issue #305) (#309)
+
+[0.15.0]: https://github.com/zhuxixi/pi-agent-board/compare/v0.14.0...v0.15.0
+
 ## [0.14.0] - 2026-11-24
 
 ### Features
