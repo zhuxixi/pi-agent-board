@@ -208,6 +208,39 @@ test("real parser tracks external output ownership across synced alt-screen exit
 	assert.equal(model.externalOutputActive, false);
 });
 
+test("real parser tracks Pi 1.11 fullscreen transcript-dump and regular-mode ?2004l handoff (issue #366)", async () => {
+	// Fullscreen Pi 1.11 stopForExternalEditor: transcript dump resets via ?2026h...?2026l,
+	// then transcript.stop() emits ?2004l before launching Nvim.
+	const full = createTerminalModel({ cols: 80, rows: 22 });
+	feedOutput(full, "\x1b[?2004h\x1b[?1049h\x1b[?2026hPI_FULL\x1b[?2026l");
+	await whenIdle(full);
+	assert.equal(full.externalOutputActive, false);
+	feedOutput(
+		full,
+		"\x1b[?2004l\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l" +
+			"\x1b[?2026hTRANSCRIPT\x1b[?2026l" +
+			"\x1b[?25h\x1b[?2004lLaunching external editor: nvim\r\n" +
+			"\x1b[?1049h\x1b[?2004hNVIM_BODY",
+	);
+	await whenIdle(full);
+	assert.equal(full.externalOutputActive, true);
+	feedOutput(full, "\x1b[?2004l\x1b[?1049l\x1b[?2004h\x1b[?1049h\x1b[?2026hPI_BACK\x1b[?2026l");
+	await whenIdle(full);
+	assert.equal(full.externalOutputActive, false);
+
+	// Regular mode: no ?1049l at all — tui.stop() only emits ?2004l.
+	const regular = createTerminalModel({ cols: 80, rows: 22 });
+	feedOutput(regular, "\x1b[?2004h\x1b[?2026hPI_REGULAR\x1b[?2026l");
+	await whenIdle(regular);
+	assert.equal(regular.externalOutputActive, false);
+	feedOutput(regular, "\x1b[?25h\x1b[?2004lLaunching external editor: nvim\r\n\x1b[?1049h\x1b[?2004hNVIM_REG");
+	await whenIdle(regular);
+	assert.equal(regular.externalOutputActive, true);
+	feedOutput(regular, "\x1b[?2004l\x1b[?1049l\x1b[?2004h\x1b[?2026hPI_REG_BACK\x1b[?2026l");
+	await whenIdle(regular);
+	assert.equal(regular.externalOutputActive, false);
+});
+
 test("fake parsers without registerCsiHandler keep externalOutputActive false", async () => {
 	// The adapter's empty-array path: no parser API, no observers, no crashes —
 	// seq/ring behavior is unchanged and the fact stays at its default.

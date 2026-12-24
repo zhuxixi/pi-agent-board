@@ -33,7 +33,7 @@ test("issue #278: external editor live projection, interaction ownership and res
 		assert.equal(result.status, 0, `scenario failed (artifact preserved at ${artifactDir}): ${(result.stderr ?? "").slice(-2000)}\n${JSON.stringify(parsed, null, 2)}`);
 		assert.equal(parsed.ok, true, `scenario checks failed (artifact preserved at ${artifactDir}): ${JSON.stringify(parsed, null, 2)}`);
 		assert.deepEqual(parsed.checks.filter((check) => !check.ok), []);
-		assert.equal(parsed.checks.length, 7);
+		assert.equal(parsed.checks.length, 10);
 		assert.deepEqual(
 			parsed.checks.map((check) => check.name),
 			[
@@ -44,6 +44,9 @@ test("issue #278: external editor live projection, interaction ownership and res
 				"epoch reset and a new generation clear external ownership",
 				"legacy fallback resets ownership and renders the live buffer",
 				"dispose clears ownership and closes the surface",
+				"Pi 1.11 stopForExternalEditor (?2026 transcript dump + ?2004l) projects live and restores cleanly",
+				"hydration frame emitting ?2004l never activates external ownership and preserves syncOpen",
+				"undecided mode ignores ?2004l warm-start replay without adopting ownership or clearing interaction",
 			],
 		);
 	} finally {

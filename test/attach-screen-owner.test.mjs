@@ -153,3 +153,68 @@ test("adapter: explicit initial state is honored", async (t) => {
 	await new Promise((resolve) => term.write("\x1b[?1049h", resolve));
 	assert.deepEqual(transitions.at(-1).current, { syncOpen: true, externalOutputActive: true });
 });
+
+// Issue #366: Pi >=1.11 stopForExternalEditor emits a TuiMainScreen transcript
+// dump (?2026h...?2026l) after exiting alt screen, then transcript.stop() emits
+// ?2004l (disable bracketed paste). Regular mode also only emits ?2004l.
+test("reducer: createAttachScreenOwnerState accepts optional syncOpen", () => {
+	assert.deepEqual(createAttachScreenOwnerState(false), { syncOpen: false, externalOutputActive: false });
+	assert.deepEqual(createAttachScreenOwnerState(true), { syncOpen: false, externalOutputActive: true });
+	assert.deepEqual(createAttachScreenOwnerState(false, true), { syncOpen: true, externalOutputActive: false });
+	assert.deepEqual(createAttachScreenOwnerState(true, true), { syncOpen: true, externalOutputActive: true });
+});
+
+test("reducer: ?2004l marks external output (regular & Pi 1.11 fullscreen) and ?2004h does not clear it", () => {
+	const initial = createAttachScreenOwnerState();
+	// Regular mode: ProcessTerminal.stop() emits ?2004l with no ?1049l.
+	const stopped = transitionAttachScreenOwner(initial, { type: "csi", final: "l", params: [2004] });
+	assert.deepEqual(stopped, { syncOpen: false, externalOutputActive: true });
+	// Nvim startup enables alt screen and bracketed paste (?2004h) — must stay external.
+	const afterAlt = transitionAttachScreenOwner(stopped, { type: "csi", final: "h", params: [1049] });
+	assert.deepEqual(afterAlt, { syncOpen: false, externalOutputActive: true });
+	const afterNvimPaste = transitionAttachScreenOwner(afterAlt, { type: "csi", final: "h", params: [2004] });
+	assert.deepEqual(afterNvimPaste, { syncOpen: false, externalOutputActive: true });
+	// Only Pi's next synchronized frame open (?2026h) reclaims ownership.
+	const reclaimed = transitionAttachScreenOwner(afterNvimPaste, { type: "csi", final: "h", params: [2026] });
+	assert.deepEqual(reclaimed, { syncOpen: true, externalOutputActive: false });
+});
+
+test("reducer: combined ?2004l + ?2026l params in any order close sync and mark external output", () => {
+	for (const params of [[2004, 2026], [2026, 2004], [[2004, 2026]]]) {
+		const open = { syncOpen: true, externalOutputActive: false };
+		assert.deepEqual(transitionAttachScreenOwner(open, { type: "csi", final: "l", params }), {
+			syncOpen: false, externalOutputActive: true,
+		});
+	}
+});
+
+test("adapter: real parser tracks Pi 1.11 stopForExternalEditor transcript dump + ?2004l handoff", async (t) => {
+	const term = new Terminal({ cols: 80, rows: 24, allowProposedApi: true });
+	t.after(() => term.dispose());
+	const transitions = [];
+	installAttachScreenOwnerObservers(term, {
+		onTransition: (fact) => transitions.push(fact),
+	});
+	const feed = (data) => new Promise((resolve) => term.write(data, resolve));
+
+	// Pi 1.11 fullscreen Ctrl+G:
+	// 1) tui.stop({ preserveScreen: true }) -> ?2004l then ?2026h ?1049l ?2026l
+	// 2) transcript.renderNow(true) -> ?2026h ... ?2026l (clears externalOutputActive)
+	// 3) transcript.stop() -> ?2004l (re-activates externalOutputActive)
+	await feed("\x1b[?2004h\x1b[?1049h\x1b[?2026hPI\x1b[?2026l");
+	assert.equal(transitions.at(-1).current.externalOutputActive, false);
+	await feed("\x1b[?2004l\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l");
+	assert.equal(transitions.at(-1).current.externalOutputActive, true);
+	await feed("\x1b[?2026hTRANSCRIPT_DUMP\x1b[?2026l");
+	assert.equal(transitions.at(-1).current.externalOutputActive, false);
+	await feed("\x1b[?25h\x1b[?2004lLaunching external editor: nvim\r\n");
+	assert.equal(transitions.at(-1).current.externalOutputActive, true);
+	// Nvim takes alt screen + enables bracketed paste — remains external.
+	await feed("\x1b[?1049h\x1b[?2004hNVIM_EDIT");
+	assert.equal(transitions.at(-1).current.externalOutputActive, true);
+	// Nvim exits, Pi starts (?2004h, ?1049h) and renders next ?2026h frame.
+	await feed("\x1b[?2004l\x1b[?1049l\x1b[?2004h\x1b[?1049h");
+	assert.equal(transitions.at(-1).current.externalOutputActive, true);
+	await feed("\x1b[?2026hPI_RESTORED\x1b[?2026l");
+	assert.deepEqual(transitions.at(-1).current, { syncOpen: false, externalOutputActive: false });
+});
