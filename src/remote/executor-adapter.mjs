@@ -1246,7 +1246,7 @@ export function createExecutorAdapter({
 		if (typeof action !== "string" || !SESSION_STATE_ACTIONS.includes(action)) {
 			throw new ApiProblem(400, "invalid_payload", "invalid_payload");
 		}
-		return withQueueLock(sessionId, async () => {
+		const result = await withQueueLock(sessionId, async () => {
 			requireStores();
 			const meta = readMeta(root, sessionId);
 			if (!meta) throw new ApiProblem(404, "unknown_session", "unknown_session");
@@ -1270,6 +1270,8 @@ export function createExecutorAdapter({
 				snapshot: current?.snapshot ?? null,
 			};
 		});
+		if (!result) throw problem("session_busy");
+		return result;
 	}
 
 	return {

@@ -12,7 +12,8 @@ import WebSocket from "ws";
 
 import { encodeCommand } from "../src/core/control-protocol.mjs";
 import { enqueueFollowUp, readFollowUpQueue } from "../src/core/follow-up-queue.mjs";
-import { captureStartToken } from "../src/core/pid.mjs";
+import { tryAcquireOwnedViewLock } from "../src/core/locks.mjs";
+import { captureStartToken, currentProcessIdentity } from "../src/core/pid.mjs";
 import { filterRows, groupRowsByFolder, rowView } from "../src/core/rows.mjs";
 import { createView, readHost, readMeta, readRoster, writeMeta, writeState } from "../src/core/store.mjs";
 import { recordCwdLaunch, readCwdStats } from "../src/core/cwd-stats.mjs";
@@ -1903,6 +1904,23 @@ test("Issue #370: host-unified hold/resume/complete works end-to-end with authz,
 	const busyDone = await backend.markCompleted(busyMeta.id);
 	assert.equal(busyDone.ok, false);
 	assert.match(busyDone.error, /Wait for the active run to finish before marking done/);
+
+	// 2b. Per-session remote-queue lock contention returns 409 session_busy (never silent 200 ok).
+	const heldLock = tryAcquireOwnedViewLock(f.boardRoot, localMeta.id, "remote-queue", { identity: currentProcessIdentity() });
+	assert.equal(heldLock.acquired, true, "fixture must acquire remote-queue lease");
+	try {
+		const contendedHttp = await f.requestJson("laptop", `/v1/sessions/${localMeta.id}/state`, { method: "POST", body: { action: "hold" } });
+		assert.equal(contendedHttp.status, 409);
+		assert.equal(contendedHttp.body.code, "session_busy");
+		const contendedClient = await backend.holdView(localMeta.id);
+		assert.equal(contendedClient.ok, false);
+		assert.match(contendedClient.error, /Wait for the active run to finish before placing on hold/);
+		assert.equal(f.service.row(localMeta.id)?.state?.semanticState, "completed", "contended hold must not mutate session state");
+	} finally {
+		heldLock.lease.release();
+	}
+	assert.deepEqual(await backend.holdView(localMeta.id), { ok: true });
+	assert.equal(f.service.row(localMeta.id)?.state?.semanticState, "holding");
 
 	// 3. Scoped client can hold its authorized workspace session, receives NO hostCwd/hostHomeDir, and gets 403 on host-local.
 	const scopedHold = await f.requestJson("scoped", `/v1/sessions/${regMeta.id}/state`, { method: "POST", body: { action: "hold" } });

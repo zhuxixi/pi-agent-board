@@ -168,13 +168,16 @@ export function createRemoteApi({
 				const session = await findAuthorizedSession(context, false);
 				const includeHostPaths = hasHostPathAccess(context);
 				const result = await executor.setSessionState(session.sessionId, request.payload.action);
-				const snapshot = result?.snapshot
+				if (!result || result.ok !== true) {
+					throw new ApiProblem(500, "internal_error", "internal_error");
+				}
+				const snapshot = result.snapshot
 					? sanitizeForWire(result.snapshot, { allowHostPaths: includeHostPaths })
 					: null;
 				return sendJson(res, 200, {
-					ok: result?.ok !== false,
-					state: typeof result?.state === "string" ? sanitizeTerminalText(result.state) : (snapshot?.state ?? null),
-					cursor: typeof result?.cursor === "string" ? result.cursor : null,
+					ok: true,
+					state: typeof result.state === "string" ? sanitizeTerminalText(result.state) : (snapshot?.state ?? null),
+					cursor: typeof result.cursor === "string" ? result.cursor : null,
 					...(snapshot ? { snapshot } : {}),
 				});
 			}
