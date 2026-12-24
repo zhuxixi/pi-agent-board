@@ -2150,3 +2150,107 @@ test("#257 A2: a legacy runner does not unlink a replaced endpoint", async (t) =
 		await stopLegacyRunner(runner, root);
 	}
 });
+
+test("issue #367: owned runner persists externalOutputActive into host.json across detach and clears on ?2026h", async () => {
+	const root = freshRoot();
+	const instanceId = "inst-ext-owned";
+	let runner;
+	try {
+		const meta = createView(root, { id: "v1", name: "ext-owned", cwd: process.cwd() });
+		const socketPath = P.hostEndpointPathFor(process.platform, root, "v1", instanceId);
+		const configPath = P.hostConfigPathFor(root, "v1", instanceId);
+		const claim = claimHost(root, {
+			viewId: "v1",
+			instanceId,
+			configPath,
+			socketPath,
+			claimAt: Date.now(),
+			claimPid: process.pid,
+			claimIdentity: null,
+			cols: 80,
+			rows: 24,
+		});
+		assert.equal(claim.claimed, true);
+		assert.equal(claim.host.externalOutputActive, false);
+		atomicWriteJson(configPath, {
+			root,
+			viewId: "v1",
+			instanceId,
+			socketPath,
+			sessionFile: meta.sessionFile,
+			cwd: process.cwd(),
+			initialPrompt: null,
+			piCommand: process.execPath,
+			piArgsPrefix: [resolve("test-support/fake-pty-pi.mjs")],
+			model: null,
+			tools: null,
+			env: { AGENT_BOARD_ALLOW_PIPE_FALLBACK: "1" },
+			cols: 80,
+			rows: 24,
+		});
+		runner = spawn(process.execPath, [resolve("runner/pty-runner.mjs"), configPath], { stdio: ["ignore", "pipe", "pipe"] });
+		runner.stdout.resume();
+		runner.stderr.resume();
+		await waitFor(() => hostReady(root, "v1"));
+		assert.equal(readHost(root, "v1")?.externalOutputActive, false, "starts false");
+
+		// Connect a client, emit ?2004l (Pi stopForExternalEditor / tui.stop), then detach.
+		const client = createConnection(socketPath);
+		client.on("error", () => {});
+		await once(client, "connect");
+		send(client, { type: "hello", clientId: "ui-ext-test" });
+		await waitFor(() => readHost(root, "v1")?.attachedClients === 1, 3000);
+		send(client, { type: "input", data: "\x1b[?2004l" });
+		await waitFor(() => readHost(root, "v1")?.externalOutputActive === true, 3000);
+		client.destroy();
+		await waitFor(() => {
+			const h = readHost(root, "v1");
+			return h && h.attachedClients === 0 ? h : false;
+		}, 3000);
+		assert.equal(readHost(root, "v1")?.externalOutputActive, true, "detached host retains externalOutputActive=true");
+
+		// Re-connect and emit Pi's restore sync-open (?2026h ... ?2026l): clears externalOutputActive.
+		const client2 = createConnection(socketPath);
+		client2.on("error", () => {});
+		await once(client2, "connect");
+		send(client2, { type: "hello", clientId: "ui-ext-test-2" });
+		send(client2, { type: "input", data: "\x1b[?2026hPI_BACK\x1b[?2026l" });
+		await waitFor(() => readHost(root, "v1")?.externalOutputActive === false, 3000);
+		send(client2, { type: "input", data: "exit\r" });
+		await waitForExit(runner, 5000);
+		client2.destroy();
+	} finally {
+		await stopRunner(runner);
+		reapChild(root, "v1");
+		await new Promise((r) => setTimeout(r, 50));
+		rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("issue #367: legacy runner persists externalOutputActive into host.json and clears on ?2026h", async () => {
+	const { root, runner, socketPath } = await bootLegacyRunner();
+	try {
+		assert.equal(readHost(root, "v1")?.externalOutputActive, false, "legacy starts false");
+		const client = createConnection(socketPath);
+		client.on("error", () => {});
+		await once(client, "connect");
+		send(client, { type: "hello", clientId: "ui-legacy-ext" });
+		send(client, { type: "input", data: "\x1b[?2004l" });
+		await waitFor(() => readHost(root, "v1")?.externalOutputActive === true, 3000);
+		client.destroy();
+		await waitFor(() => readHost(root, "v1")?.attachedClients === 0, 3000);
+		assert.equal(readHost(root, "v1")?.externalOutputActive, true, "legacy detached host retains externalOutputActive=true");
+
+		const client2 = createConnection(socketPath);
+		client2.on("error", () => {});
+		await once(client2, "connect");
+		send(client2, { type: "hello", clientId: "ui-legacy-ext-2" });
+		send(client2, { type: "input", data: "\x1b[?2026hPI_BACK\x1b[?2026l" });
+		await waitFor(() => readHost(root, "v1")?.externalOutputActive === false, 3000);
+		send(client2, { type: "input", data: "exit\r" });
+		await waitForExit(runner, 5000);
+		client2.destroy();
+	} finally {
+		await stopLegacyRunner(runner, root);
+	}
+});

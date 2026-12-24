@@ -26,6 +26,16 @@ export function isAgentBusy(row) {
 }
 
 /**
+ * Issue #367: whether the managed PTY host currently has an active external
+ * interactive process (e.g. a Ctrl+G external editor such as Nvim) owning its
+ * terminal, mirrored onto `host.json` by the runner.
+ * @param {import("./store.mjs").Row | null | undefined} row
+ */
+export function isExternalOutputActive(row) {
+	return Boolean(row?.host?.externalOutputActive === true);
+}
+
+/**
  * Issue #362: whether a local row is actively executing a turn inside an
  * interactive foreground Pi process (explicit positive `foregroundPid`, no
  * managed PTY host claim, no detached job-runner `currentRunId`, and alive +
@@ -88,6 +98,10 @@ export function selectIdleHostsToEvict(rows, { now, maxWarm, ttlMs, graceMs = 0,
 		if (keepViewId != null && row.meta.id === keepViewId) continue;
 		if (!row.hostAlive) continue;
 		if (isAgentBusy(row)) continue;
+		// External-editor protection (issue #367): a detached host with an open
+		// external editor (e.g. Ctrl+G Nvim) holds unsaved user edits in the child
+		// PTY and must not be evicted as idle or count against idle maxWarm slots.
+		if (isExternalOutputActive(row)) continue;
 		// Background-run protection (issue #230): a host executing a background
 		// workflow still counts as busy even though the assistant turn ended.
 		if (isProtected && isProtected(row)) continue;

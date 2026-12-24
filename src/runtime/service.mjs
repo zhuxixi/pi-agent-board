@@ -62,7 +62,7 @@ import {
 } from "../core/store.mjs";
 import { diagnoseNodePtyFailure, ensureNodePtySpawnHelperExecutable, nodePtyFallbackMessage, probeNodePtyEnvironment } from "../core/pty-support.mjs";
 import { normalizeScreenLogMaxBytes, pruneScreenLogs } from "../core/screen-log-gc.mjs";
-import { canAutoDrain, hasPendingQuestions, isAgentBusy, isForegroundBusy, selectIdleHostsToEvict } from "../core/warm-host-sweeper.mjs";
+import { canAutoDrain, hasPendingQuestions, isAgentBusy, isExternalOutputActive, isForegroundBusy, selectIdleHostsToEvict } from "../core/warm-host-sweeper.mjs";
 import { resolveTestMs } from "../core/test-knobs.mjs";
 
 /** @typedef {import("../core/types.mjs").RunKind} RunKind */
@@ -1207,6 +1207,7 @@ export function createService(opts) {
 			const row = loadRow(root, viewId);
 			if (!row?.hostAlive || row.meta.remote) continue;
 			if (isAgentBusy(row)) continue;
+			if (isExternalOutputActive(row)) continue;
 			if ((row.host?.attachedClients ?? 0) !== 0) continue;
 			if (graceMs > 0 && row.host?.startedAt != null && Date.now() - row.host.startedAt < graceMs) continue;
 			if (isProtected(row)) continue;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { attachWarmHostSweeper, canAutoDrain, createWarmHostSweeper, isAgentBusy, selectIdleHostsToEvict } from "../src/core/warm-host-sweeper.mjs";
+import { attachWarmHostSweeper, canAutoDrain, createWarmHostSweeper, isAgentBusy, isExternalOutputActive, selectIdleHostsToEvict } from "../src/core/warm-host-sweeper.mjs";
 
 // ---- rows fixture helpers（内存构造，不触盘）----
 const NOW = 1_800_000_000_000;
@@ -261,4 +261,42 @@ test("A7: isProtected 默认不生效（null / undefined 与既有行为一致�
 	const now = 1_000_000;
 	const rows = [{ meta: { id: "a", updatedAt: now }, state: { semanticState: "idle", lastActivityAt: now - 500_000 }, alive: true, hostAlive: true, host: { attachedClients: 0, startedAt: now - 500_000 } }];
 	assert.deepEqual(selectIdleHostsToEvict(rows, { now, maxWarm: 4, ttlMs: 100_000, isProtected: undefined }), { ttlEvicted: ["a"], excessEvicted: [] });
+});
+
+test("issue #367: isExternalOutputActive matches strict host.externalOutputActive === true only", () => {
+	assert.equal(isExternalOutputActive(idleRow("v1")), false);
+	assert.equal(isExternalOutputActive(idleRow("v1", { host: { state: "alive", attachedClients: 0, externalOutputActive: false } })), false);
+	assert.equal(isExternalOutputActive(idleRow("v1", { host: { state: "alive", attachedClients: 0, externalOutputActive: "true" } })), false);
+	assert.equal(isExternalOutputActive(idleRow("v1", { host: { state: "alive", attachedClients: 0, externalOutputActive: 1 } })), false);
+	assert.equal(isExternalOutputActive(null), false);
+	assert.equal(isExternalOutputActive(idleRow("v1", { host: { state: "alive", attachedClients: 0, externalOutputActive: true } })), true);
+});
+
+test("issue #367: externalOutputActive exempts detached hosts from both TTL and maxWarm eviction without consuming idle slots", () => {
+	const editorHost = idleRow("editor", {
+		host: { state: "alive", attachedClients: 0, startedAt: NOW - 3600_000, runnerPid: 9999, externalOutputActive: true },
+	});
+	const expiredPlain = idleRow("plain-old", {
+		host: { state: "alive", attachedClients: 0, startedAt: NOW - 3600_000, runnerPid: 9998, externalOutputActive: false },
+	});
+	// TTL branch: editor host is exempted; plain expired host is still evicted.
+	const ttlRes = selectIdleHostsToEvict([editorHost, expiredPlain], opts());
+	assert.deepEqual(ttlRes.ttlEvicted, ["plain-old"]);
+	assert.deepEqual(ttlRes.excessEvicted, []);
+
+	// maxWarm branch: editor host is exempted AND does not consume the 1 idle slot.
+	const freshIdle = idleRow("fresh-idle", {
+		state: { semanticState: "completed", processState: "exited", lastActivityAt: NOW - 60_000, pendingQuestions: [] },
+		host: { state: "alive", attachedClients: 0, startedAt: NOW - 60_000, runnerPid: 9997, externalOutputActive: false },
+	});
+	const capRes = selectIdleHostsToEvict([editorHost, freshIdle], opts({ maxWarm: 1, ttlMs: 0 }));
+	assert.deepEqual(capRes.ttlEvicted, []);
+	assert.deepEqual(capRes.excessEvicted, []);
+
+	// Once the external editor exits (externalOutputActive -> false), eviction resumes normally.
+	const editorExited = idleRow("editor", {
+		host: { state: "alive", attachedClients: 0, startedAt: NOW - 3600_000, runnerPid: 9999, externalOutputActive: false },
+	});
+	const afterExit = selectIdleHostsToEvict([editorExited], opts());
+	assert.deepEqual(afterExit.ttlEvicted, ["editor"]);
 });
