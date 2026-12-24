@@ -241,6 +241,32 @@ test("real parser tracks Pi 1.11 fullscreen transcript-dump and regular-mode ?20
 	assert.equal(regular.externalOutputActive, false);
 });
 
+test("onExternalOutputChange fires only on real edge changes and isolates observer throws (issue #367)", async () => {
+	const edges = [];
+	const model = createTerminalModel({
+		cols: 80,
+		rows: 22,
+		onExternalOutputChange: (active) => {
+			edges.push(active);
+			if (edges.length === 1) throw new Error("observer failure must not break feed");
+		},
+	});
+	// Normal Pi frame: stays false, no edge emitted.
+	feedOutput(model, "\x1b[?2004h\x1b[?2026hPI\x1b[?2026l");
+	await whenIdle(model);
+	assert.deepEqual(edges, []);
+	// Enter external editor (?2004l) -> edge true; repeated ?2004l or Nvim ?2004h -> no duplicate edge.
+	feedOutput(model, "\x1b[?2004l\x1b[?1049h\x1b[?2004hNVIM\x1b[?2004l");
+	await whenIdle(model);
+	assert.equal(model.externalOutputActive, true);
+	assert.deepEqual(edges, [true]);
+	// Pi resumes (?2026h) -> edge false; further ?2026h -> no duplicate edge.
+	feedOutput(model, "\x1b[?2026hPI_BACK\x1b[?2026l\x1b[?2026hPI_NEXT\x1b[?2026l");
+	await whenIdle(model);
+	assert.equal(model.externalOutputActive, false);
+	assert.deepEqual(edges, [true, false]);
+});
+
 test("fake parsers without registerCsiHandler keep externalOutputActive false", async () => {
 	// The adapter's empty-array path: no parser API, no observers, no crashes —
 	// seq/ring behavior is unchanged and the fact stays at its default.

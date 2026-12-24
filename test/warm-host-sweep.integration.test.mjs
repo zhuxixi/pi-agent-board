@@ -276,3 +276,105 @@ test("A11: AGENT_BOARD_NO_BACKGROUND_RUN_GUARD=1 回到今天的行为", async (
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("issue #367: pruneWarmHosts skips hosts with host.externalOutputActive=true (even when background-run guard is off) and resumes after exit", async () => {
+	const root = freshRoot();
+	const prevTtl = process.env.AGENT_BOARD_WARM_HOST_TTL_MS;
+	const prevGrace = process.env.AGENT_BOARD_WARM_HOST_GRACE_MS;
+	const prevGuard = process.env.AGENT_BOARD_NO_BACKGROUND_RUN_GUARD;
+	process.env.AGENT_BOARD_WARM_HOST_TTL_MS = "1";
+	process.env.AGENT_BOARD_WARM_HOST_GRACE_MS = "0";
+	process.env.AGENT_BOARD_NO_BACKGROUND_RUN_GUARD = "1";
+	try {
+		idleView(root, "ext_active");
+		idleView(root, "plain_idle");
+		writeHost(root, {
+			viewId: "ext_active",
+			mode: "pty",
+			state: "alive",
+			runnerPid: process.pid,
+			socketPath: P.controlSocketPath(root, "ext_active"),
+			startedAt: Date.now() - 3600_000,
+			attachedClients: 0,
+			externalOutputActive: true,
+			lastSeenAt: Date.now(),
+		});
+		const extSock = await captureHostSocket(root, "ext_active");
+		const plainSock = await captureHostSocket(root, "plain_idle");
+		const svc = makeService(root);
+		svc.pruneWarmHosts();
+		const plainTerminated = await waitFor(() => plainSock.received.some((m) => m.type === "terminate"), 3000);
+		assert.equal(plainTerminated, true, "sibling idle host must still be evicted");
+		await new Promise((r) => setTimeout(r, 150));
+		assert.equal(extSock.received.some((m) => m.type === "terminate"), false, "host with active external editor must not be evicted");
+
+		// Once external editor exits (externalOutputActive -> false), eviction resumes cleanly.
+		writeHost(root, {
+			viewId: "ext_active",
+			mode: "pty",
+			state: "alive",
+			runnerPid: process.pid,
+			socketPath: P.controlSocketPath(root, "ext_active"),
+			startedAt: Date.now() - 3600_000,
+			attachedClients: 0,
+			externalOutputActive: false,
+			lastSeenAt: Date.now(),
+		});
+		svc.pruneWarmHosts();
+		const extTerminated = await waitFor(() => extSock.received.some((m) => m.type === "terminate"), 3000);
+		assert.equal(extTerminated, true, "host must become evictable again after external editor exits");
+		await closeServer(extSock.server);
+		await closeServer(plainSock.server);
+	} finally {
+		if (prevTtl === undefined) delete process.env.AGENT_BOARD_WARM_HOST_TTL_MS;
+		else process.env.AGENT_BOARD_WARM_HOST_TTL_MS = prevTtl;
+		if (prevGrace === undefined) delete process.env.AGENT_BOARD_WARM_HOST_GRACE_MS;
+		else process.env.AGENT_BOARD_WARM_HOST_GRACE_MS = prevGrace;
+		if (prevGuard === undefined) delete process.env.AGENT_BOARD_NO_BACKGROUND_RUN_GUARD;
+		else process.env.AGENT_BOARD_NO_BACKGROUND_RUN_GUARD = prevGuard;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("issue #367: pruneWarmHosts re-checks fresh host.externalOutputActive before stopping (TOCTOU race guard)", async () => {
+	const root = freshRoot();
+	const prevTtl = process.env.AGENT_BOARD_WARM_HOST_TTL_MS;
+	const prevGrace = process.env.AGENT_BOARD_WARM_HOST_GRACE_MS;
+	process.env.AGENT_BOARD_WARM_HOST_TTL_MS = "1";
+	process.env.AGENT_BOARD_WARM_HOST_GRACE_MS = "0";
+	try {
+		const id = "ext_race";
+		idleView(root, id);
+		const sock = await captureHostSocket(root, id);
+		// Simulate Ctrl+G landing between initial listRows() selection and fresh loadRow() re-check.
+		const svc = makeService(root, {
+			backgroundRuns: {
+				scanBackgroundRuns: () => {
+					writeHost(root, {
+						viewId: id,
+						mode: "pty",
+						state: "alive",
+						runnerPid: process.pid,
+						socketPath: P.controlSocketPath(root, id),
+						startedAt: Date.now() - 3600_000,
+						attachedClients: 0,
+						externalOutputActive: true,
+						lastSeenAt: Date.now(),
+					});
+					return { ok: true, heads: [], error: null };
+				},
+				probeBackgroundRun: () => ({ ok: true, running: null, paused: null, error: null }),
+			},
+		});
+		svc.pruneWarmHosts();
+		await new Promise((r) => setTimeout(r, 150));
+		assert.equal(sock.received.some((m) => m.type === "terminate"), false, "fresh re-check must abort eviction when externalOutputActive flips true mid-sweep");
+		await closeServer(sock.server);
+	} finally {
+		if (prevTtl === undefined) delete process.env.AGENT_BOARD_WARM_HOST_TTL_MS;
+		else process.env.AGENT_BOARD_WARM_HOST_TTL_MS = prevTtl;
+		if (prevGrace === undefined) delete process.env.AGENT_BOARD_WARM_HOST_GRACE_MS;
+		else process.env.AGENT_BOARD_WARM_HOST_GRACE_MS = prevGrace;
+		rmSync(root, { recursive: true, force: true });
+	}
+});

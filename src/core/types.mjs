@@ -162,6 +162,7 @@ export const GROUP_LABELS = {
  * @property {number} cols
  * @property {number} rows
  * @property {number} attachedClients
+ * @property {boolean} [externalOutputActive] True while an external interactive process (e.g. Ctrl+G external editor) owns the child PTY (issue #367).
  * @property {boolean} [attachedEver] Whether any client attached to this host.
  * @property {string|null} [instanceId] Owner/fencing token for this host launch (issue #70).
  * @property {string|null} [configPath] Per-instance config file this host was launched with.

@@ -401,13 +401,21 @@ function legacyMain(config) {
 		cols: config.cols || 120,
 		rows: config.rows || 36,
 		attachedClients: 0,
+		externalOutputActive: false,
 		attachedEver: false,
 		revision: 0,
 	};
+	// Coalesced host.json mirror for terminalModel.externalOutputActive (issue #367).
+	let externalOutputUpdates = null;
 	// Canonical terminal model + per-socket snapshot subscriptions (issue #91
 	// phase 3). Fed from child.onData alongside the legacy screen.log/broadcast
 	// path; legacy message semantics unchanged (the `seq` field is additive).
-	const terminalModel = createTerminalModel({ cols: host.cols, rows: host.rows, scrollback: 2000 });
+	const terminalModel = createTerminalModel({
+		cols: host.cols,
+		rows: host.rows,
+		scrollback: 2000,
+		onExternalOutputChange: () => externalOutputUpdates?.schedule(),
+	});
 	/** @type {Map<import("node:net").Socket, ReturnType<typeof createTerminalSubscription>>} */
 	const terminalSubscriptions = new Map();
 	// Control lifecycle runtime (issue #91 phase 5). instanceId is null in this
@@ -508,13 +516,28 @@ function legacyMain(config) {
 		for (const c of clients) c.write(line);
 	};
 	const update = (patch = {}) => {
-		host = { ...host, ...patch, revision: (host.revision ?? 0) + 1, lastSeenAt: Date.now(), attachedClients: clients.size };
+		host = {
+			...host,
+			...patch,
+			revision: (host.revision ?? 0) + 1,
+			lastSeenAt: Date.now(),
+			attachedClients: clients.size,
+			externalOutputActive: shutdownStarted || crashed ? false : Boolean(terminalModel.externalOutputActive),
+		};
 		persist();
 		broadcast({ type: "status", status: host, generation: GENERATION });
 	};
 	const frameWitnessSummaryUpdates = createFrameWitnessSummaryScheduler({
 		publish: () => {
 			if (frameReporter !== null) update({ frameWitness: frameWitnessSummary(frameReporter) });
+		},
+	});
+	externalOutputUpdates = createFrameWitnessSummaryScheduler({
+		delayMs: 50,
+		publish: () => {
+			if (shutdownStarted || crashed || host.state !== "alive") return;
+			if (Boolean(host.externalOutputActive) === Boolean(terminalModel.externalOutputActive)) return;
+			update();
 		},
 	});
 	persist();
@@ -537,6 +560,7 @@ function legacyMain(config) {
 			});
 		} catch { /* best effort */ }
 		crashed = true;
+		externalOutputUpdates.cancel();
 		host = finalizeHostCrash(config.root, config.viewId, host, err);
 		try {
 			broadcast({ type: "exit", exitCode: 1 });
@@ -900,6 +924,7 @@ function legacyMain(config) {
 		if (requestedExitCode !== null) shutdownExitCode = requestedExitCode;
 		if (shutdownStarted) return;
 		shutdownStarted = true;
+		externalOutputUpdates.cancel();
 		// Terminate lifecycle (spec D4): pending enveloped terminates get the
 		// runner-finalizing evidence before sockets end (exit-confirm flush in
 		// child.onExit covers the natural path; this covers deliberate shutdown).
@@ -1025,6 +1050,8 @@ async function ownedMain(config) {
 			try { c.write(line); } catch { /* best effort */ }
 		}
 	};
+	/** Canonical terminal model (initialized after host claim check below). */
+	let terminalModel = null;
 	/** Owner-fenced host write; refreshes the in-memory snapshot. */
 	const ownedUpdate = (mutate) => {
 		const result = updateOwnedHost(config.root, config.viewId, config.instanceId, (cur) => {
@@ -1032,7 +1059,13 @@ async function ownedMain(config) {
 			// Record revision (phase 5 reconcile baseline): every committed fenced
 			// write bumps it, heartbeats included — a client comparing revisions
 			// sees any host-record movement, which is exactly the contract.
-			return { ...next, revision: (cur.revision ?? 0) + 1, lastSeenAt: Date.now(), attachedClients: clients.size };
+			return {
+				...next,
+				revision: (cur.revision ?? 0) + 1,
+				lastSeenAt: Date.now(),
+				attachedClients: clients.size,
+				externalOutputActive: shutdownStarted ? false : Boolean(terminalModel?.externalOutputActive),
+			};
 		});
 		if (result.updated && result.host) host = result.host;
 		return result;
@@ -1040,6 +1073,15 @@ async function ownedMain(config) {
 	const frameWitnessSummaryUpdates = createFrameWitnessSummaryScheduler({
 		publish: () => {
 			if (frameReporter !== null) ownedUpdate((cur) => ({ ...cur, frameWitness: frameWitnessSummary(frameReporter) }));
+		},
+	});
+	const externalOutputUpdates = createFrameWitnessSummaryScheduler({
+		delayMs: 50,
+		publish: () => {
+			if (!claimedRecord || shutdownStarted) return;
+			if (Boolean(host?.externalOutputActive) === Boolean(terminalModel?.externalOutputActive)) return;
+			const res = ownedUpdate((cur) => ({ ...cur }));
+			if (res.ownerChanged) finish("owner_lost", 0);
 		},
 	});
 	const isOwnerNow = () => {
@@ -1084,6 +1126,7 @@ async function ownedMain(config) {
 	async function finishHost(reason, requestedExitCode = null) {
 		if (shutdownStarted) return;
 		shutdownStarted = true;
+		externalOutputUpdates.cancel();
 		// Terminate lifecycle (spec D4): pending enveloped terminates get the
 		// runner-finalizing evidence before teardown ends sockets. The child-exit
 		// flush (exitConfirmed) normally wins the race; whichever fires first
@@ -1247,7 +1290,12 @@ async function ownedMain(config) {
 	// phase 3). Created from the owned host record before the endpoint binds,
 	// so every connect (including probes) can carry a subscription. Legacy
 	// message semantics unchanged (the `seq` field on output is additive).
-	const terminalModel = createTerminalModel({ cols: host.cols, rows: host.rows, scrollback: 2000 });
+	terminalModel = createTerminalModel({
+		cols: host.cols,
+		rows: host.rows,
+		scrollback: 2000,
+		onExternalOutputChange: () => externalOutputUpdates.schedule(),
+	});
 	/** @type {Map<import("node:net").Socket, ReturnType<typeof createTerminalSubscription>>} */
 	const terminalSubscriptions = new Map();
 	// Control lifecycle runtime (issue #91 phase 5). Created after the terminal

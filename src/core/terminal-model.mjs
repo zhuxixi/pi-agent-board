@@ -59,9 +59,10 @@ export function defaultParserFactory({ cols, rows, scrollback }) {
  * @property {RingChunk[]} ring oldest-first retained chunks
  * @property {number} ringBytes total buffered bytes across ring chunks
  * @property {number} evictedThrough highest seq evicted from the ring; 0 when nothing was evicted
- * @property {boolean} externalOutputActive issue #278: true while an external
- *   editor owns the screen (synchronized ?1049l observed by the parser adapter);
- *   transported to attach clients via snapshot_begin
+ * @property {boolean} externalOutputActive issue #278 / #366 / #367: true while
+ *   an external editor owns the screen (synced ?1049l or ProcessTerminal.stop()
+ *   ?2004l observed by the parser adapter; cleared on Pi's next ?2026h);
+ *   transported to attach clients via snapshot_begin and mirrored to host.json
  */
 
 /**
@@ -76,6 +77,7 @@ export function defaultParserFactory({ cols, rows, scrollback }) {
  *   ringChunkCap?: number,
  *   ringByteCap?: number,
  *   parserFactory?: typeof defaultParserFactory,
+ *   onExternalOutputChange?: ((active: boolean) => void) | null,
  * }} [opts]
  * @returns {TerminalModel}
  */
@@ -86,6 +88,7 @@ export function createTerminalModel({
 	ringChunkCap = DEFAULT_RING_CHUNK_CAP,
 	ringByteCap = DEFAULT_RING_BYTE_CAP,
 	parserFactory = defaultParserFactory,
+	onExternalOutputChange = null,
 } = {}) {
 	const model = {
 		parserFactory,
@@ -103,14 +106,24 @@ export function createTerminalModel({
 		evictedThrough: 0,
 		externalOutputActive: false,
 	};
-	// Issue #278: observe ?2026/?1049 CSI traffic on the real parser and mirror
-	// the screen-owner fact onto the model. Read the fact from every transition
-	// callback (never from previous/current reference equality — `l`-final
-	// semantic no-ops may still allocate a fresh state object). Parsers without
+	// Issue #278 / #366 / #367: observe ?2026/?1049/?2004 CSI traffic on the real
+	// parser and mirror the screen-owner fact onto the model. Read the fact from
+	// every transition callback (never from previous/current reference equality —
+	// `l`-final semantic no-ops may still allocate a fresh state object). Notify
+	// optional observers only on real boolean edge changes. Parsers without
 	// registerCsiHandler (test fakes) install no observers and keep the default.
 	installAttachScreenOwnerObservers(model.parser, {
 		onTransition: ({ current }) => {
-			model.externalOutputActive = current.externalOutputActive === true;
+			const next = current.externalOutputActive === true;
+			if (next === model.externalOutputActive) return;
+			model.externalOutputActive = next;
+			if (typeof onExternalOutputChange === "function") {
+				try {
+					onExternalOutputChange(next);
+				} catch {
+					/* observer errors must never break parser feed */
+				}
+			}
 		},
 	});
 	return model;

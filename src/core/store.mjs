@@ -305,6 +305,7 @@ export function claimHost(root, provisionalHost, opts = {}) {
 			cols: provisionalHost.cols ?? 120,
 			rows: provisionalHost.rows ?? 36,
 			attachedClients: 0,
+			externalOutputActive: false,
 		};
 		writeHost(root, record);
 		// Mirror is best-effort; host.json is the authority for the new protocol.
