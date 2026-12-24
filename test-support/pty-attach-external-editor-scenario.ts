@@ -312,6 +312,85 @@ async function run(): Promise<{ ok: boolean; checks: Check[] }> {
 		}
 	});
 
+	await check("Pi 1.11 stopForExternalEditor (?2026 transcript dump + ?2004l) projects live and restores cleanly", async () => {
+		const h = harness();
+		const c = internals(h.component);
+		try {
+			enterModernCommitted(h.component);
+			emitSnapshot(h.component, PI_FRAME);
+			await waitFor(() => c.committedView !== null, "committed Pi frame before Pi 1.11 Ctrl+G");
+			// Exact Pi 1.11 stopForExternalEditor fullscreen byte stream:
+			// tui.stop -> transcript.renderNow (?2026h...?2026l) -> transcript.stop (?2004l) -> Nvim (?1049h ?2004h)
+			pushLive(
+				h.component,
+				"\x1b[?2004l\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l" +
+					"\x1b[?2026h\x1b[2J\x1b[HPI_TRANSCRIPT_DUMP\x1b[?2026l" +
+					"\x1b[?25h\x1b[?2004lLaunching external editor: nvim\r\n" +
+					"\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[HNVIM_PI111_LIVE_PROBE",
+			);
+			await waitFor(() => bufferText(h.component).includes("NVIM_PI111_LIVE_PROBE"), "Pi 1.11 Nvim bytes parsed");
+			assertEqual(c.externalOutputActive, true, "?2004l after transcript dump activates external ownership");
+			assert(renderText(h.component).includes("NVIM_PI111_LIVE_PROBE"), "live Nvim output projects under Pi 1.11 sequence");
+			// Restore fence still holds when Nvim exits and Pi opens its next sync frame.
+			pushLive(h.component, "\x1b[?2004l\x1b[?1049l\x1b[?2004h" + PI_RESTORE_OPEN);
+			await waitFor(() => bufferText(h.component).includes("PI_PARTIAL_MUST_NOT_SHOW"), "partial restore bytes parsed");
+			assertEqual(c.externalOutputActive, false, "Pi restore ?2026h clears external ownership");
+			assert(!renderText(h.component).includes("PI_PARTIAL_MUST_NOT_SHOW"), "open restore frame never leaks");
+			pushLive(h.component, PI_RESTORE_CLOSE);
+			await waitFor(() => renderText(h.component).includes("PI_RESTORED"), "restore close commits Pi frame");
+			return { pi111: true };
+		} finally {
+			h.component.dispose();
+		}
+	});
+
+	await check("hydration frame emitting ?2004l never activates external ownership and preserves syncOpen", async () => {
+		const h = harness();
+		const c = internals(h.component);
+		try {
+			enterModernCommitted(h.component);
+			// Case 1: closed snapshot with bracketedPasteMode=false emits ?2004l in modesSequence.
+			emitSnapshot(h.component, "\x1b[2J\x1b[H\x1b[1;1HPI_CLOSED_SNAP\x1b[?2004l\x1b[?2026l", { externalOutputActive: false });
+			await waitFor(() => c.localHydrationState === "complete" && c.committedView !== null, "closed snapshot hydrated");
+			assertEqual(c.externalOutputActive, false, "hydrated ?2004l must not flip externalOutputActive");
+			assertEqual(c.screenOwnerResyncPending, false, "resync completed after hydration");
+			assert(renderText(h.component).includes("PI_CLOSED_SNAP"), "closed snapshot publishes via committed view");
+			// Case 2: open snapshot with ?2004l followed by ?2026h must preserve adapter syncOpen=true after resync.
+			emitSnapshot(h.component, "\x1b[2J\x1b[H\x1b[1;1HOPEN_WITH_2004L\x1b[?2004l\x1b[?2026h", { externalOutputActive: false, resnapshot: true });
+			await waitFor(() => c.localHydrationState === "complete", "open snapshot with ?2004l hydrated");
+			assertEqual(c.externalOutputActive, false, "open snapshot with ?2004l stays unowned");
+			assertEqual(c.parserSyncOpen, true, "open snapshot keeps parserSyncOpen=true");
+			// A subsequent live synced ?1049l relies on adapter state.syncOpen === true!
+			pushLive(h.component, "\x1b[?1049l\x1b[?2026l\x1b[?1049h\x1b[2J\x1b[HNVIM_AFTER_RESYNC");
+			await waitFor(() => bufferText(h.component).includes("NVIM_AFTER_RESYNC"), "live synced ?1049l parsed after resync");
+			assertEqual(c.externalOutputActive, true, "adapter kept syncOpen=true across hydration resync");
+			assert(renderText(h.component).includes("NVIM_AFTER_RESYNC"), "live buffer renders after synced ?1049l");
+			return { hydrationIsolated: true };
+		} finally {
+			h.component.dispose();
+		}
+	});
+
+	await check("undecided mode ignores ?2004l warm-start replay without adopting ownership or clearing interaction", async () => {
+		const h = harness();
+		const c = internals(h.component);
+		try {
+			// Fresh component starts in attachMode === "undecided".
+			assertEqual(c.attachMode, "undecided", "starts undecided");
+			c.viewportTop = 0;
+			c.selection = { anchor: { line: 0, col: 0 }, focus: { line: 0, col: 4 } };
+			const seededSelection = c.selection;
+			pushLive(h.component, "\x1b[?2004lWARM_START_STOP");
+			await waitFor(() => bufferText(h.component).includes("WARM_START_STOP"), "warm-start bytes parsed");
+			assertEqual(c.externalOutputActive, false, "undecided mode must not adopt external ownership");
+			assertEqual(c.viewportTop, 0, "undecided mode keeps viewport");
+			assertEqual(c.selection, seededSelection, "undecided mode keeps selection");
+			return { undecidedGuarded: true };
+		} finally {
+			h.component.dispose();
+		}
+	});
+
 	return { ok: checks.every((entry) => entry.ok), checks };
 }
 

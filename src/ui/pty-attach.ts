@@ -1075,13 +1075,14 @@ export class PtyAttachComponent implements Component {
 		this.done({ action: "detached" });
 	}
 
-	/** Install the component's public ?2026 observers; false return keeps xterm defaults.
-	 *  Issue #278: the ownership adapter tracks ?2026 sync windows around ?1049
-	 *  alt-screen exits so external editor output can be projected live. */
-	private installParserObservers(term: XtermLike, epoch: number): Array<{ dispose(): void }> {
+	/** Install the component's public ?2026/?1049/?2004 observers; false return keeps xterm defaults.
+	 *  Issue #278 / #366: the ownership adapter tracks ?2026 sync windows, synced
+	 *  ?1049l exits, and ProcessTerminal.stop() ?2004l teardown so external editor
+	 *  output can be projected live. */
+	private installParserObservers(term: XtermLike, epoch: number, syncOpen = false): Array<{ dispose(): void }> {
 		try {
 			return installAttachScreenOwnerObservers(term, {
-				initialState: createAttachScreenOwnerState(this.externalOutputActive),
+				initialState: createAttachScreenOwnerState(this.externalOutputActive, syncOpen),
 				// The .mjs adapter infers an untyped default callback; the transition
 				// handler below carries the exact shape (cast at this assignment only).
 				onTransition: ((info: AttachScreenOwnerTransition) => {
@@ -1102,26 +1103,28 @@ export class PtyAttachComponent implements Component {
 		if (syncOpenMarker || syncCloseMarker) this.parserObserverEvents += 1;
 		if (current.externalOutputActive !== previous.externalOutputActive) {
 			if (this.localHydrationState === "hydrating") {
-				// Runner-synthesized hydration frames wrap their content in their own
-				// ?2026 window; that wrapper clear is not a real ownership return.
+				// Runner-synthesized hydration frames may emit ?2004l (modesSequence)
+				// or wrap their content in a ?2026 window; neither is a real ownership
+				// transition. Defer adapter resync until hydration completes.
 				this.screenOwnerResyncPending = true;
-			} else if (this.attachMode !== "legacy") {
+			} else if (this.attachMode === "protocol") {
 				this.externalOutputActive = current.externalOutputActive;
 				this.resetExternalProjectionInteraction();
 			}
-			// Legacy mode: no adoption and no interaction cleanup — a Ctrl+G handoff
-			// must not destroy selection/scroll state on the raw-buffer surface.
+			// Legacy and undecided modes: no adoption and no interaction cleanup —
+			// pre-negotiation warm-start replay or raw-buffer output must not flip
+			// protocol ownership or destroy selection/scroll state.
 		}
 		if (syncCloseMarker) this.commitCommittedView(term, epoch, "sync-close");
 	}
 
 	/** Reinstall the ownership observers on the current parser after a hydration
 	 *  window that suppressed frame-wrapper ownership transitions: the adapter
-	 *  re-initializes from the component's preserved external ownership. The
-	 *  observed sync-window position is kept; failure keeps the old observers. */
+	 *  re-initializes from the component's preserved external ownership and
+	 *  observed sync-window position; failure keeps the old observers. */
 	private resyncScreenOwnerAdapter(term: XtermLike, epoch: number): void {
 		const syncOpen = this.parserSyncOpen;
-		const observers = this.installParserObservers(term, epoch);
+		const observers = this.installParserObservers(term, epoch, syncOpen);
 		if (observers.length === 0) return;
 		for (const observer of this.parserObservers) {
 			try { observer.dispose(); } catch { /* best effort */ }
@@ -1186,6 +1189,7 @@ export class PtyAttachComponent implements Component {
 		this.replacementFailureCount = 0;
 		this.parserObservationSupported = true;
 		this.parserSyncOpen = false;
+		this.screenOwnerResyncPending = false;
 		this.parserWritesInFlight = 0;
 		this.committedView = null;
 		this.historyFloor = 0;
