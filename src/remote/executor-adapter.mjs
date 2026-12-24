@@ -18,7 +18,7 @@ import { addToRoster, createView, loadRow, readHost, readMeta, readRoster, updat
 import { openLocalAttachChannel } from "./attach-relay.mjs";
 import { createHostLaunchContextProvider } from "./host-launch-context.mjs";
 import { computeSnapshotFingerprint, projectLocalRowToSnapshot, resolveSessionWorkspaceId, syntheticPtyRunId } from "./host-projection.mjs";
-import { ApiProblem, sanitizeTerminalText } from "./protocol.mjs";
+import { ApiProblem, sanitizeTerminalText, SESSION_STATE_ACTIONS } from "./protocol.mjs";
 import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
 import {
 	hostAllowedRoots,
@@ -1236,6 +1236,42 @@ export function createExecutorAdapter({
 		return { ok: true, state: "prewarming" };
 	}
 
+	async function setSessionState(sessionId, action) {
+		if (!isHostUnified) {
+			throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
+		}
+		if (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+			throw new ApiProblem(400, "invalid_session_id", "invalid_session_id");
+		}
+		if (typeof action !== "string" || !SESSION_STATE_ACTIONS.includes(action)) {
+			throw new ApiProblem(400, "invalid_payload", "invalid_payload");
+		}
+		return withQueueLock(sessionId, async () => {
+			requireStores();
+			const meta = readMeta(root, sessionId);
+			if (!meta) throw new ApiProblem(404, "unknown_session", "unknown_session");
+			if (isArchivePending(sessionId)) throw problem("session_archiving");
+			if (meta.archived) throw problem("session_archived");
+			const fn = action === "hold"
+				? service?.holdView
+				: action === "resume"
+					? service?.clearHoldView
+					: service?.markCompleted;
+			if (typeof fn !== "function") {
+				throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
+			}
+			const res = await fn(sessionId);
+			if (!res?.ok) throw mapServiceStateError(res);
+			const current = syncHostSessionSnapshot(sessionId, { force: true });
+			return {
+				ok: true,
+				state: current?.snapshot?.state ?? null,
+				cursor: current?.cursor ?? null,
+				snapshot: current?.snapshot ?? null,
+			};
+		});
+	}
+
 	return {
 		ensureReservedSession, receiptFor, reconcileReservedViews, prepareOperation, enqueueOperation,
 		prepareArchive, beginArchive, reconcileArchive, archiveEvidence,
@@ -1268,7 +1304,7 @@ export function createExecutorAdapter({
 			return { ...replay, events: replay.events.map((event) => event.payload.queue && !event.payload.projectionVersion
 				? { ...event, payload: projectLegacySnapshot(event.payload) } : event) };
 		},
-		listSessions, readTranscript, resolveAllowedRepo, resolveAllowedDir, hostLaunchContext, listHostDirs, prewarmSession, recoverOperations, observations, openAttachChannel,
+		listSessions, readTranscript, resolveAllowedRepo, resolveAllowedDir, hostLaunchContext, listHostDirs, prewarmSession, setSessionState, recoverOperations, observations, openAttachChannel,
 		warmLaunchContext: () => (isHostUnified && typeof launchContextProvider?.warm === "function" ? launchContextProvider.warm() : Promise.resolve(null)),
 		hostedObservations: (sessionId) => readQueue(sessionId).observations ?? executorStore.listHostedObservations(generation, sessionId),
 		resolveAttachTarget, resolveAttachTargetSync, isArchivePending, setAttachCloser,
@@ -1391,6 +1427,18 @@ function readHostedHello({ instanceId, endpointPath, timeoutMs }) {
 
 function problem(code) {
 	return new ApiProblem(409, code, code);
+}
+
+/** Map a local service state-command failure onto a stable remote ApiProblem. */
+export function mapServiceStateError(res) {
+	const message = typeof res?.error === "string" ? res.error : "";
+	if (/active run|busy/i.test(message)) {
+		return new ApiProblem(409, "session_busy", "session_busy");
+	}
+	if (/unknown session|not found/i.test(message)) {
+		return new ApiProblem(404, "unknown_session", "unknown_session");
+	}
+	return new ApiProblem(503, "state_command_failed", "state_command_failed");
 }
 
 function fileAbsent(path) {

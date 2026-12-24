@@ -20,7 +20,7 @@ import { createHostLaunchContextProvider } from "../src/remote/host-launch-conte
 import { runRemoteApi } from "../runner/remote-api.mjs";
 import { createAuthorizer } from "../src/remote/authz.mjs";
 import { createRemoteBackend } from "../src/remote/client-backend.mjs";
-import { createExecutorAdapter } from "../src/remote/executor-adapter.mjs";
+import { createExecutorAdapter, mapServiceStateError } from "../src/remote/executor-adapter.mjs";
 import { createExecutorClient, createExecutorHandoff } from "../src/remote/executor-handoff.mjs";
 import { HOST_LOCAL_WORKSPACE_ID, syntheticPtyRunId } from "../src/remote/host-projection.mjs";
 import { openReceiptStore } from "../src/remote/receipt-store.mjs";
@@ -1794,4 +1794,203 @@ test("Issue #349: same-basename host-unified remote cwds stay in separate groups
 	// Free-text filter matches remote parent path segments cleanly.
 	const filteredB = filterRows([localSamePath, ...remoteRows], "workspace/b");
 	assert.deepEqual(filteredB.map((r) => r.meta.id), [metaB.id]);
+});
+
+test("Issue #370: host-unified hold/resume/complete works end-to-end with authz, busy guard, and isolated-worker rejection", async (t) => {
+	const f = await createHostUnifiedFixture(t);
+	const hostLocalCwd = join(f.dir, "host-local-proj");
+	mkdirSync(hostLocalCwd, { recursive: true });
+
+	const localMeta = createView(f.boardRoot, {
+		id: "view_370_local",
+		name: "Host Local Idle",
+		cwd: hostLocalCwd,
+		repoCwd: hostLocalCwd,
+		repoRoot: hostLocalCwd,
+	});
+	const regMeta = createView(f.boardRoot, {
+		id: "view_370_reg",
+		name: "Repo A Idle",
+		cwd: f.repoA,
+		repoCwd: f.repoA,
+		repoRoot: f.repoA,
+	});
+	const busyMeta = createView(f.boardRoot, {
+		id: "view_370_busy",
+		name: "Host Local Busy",
+		cwd: hostLocalCwd,
+		repoCwd: hostLocalCwd,
+		repoRoot: hostLocalCwd,
+	});
+	const archivedMeta = createView(f.boardRoot, {
+		id: "view_370_archived",
+		name: "Archived View",
+		cwd: f.repoA,
+		repoCwd: f.repoA,
+		repoRoot: f.repoA,
+	});
+	writeMeta(f.boardRoot, { ...archivedMeta, archived: true });
+
+	for (const meta of [localMeta, regMeta]) {
+		writeState(f.boardRoot, {
+			version: 1,
+			viewId: meta.id,
+			currentRunId: null,
+			semanticState: "idle",
+			processState: "exited",
+			summary: "Ready",
+			lastActivityAt: 10_000,
+			updatedAt: 10_000,
+			latestAssistantPreview: "Ready",
+			needsInput: false,
+			hasError: false,
+			question: null,
+			pendingQuestions: [],
+			error: null,
+			lastVisitedAt: null,
+		});
+	}
+	writeState(f.boardRoot, {
+		version: 1,
+		viewId: busyMeta.id,
+		currentRunId: "run_busy_370",
+		semanticState: "working",
+		processState: "alive",
+		summary: "Running",
+		lastActivityAt: 10_000,
+		updatedAt: 10_000,
+		latestAssistantPreview: "Running",
+		needsInput: false,
+		hasError: false,
+		question: null,
+		pendingQuestions: [],
+		error: null,
+		lastVisitedAt: null,
+	});
+
+	const backend = createRemoteBackend({
+		baseUrl: f.baseUrl,
+		certificate: f.certs.clients.laptop,
+		ca: f.certs.tls.ca,
+		cacheDir: join(f.dir, "laptop-370-cache"),
+		workerIdFallback: f.workerId,
+		remoteLabel: "7700K",
+	});
+	t.after(() => backend.close());
+	await backend.refresh();
+	await waitFor(() => {
+		const row = backend.rows().find((r) => r.meta.id === localMeta.id);
+		return row && !row.stale ? row : null;
+	}, "localMeta hydrated");
+
+	// 1. laptop (hostAccess) holds, resumes, and marks done a host-local session end-to-end.
+	assert.deepEqual(await backend.holdView(localMeta.id), { ok: true });
+	assert.equal(backend.rows().find((r) => r.meta.id === localMeta.id)?.state?.semanticState, "holding");
+	assert.equal(f.service.row(localMeta.id)?.state?.semanticState, "holding");
+
+	assert.deepEqual(await backend.clearHoldView(localMeta.id), { ok: true });
+	assert.equal(backend.rows().find((r) => r.meta.id === localMeta.id)?.state?.semanticState, "idle");
+	assert.equal(f.service.row(localMeta.id)?.state?.semanticState, "idle");
+
+	assert.deepEqual(await backend.markCompleted(localMeta.id), { ok: true });
+	assert.equal(backend.rows().find((r) => r.meta.id === localMeta.id)?.state?.semanticState, "completed");
+	assert.equal(f.service.row(localMeta.id)?.state?.semanticState, "completed");
+
+	// 2. Busy session rejects hold and complete with 409 session_busy and friendly client notice.
+	const busyHold = await backend.holdView(busyMeta.id);
+	assert.equal(busyHold.ok, false);
+	assert.match(busyHold.error, /Wait for the active run to finish before placing on hold/);
+	const busyDone = await backend.markCompleted(busyMeta.id);
+	assert.equal(busyDone.ok, false);
+	assert.match(busyDone.error, /Wait for the active run to finish before marking done/);
+
+	// 3. Scoped client can hold its authorized workspace session, receives NO hostCwd/hostHomeDir, and gets 403 on host-local.
+	const scopedHold = await f.requestJson("scoped", `/v1/sessions/${regMeta.id}/state`, { method: "POST", body: { action: "hold" } });
+	assert.equal(scopedHold.status, 200);
+	assert.equal(scopedHold.body.ok, true);
+	assert.equal(scopedHold.body.state, "holding");
+	assert.equal(Object.hasOwn(scopedHold.body.snapshot ?? {}, "hostCwd"), false, "scoped response must strip hostCwd");
+	assert.equal(Object.hasOwn(scopedHold.body.snapshot ?? {}, "hostHomeDir"), false, "scoped response must strip hostHomeDir");
+	assert.equal(f.service.row(regMeta.id)?.state?.semanticState, "holding");
+
+	const scopedForbidden = await f.requestJson("scoped", `/v1/sessions/${localMeta.id}/state`, { method: "POST", body: { action: "hold" } });
+	assert.equal(scopedForbidden.status, 403);
+
+	const outsiderForbidden = await f.requestJson("outsider", `/v1/sessions/${regMeta.id}/state`, { method: "POST", body: { action: "resume" } });
+	assert.equal(outsiderForbidden.status, 403);
+
+	const archivedForbidden = await f.requestJson("laptop", `/v1/sessions/${archivedMeta.id}/state`, { method: "POST", body: { action: "hold" } });
+	assert.equal(archivedForbidden.status, 403);
+
+	// 4. isolated-worker rejects setSessionState at API (501) and at executor handoff socket (403).
+	const isoDir = mkdtempSync(join(tmpdir(), "ab-iso-370-"));
+	t.after(() => rmSync(isoDir, { recursive: true, force: true }));
+	const isoGen = "gen-iso-370";
+	const isoExecDb = join(isoDir, "exec.sqlite");
+	const isoExecStore = openRequestStore(isoExecDb, { mode: "isolated-worker" });
+	isoExecStore.setGeneration(isoGen);
+	const isoReceipts = openReceiptStore(isoExecDb);
+	const isoAdapter = createExecutorAdapter({
+		root: isoDir,
+		service: f.service,
+		receipts: isoReceipts,
+		registry: f.registry,
+		workerId: "iso-worker",
+		executorStore: isoExecStore,
+		generation: isoGen,
+		mode: "isolated-worker",
+	});
+	const isoSock = join(isoDir, "iso.sock");
+	const isoHandoff = createExecutorHandoff({ executor: isoAdapter, generation: isoGen, workerId: "iso-worker", mode: "isolated-worker" });
+	await new Promise((resolve, reject) => { isoHandoff.server.once("error", reject); isoHandoff.server.listen(isoSock, resolve); });
+	chmodSync(isoSock, 0o600);
+	const isoClient = createExecutorClient({ path: isoSock, generation: isoGen, workerId: "iso-worker" });
+	const isoApiStore = openRequestStore(join(isoDir, "api.sqlite"), { mode: "isolated-worker" });
+	isoApiStore.setGeneration(isoGen);
+	const isoAuthorizer = createAuthorizer({ store: isoApiStore });
+	isoAuthorizer.grant({ certificateFingerprint: f.certs.clients.scoped.fingerprint, principalId: "scoped", workspaceIds: ["repo-a"], hostAccess: false });
+	const isoApi = runRemoteApi({
+		root: isoDir,
+		workerId: "iso-worker",
+		registry: f.registry,
+		tls: f.certs.tls,
+		generation: isoGen,
+		store: isoApiStore,
+		executor: isoClient,
+		authorizer: isoAuthorizer,
+		mode: "isolated-worker",
+	});
+	await isoApi.recoveryReady;
+	await new Promise((resolve, reject) => { isoApi.server.once("error", reject); isoApi.server.listen(0, "127.0.0.1", resolve); });
+	t.after(async () => {
+		await isoApi.close();
+		isoClient.close();
+		await isoHandoff.close();
+		isoReceipts.close();
+		isoExecStore.close();
+		isoApiStore.close();
+	});
+	const isoBaseUrl = `https://127.0.0.1:${isoApi.server.address().port}`;
+	const isoHttp = await new Promise((resolve, reject) => {
+		const payload = JSON.stringify({ action: "hold" });
+		const req = https.request(new URL(`/v1/sessions/${regMeta.id}/state`, isoBaseUrl), {
+			...f.clientTls("scoped"),
+			method: "POST",
+			headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload) },
+		}, (res) => {
+			const chunks = [];
+			res.on("data", (chunk) => chunks.push(chunk));
+			res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+		});
+		req.on("error", reject);
+		req.end(payload);
+	});
+	assert.equal(isoHttp.status, 501);
+	assert.equal(isoHttp.body.code, "unsupported_operation");
+	await assert.rejects(() => isoClient.setSessionState(regMeta.id, "hold"), (err) => err?.status === 403 && err?.code === "forbidden");
+
+	// 5. Pure helper mapServiceStateError covers busy, unknown, and generic failures.
+	assert.equal(mapServiceStateError({ ok: false, error: "Wait for the active run to finish before placing on hold" }).status, 409);
+	assert.equal(mapServiceStateError({ ok: false, error: "Unknown session" }).status, 404);
+	assert.equal(mapServiceStateError({ ok: false, error: "coordinator_timeout" }).status, 503);
 });

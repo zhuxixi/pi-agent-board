@@ -33,6 +33,9 @@ export const MAX_PROMPT_BYTES = 64 * 1024;
 /** Supported thinking levels mirrored from Pi launch options (kept Pi-import-free). */
 export const THINKING_LEVELS = Object.freeze(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
+/** Supported manual session state transitions for host-unified remote sessions (issue #370). */
+export const SESSION_STATE_ACTIONS = Object.freeze(["hold", "resume", "complete"]);
+
 const MAX_MODEL_REF_BYTES = 256;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -77,6 +80,7 @@ const ROUTES = [
 	{ method: "POST", pattern: ["sessions", ":sessionId", "stop"], kind: "stop", mutation: true },
 	{ method: "POST", pattern: ["sessions", ":sessionId", "archive"], kind: "archive", mutation: true },
 	{ method: "POST", pattern: ["sessions", ":sessionId", "prewarm"], kind: "prewarm" },
+	{ method: "POST", pattern: ["sessions", ":sessionId", "state"], kind: "set_session_state", validateBody: true },
 	{ method: "GET", pattern: ["sessions", ":sessionId", "attach"], kind: "attach" },
 	{ method: "GET", pattern: ["operations", ":requestId"], kind: "get_operation", lookup: true },
 ];
@@ -145,6 +149,13 @@ const PAYLOAD_VALIDATORS = {
 			if (body.discardQueued === true) payload.discardQueued = true;
 		}
 		return payload;
+	},
+	set_session_state(body) {
+		requireExactKeys(body, ["action"]);
+		if (typeof body.action !== "string" || !SESSION_STATE_ACTIONS.includes(body.action)) {
+			throw invalidPayload("action must be one of hold, resume, or complete");
+		}
+		return { action: body.action };
 	},
 };
 
@@ -220,8 +231,9 @@ export function parseRequest({ method, path, headers, body, expectedGeneration }
 	}
 
 	let payload = null;
-	const parsedBody = route.mutation ? normalizeBody(body) : null;
-	if (route.mutation) {
+	const needsBody = route.mutation || route.validateBody;
+	const parsedBody = needsBody ? normalizeBody(body) : null;
+	if (needsBody) {
 		payload = PAYLOAD_VALIDATORS[route.kind](parsedBody);
 	}
 
