@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createRemoteBackend } from "../src/remote/client-backend.mjs";
+import { createRemoteBackend, formatStateChangeError } from "../src/remote/client-backend.mjs";
 import { groupRowsByFolder, rowView } from "../src/core/rows.mjs";
 import {
 	buildLaunchFields,
@@ -942,4 +942,121 @@ test("Issue #351: client-backend persists workspaces & host launch-context cache
 	await restored.refresh();
 	await waitFor(() => restored.cachedHostLaunchContext().context?.defaultCwd === "/home/elling/proj-2");
 	assert.equal(restored.cachedHostLaunchContext().stale, false);
+});
+
+test("Issue #370: remote backend hold/resume/complete updates cache immediately and degrades cleanly", async (t) => {
+	let workerMode = "host-unified";
+	let stateResponseMode = "ok";
+	let sessionState = "idle";
+	const statePosts = [];
+	const f = await fakeRemote(t, (req, res) => {
+		if (req.url === "/v1/workspaces") {
+			return json(res, { workerId: "w-7700k", generation: "g1", mode: workerMode, hostAccess: workerMode === "host-unified", workspaces: [{ workspaceId: "ws" }] });
+		}
+		if (req.url === "/v1/sessions" || req.url === "/v1/sessions?includeArchived=true") {
+			return json(res, { sessions: [{ sessionId: "s1", workspaceId: "ws", name: "Remote Task", state: "current" }] });
+		}
+		if (req.url.startsWith("/v1/sessions/s1/events")) {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(`event: snapshot\ndata: {"cursor":"c1","snapshot":{"sessionId":"s1","workspaceId":"ws","name":"Remote Task","state":"${sessionState}"}}\n\n`);
+			return;
+		}
+		if (req.method === "POST" && req.url === "/v1/sessions/s1/state") {
+			let body = "";
+			req.on("data", (c) => { body += c; });
+			req.on("end", () => {
+				const parsed = JSON.parse(body);
+				statePosts.push(parsed.action);
+				if (stateResponseMode === "busy") {
+					res.writeHead(409, { "content-type": "application/json" });
+					res.end(JSON.stringify({ code: "session_busy", message: "session_busy" }));
+					return;
+				}
+				if (stateResponseMode === "legacy_404") {
+					res.writeHead(404, { "content-type": "application/json" });
+					res.end(JSON.stringify({ code: "unknown_route", message: "no route matches" }));
+					return;
+				}
+				if (stateResponseMode === "unsupported_501") {
+					res.writeHead(501, { "content-type": "application/json" });
+					res.end(JSON.stringify({ code: "unsupported_operation", message: "unsupported_operation" }));
+					return;
+				}
+				sessionState = parsed.action === "hold" ? "holding" : parsed.action === "resume" ? "idle" : "completed";
+				json(res, {
+					ok: true,
+					state: sessionState,
+					cursor: "c2",
+					snapshot: { sessionId: "s1", workspaceId: "ws", name: "Remote Task", state: sessionState },
+				});
+			});
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+
+	await f.backend.refresh();
+	await waitFor(() => readCache(f.cacheDir).s1?.cursor === "c1");
+	assert.equal(f.backend.rows().find((r) => r.meta.id === "s1")?.state?.semanticState, "idle");
+
+	// hold -> immediately reflected in rows() without waiting for SSE; mutations.json stays clean.
+	const held = await f.backend.holdView("s1");
+	assert.equal(held.ok, true);
+	assert.equal(f.backend.rows().find((r) => r.meta.id === "s1")?.state?.semanticState, "holding");
+	assert.equal(f.backend.unresolvedOperations().length, 0);
+
+	// resume -> immediately returns to idle.
+	const resumed = await f.backend.clearHoldView("s1");
+	assert.equal(resumed.ok, true);
+	assert.equal(f.backend.rows().find((r) => r.meta.id === "s1")?.state?.semanticState, "idle");
+
+	// markCompleted -> immediately moves to completed.
+	const completed = await f.backend.markCompleted("s1");
+	assert.equal(completed.ok, true);
+	assert.equal(f.backend.rows().find((r) => r.meta.id === "s1")?.state?.semanticState, "completed");
+	assert.deepEqual(statePosts, ["hold", "resume", "complete"]);
+
+	// Error degradation: busy, legacy 404, 501.
+	stateResponseMode = "busy";
+	assert.deepEqual(await f.backend.holdView("s1"), { ok: false, error: "Wait for the active run to finish before placing on hold" });
+	assert.deepEqual(await f.backend.markCompleted("s1"), { ok: false, error: "Wait for the active run to finish before marking done" });
+
+	stateResponseMode = "legacy_404";
+	assert.deepEqual(await f.backend.holdView("s1"), { ok: false, error: "Remote host does not support this action (upgrade remote worker)" });
+
+	stateResponseMode = "unsupported_501";
+	assert.deepEqual(await f.backend.markCompleted("s1"), { ok: false, error: "Remote host does not support this action (upgrade remote worker)" });
+
+	// isolated-worker mode fails fast locally without issuing an HTTP POST.
+	const postsBeforeIsolated = statePosts.length;
+	workerMode = "isolated-worker";
+	await f.backend.refresh();
+	const isolatedRes = await f.backend.holdView("s1");
+	assert.equal(isolatedRes.ok, false);
+	assert.match(isolatedRes.error, /does not support/i);
+	assert.equal(statePosts.length, postsBeforeIsolated);
+
+	// Pure error formatter edge cases.
+	assert.equal(formatStateChangeError({ status: 404, code: "unknown_session" }, "hold"), "Unknown remote session");
+	assert.equal(formatStateChangeError({ status: 403, code: "forbidden" }, "hold"), "Remote session action forbidden");
+	assert.equal(formatStateChangeError({ status: 409, code: "session_archiving" }, "complete"), "Session is archived or archiving");
+});
+
+test("Issue #370: dashboard routes remote h/d to remoteBackend with rowKey position anchoring", async () => {
+	const probe = fileURLToPath(new URL("../test-support/remote-hold-done-probe.ts", import.meta.url));
+	const { stdout } = await promisify(execFile)(process.execPath, ["--experimental-transform-types", probe], { encoding: "utf8", timeout: 30_000 });
+	const res = JSON.parse(stdout);
+	assert.deepEqual(res.localCalls, [], "remote actions must never touch local service");
+	assert.deepEqual(res.remoteCalls, ["hold:r1", "clearHold:r1", "done:r1", "hold:r2", "done:r2"]);
+	assert.equal(res.stateAfterHold, "holding");
+	assert.equal(res.selectedAfterHold, "remote:7700k:r2", "holding remote r1 anchors selection to adjacent remote r2");
+	assert.equal(res.stateAfterResume, "idle");
+	assert.equal(res.stateAfterDone, "completed");
+	assert.equal(res.selectedAfterDone, "remote:7700k:r2", "marking remote r1 done anchors selection to adjacent remote r2");
+	assert.equal(res.peekStateAfterHold, "holding");
+	assert.equal(res.peekStateAfterDone, "completed");
+	assert.deepEqual(res.legacyLocalCalls, [], "missing remote methods must never fall back to local service");
+	assert.match(res.legacyHoldNotice, /does not support hold/i);
+	assert.match(res.legacyDoneNotice, /does not support marking done/i);
 });

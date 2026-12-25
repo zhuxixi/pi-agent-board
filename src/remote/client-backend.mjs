@@ -414,6 +414,26 @@ export function createRemoteBackend({
 			sending.delete(requestId);
 		}
 	}
+	async function setSessionState(id, action) {
+		if (closed) return { ok: false, error: "Remote backend closed" };
+		if (workerMode && workerMode !== "host-unified") {
+			return { ok: false, error: "Remote worker does not support this state change" };
+		}
+		try {
+			const res = await request("POST", `/v1/sessions/${encodeURIComponent(id)}/state`, { action });
+			if (res?.snapshot && typeof res.snapshot === "object") {
+				const current = snapshots[id] ?? { snapshot: {}, cursor: null, stale: false };
+				current.snapshot = res.snapshot;
+				current.stale = false;
+				snapshots[id] = current;
+				if (!lastError) connected = true;
+				save();
+			}
+			return { ok: res?.ok !== false };
+		} catch (error) {
+			return { ok: false, error: formatStateChangeError(error, action) };
+		}
+	}
 	return {
 		rows: () => { void refresh(); return cachedRows(); },
 		cachedWorkspaces: () => workspacesCache,
@@ -514,6 +534,9 @@ export function createRemoteBackend({
 			}
 		},
 		archive: (id, opts = {}) => mutate("archive", id, opts?.discardQueued === true ? { discardQueued: true } : {}),
+		holdView: (id) => setSessionState(id, "hold"),
+		clearHoldView: (id) => setSessionState(id, "resume"),
+		markCompleted: (id) => setSessionState(id, "complete"),
 		transcript: async (id) => {
 			const { entries, truncated } = await request("GET", `/v1/sessions/${encodeURIComponent(id)}/transcript`);
 			return {
@@ -570,6 +593,30 @@ function formatRefreshError(error, at) {
 		? (code && code !== `remote_http_${status}` ? `${code} (HTTP ${status})` : `HTTP ${status}`)
 		: (code ?? "connection_failed");
 	return { code: code ?? (status !== null ? `remote_http_${status}` : "connection_failed"), status, message, at };
+}
+
+/** Map a remote state-transition HTTP/transport error to a concise UI notice. */
+export function formatStateChangeError(error, action) {
+	const status = Number.isInteger(error?.status) ? error.status : null;
+	const code = typeof error?.code === "string" ? error.code : "";
+	if ((status === 404 && code !== "unknown_session") || status === 405 || status === 501 || code === "unsupported_operation") {
+		return "Remote host does not support this action (upgrade remote worker)";
+	}
+	if (code === "session_busy") {
+		return action === "complete"
+			? "Wait for the active run to finish before marking done"
+			: "Wait for the active run to finish before placing on hold";
+	}
+	if (code === "session_archiving" || code === "session_archived") {
+		return "Session is archived or archiving";
+	}
+	if (code === "unknown_session") {
+		return "Unknown remote session";
+	}
+	if (status === 403 || code === "forbidden") {
+		return "Remote session action forbidden";
+	}
+	return formatRefreshError(error, Date.now()).message;
 }
 
 function mutationErrorNotice(error) {

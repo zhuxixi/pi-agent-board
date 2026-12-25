@@ -38,6 +38,7 @@ test("A01: route table covers the §4 routes with expected kinds and targets", (
 		[{ method: "POST", path: "/v1/sessions/s1/stop", headers: gen, body: { runId: "r1" } }, "stop", "s1"],
 		[{ method: "POST", path: "/v1/sessions/s1/archive", headers: gen, body: {} }, "archive", "s1"],
 		[{ method: "POST", path: "/v1/sessions/s1/prewarm", headers: {} }, "prewarm", "s1"],
+		[{ method: "POST", path: "/v1/sessions/s1/state", headers: {}, body: { action: "hold" } }, "set_session_state", "s1"],
 		[{ method: "GET", path: "/v1/sessions/s1/attach", headers: {} }, "attach", "s1"],
 	];
 	for (const [input, kind, target] of cases) {
@@ -249,6 +250,22 @@ test("A01: errorBody renders an ApiProblem and shields unexpected errors", () =>
 	const fallback = errorBody(new Error("boom"));
 	assert.equal(fallback.status, 500);
 	assert.equal(fallback.code, "internal_error");
+});
+
+test("Issue #370: set_session_state validates action enum and rejects malformed payloads", () => {
+	for (const action of ["hold", "resume", "complete"]) {
+		const req = parseRequest({ method: "POST", path: "/v1/sessions/s1/state", headers: {}, body: { action } });
+		assert.equal(req.kind, "set_session_state");
+		assert.equal(req.target, "s1");
+		assert.deepEqual(req.payload, { action });
+		assert.equal(req.requestId, null);
+		assert.equal(req.generation, null);
+	}
+	assertApiProblem(() => parseRequest({ method: "POST", path: "/v1/sessions/s1/state", headers: {}, body: {} }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ method: "POST", path: "/v1/sessions/s1/state", headers: {}, body: { action: "archive" } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ method: "POST", path: "/v1/sessions/s1/state", headers: {}, body: { action: "hold", extra: true } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ method: "GET", path: "/v1/sessions/s1/state", headers: {} }), 405, "method_not_allowed");
+	assertApiProblem(() => parseRequest({ method: "POST", path: "/v1/sessions/bad..id/state", headers: {}, body: { action: "hold" } }), 400, "invalid_payload");
 });
 
 /** Assert that fn throws an ApiProblem with the exact status and code. */

@@ -188,6 +188,9 @@ export interface DashboardDeps {
 		) => Promise<{ ok: boolean; viewId?: string; rowKey?: string; error?: string; hostMode?: "pty" | "json-runner"; fallbackReason?: string }> | { ok: boolean; viewId?: string; rowKey?: string; error?: string; hostMode?: "pty" | "json-runner"; fallbackReason?: string };
 		stop: (id: string, expectedRunId?: string) => ReturnType<Service["stop"]>;
 		prewarmHost?: (id: string) => Promise<{ ok?: boolean } | null> | { ok?: boolean } | null;
+		holdView?: (id: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
+		clearHoldView?: (id: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
+		markCompleted?: (id: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
 		cachedWorkspaces?: () => unknown[];
 		workspaces?: () => Promise<unknown[]>;
 		mode?: () => string | null;
@@ -1772,15 +1775,16 @@ export class DashboardComponent implements Component {
 		this.pending = {
 			prompt: `Mark "${row.meta.name}" as done? (y/N)`,
 			onYes: () => {
-				// Issue #254: capture before the state command; apply only on success.
-				const anchor = this.capturePositionAnchor(row.meta.id);
+				// Issue #254 & #370: use rowKey(row) so remote rows anchor properly.
+				const key = rowKey(row);
+				const anchor = this.capturePositionAnchor(key);
 				void this.markCompleted(row).then((res) => {
 					// Read the cursor BEFORE refresh(): a j/k during the round-trip moved it
 					// already, and refresh() re-anchors selectedId off the demoted row in the
 					// active-filter case — so the comparison must see the pre-refresh value.
 					// Peek mode acts on peekId, so a peek repeat is "moved" and skips the
 					// anchor but must still refresh.
-					const moved = this.selectedId !== row.meta.id;
+					const moved = this.selectedId !== key;
 					if (!res.ok) this.notice(res.error ?? "Mark done failed", "error");
 					else this.notice("Marked done", "info");
 					this.refresh();
@@ -1791,16 +1795,22 @@ export class DashboardComponent implements Component {
 		this.mode = "confirm";
 	}
 
-	// On-hold toggle (issue #145): manual-only state, so the command travels as
-	// dashboard-user; the coordinator's source guard rejects any other writer.
+	// On-hold toggle (issue #145, remote support issue #370): manual-only state,
+	// so the command travels as dashboard-user; the coordinator's source guard
+	// rejects any other writer.
 	private toggleHold(): void {
 		const row = this.selectedRow();
 		if (!row) return;
 		const holding = row.state?.semanticState === "holding";
 		if (!holding && isAgentBusy(row)) return this.notice("Wait for the active run to finish before placing on hold", "warn");
-		// Issue #254: remember the slot before the state command moves the row.
-		const anchor = this.capturePositionAnchor(row.meta.id);
-		const run = holding ? this.deps.service.clearHoldView(row.meta.id) : this.deps.service.holdView(row.meta.id);
+		// Issue #254 & #370: remember the slot before the state command moves the row.
+		const key = rowKey(row);
+		const anchor = this.capturePositionAnchor(key);
+		const run = row.meta.remote
+			? (holding
+				? (this.deps.remoteBackend?.clearHoldView?.(row.meta.id) ?? { ok: false, error: "Remote host does not support hold" })
+				: (this.deps.remoteBackend?.holdView?.(row.meta.id) ?? { ok: false, error: "Remote host does not support hold" }))
+			: (holding ? this.deps.service.clearHoldView(row.meta.id) : this.deps.service.holdView(row.meta.id));
 		void Promise.resolve(run).then((res) => {
 			if (!res.ok) {
 				this.notice(res.error ?? (holding ? "Resume failed" : "Hold failed"), "error");
@@ -1813,7 +1823,7 @@ export class DashboardComponent implements Component {
 			// Read it BEFORE refresh(): refresh() re-anchors selectedId off the demoted
 			// row in the active-filter case. Peek mode acts on peekId, so a peek repeat
 			// is "moved" and skips the anchor but must still refresh.
-			const moved = this.selectedId !== row.meta.id;
+			const moved = this.selectedId !== key;
 			this.refresh();
 			if (!moved) this.applyPositionAnchor(anchor);
 		});
@@ -1864,6 +1874,12 @@ export class DashboardComponent implements Component {
 	// pre-coordinator service objects — the window is transient and self-heals
 	// on the next dashboard reload.
 	private markCompleted(row: Row): Promise<{ ok: boolean; error?: string }> {
+		if (row.meta.remote) {
+			return Promise.resolve(
+				this.deps.remoteBackend?.markCompleted?.(row.meta.id)
+					?? { ok: false, error: "Remote host does not support marking done" },
+			);
+		}
 		return this.deps.service.markCompleted(row.meta.id);
 	}
 

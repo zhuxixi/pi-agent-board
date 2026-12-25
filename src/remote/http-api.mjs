@@ -161,6 +161,26 @@ export function createRemoteApi({
 					state: typeof result?.state === "string" ? result.state : "prewarming",
 				});
 			}
+			case "set_session_state": {
+				if (mode !== "host-unified" || typeof executor.setSessionState !== "function") {
+					throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
+				}
+				const session = await findAuthorizedSession(context, false);
+				const includeHostPaths = hasHostPathAccess(context);
+				const result = await executor.setSessionState(session.sessionId, request.payload.action);
+				if (!result || result.ok !== true) {
+					throw new ApiProblem(500, "internal_error", "internal_error");
+				}
+				const snapshot = result.snapshot
+					? sanitizeForWire(result.snapshot, { allowHostPaths: includeHostPaths })
+					: null;
+				return sendJson(res, 200, {
+					ok: true,
+					state: typeof result.state === "string" ? sanitizeTerminalText(result.state) : (snapshot?.state ?? null),
+					cursor: typeof result.cursor === "string" ? result.cursor : null,
+					...(snapshot ? { snapshot } : {}),
+				});
+			}
 			case "get_operation":
 				return operation(context, res);
 			case "attach":

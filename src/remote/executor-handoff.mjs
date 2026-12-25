@@ -1,6 +1,6 @@
 import { fstatSync, lstatSync, readFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { ApiProblem, errorBody } from "./protocol.mjs";
+import { ApiProblem, errorBody, SESSION_STATE_ACTIONS } from "./protocol.mjs";
 
 // Only API-used operations cross this socket. A reservation travels in the
 // create operation, including during recovery. Stores and PTY paths stay local.
@@ -33,9 +33,10 @@ const methods = new Map([
 		&& typeof input.prefix === "string" && input.prefix.length <= 4096 && !input.prefix.includes("\0")
 		&& (input.limit === undefined || (Number.isInteger(input.limit) && input.limit >= 1 && input.limit <= 32))],
 	["prewarmSession", ([sessionId]) => id(sessionId)],
+	["setSessionState", ([sessionId, action]) => id(sessionId) && typeof action === "string" && SESSION_STATE_ACTIONS.includes(action)],
 ]);
 const hostUnifiedOnlyMethods = new Set([
-	"resolveAllowedRepo", "resolveAllowedDir", "hostLaunchContext", "listHostDirs",
+	"resolveAllowedRepo", "resolveAllowedDir", "hostLaunchContext", "listHostDirs", "setSessionState",
 ]);
 // These calls run inside the API recovery coordinator, including archive-first recovery.
 const recoveryMethods = new Set([
