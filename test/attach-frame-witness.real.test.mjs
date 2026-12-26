@@ -13,7 +13,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { once } from "node:events";
@@ -23,6 +22,7 @@ import test from "node:test";
 import { atomicWriteJson } from "../src/core/atomic.mjs";
 import * as P from "../src/core/paths.mjs";
 import { claimHost, createView, readHost } from "../src/core/store.mjs";
+import { openSocket } from "../test-support/runner-socket.mjs";
 
 const enabled = process.env.PI23B1_REAL_PI === "1";
 const realTest = enabled ? test : test.skip;
@@ -249,7 +249,7 @@ realTest(`23b1 F1 real Pi provider topology [${reason}]`, async (t) => {
 		assert.equal(typeof enabledRow.instanceId, "string", "the extension completed the production enable");
 		snapshot("initial");
 
-		const subscriber = createConnection(socketPath);
+		const subscriber = openSocket(socketPath);
 		await once(subscriber, "connect");
 		const subscriberMessages = listen(subscriber);
 		subscriber.on("data", (chunk) => {
@@ -257,7 +257,7 @@ realTest(`23b1 F1 real Pi provider topology [${reason}]`, async (t) => {
 			evidence.subscriber.chunks += 1;
 		});
 		send(subscriber, { type: "subscribe_terminal" });
-		const client = createConnection(socketPath);
+		const client = openSocket(socketPath);
 		await once(client, "connect");
 		const clientMessages = listen(client);
 		// Continuous exit observation from the interaction phase: the exact triggering input is
