@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
+import { collectScenarioResult, describeEntry22Failure, describeEntry22Summary } from "../test-support/attach-evidence-diagnostics.mjs";
 import { underCoverageInstrumentation } from "../test-support/instrumentation-gate.mjs";
 
 // Issue #222 step 22 (task-22-brief.md): the OLD-SOURCE real-entry baseline for
@@ -32,23 +33,7 @@ function runCli(t, caseId) {
 	const child = spawn(process.execPath, ["--experimental-transform-types", scenarioPath, "--case", caseId, "--repeat", "1", "--clock", "real", "--artifact-dir", join(artifactDir, "trial")], {
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	let stdout = "";
-	let stderr = "";
-	child.stdout.setEncoding("utf8");
-	child.stderr.setEncoding("utf8");
-	child.stdout.on("data", (c) => (stdout += c));
-	child.stderr.on("data", (c) => (stderr += c));
-	return new Promise((resolveWait) => {
-		child.once("exit", (code) => {
-			let parsed = null;
-			try {
-				parsed = JSON.parse(stdout.trim().split("\n").pop());
-			} catch {
-				/* keep null */
-			}
-			resolveWait({ code, parsed, stderr });
-		});
-	});
+	return collectScenarioResult(child);
 }
 
 test("step 22: the B/Q literal family is declared independently and validated", async () => {
@@ -71,11 +56,14 @@ test("step 22: the B/Q literal family is declared independently and validated", 
 
 test("step 22/24 B: 25 ms continuous real-entry modern publish (correct content within budget)", { skip: underCoverageInstrumentation() ? "issue #305: real-time budget is invalid under coverage instrumentation (NODE_V8_COVERAGE); asserted in plain runs" : undefined }, async (t) => {
 	const r = await runCli(t, "B");
-	assert.equal(r.code, 0, `B must run (stderr: ${r.stderr.slice(-400)})`);
+	assert.equal(r.code, 0, describeEntry22Failure("B", r));
 	const tr = r.parsed;
+	// Emit timing/observer/transport diagnostics BEFORE assertions so CI retains
+	// evidence whether UNMEASURED or budget-overrun fails (issue #325).
+	t.diagnostic(describeEntry22Summary("B", tr));
 	assert.equal(tr.caseId, "B");
 	assert.equal(tr.mode, "busy");
-	assert.equal(tr.measured, true, "the real entry was measured");
+	assert.equal(tr.measured, true, describeEntry22Failure("B", r, "the real entry was measured"));
 	assert.equal(typeof tr.totalEntryMs, "number");
 	// Milestone chain: select → resolver → overlay → connected → validated → parsed → committed.
 	const tl = tr.timeline;
@@ -122,18 +110,19 @@ test("step 22/24 B: 25 ms continuous real-entry modern publish (correct content 
 	assert.equal(tr.cleanup.ok, true, "cleanup.ok reflects the ordered sequence");
 	assert.equal(tr.cleanup.rootRemoved, true, "the owned root was removed after evidence copy");
 	// HONEST baseline: correct content is NOT fast.
+	if (!tr.fastAndCorrect) t.diagnostic(describeEntry22Failure("B", r, "step 22/24 B budget or correctness failure"));
 	assert.equal(tr.fastAndCorrect, true, "the qualified complete frame publishes within the 200 ms hot-attach target");
 	assert.equal(tr.target200ms.met, true);
-	t.diagnostic(`B: total=${tr.totalEntryMs.toFixed(1)}ms component=${tr.componentMs.toFixed(1)}ms overlay=${tr.overlayMs.toFixed(2)}ms childFrames=${tr.continuity.childFramesAfterSeed} outerCommits=${tr.continuity.outerCommitsAfterFirst} fastAndCorrect=${tr.fastAndCorrect}`);
 });
 
 test("step 22/24 Q: nonempty-then-quiet real-entry modern publish (correct content within budget)", { skip: underCoverageInstrumentation() ? "issue #305: real-time budget is invalid under coverage instrumentation (NODE_V8_COVERAGE); asserted in plain runs" : undefined }, async (t) => {
 	const r = await runCli(t, "Q");
-	assert.equal(r.code, 0, `Q must run (stderr: ${r.stderr.slice(-400)})`);
+	assert.equal(r.code, 0, describeEntry22Failure("Q", r));
 	const tr = r.parsed;
+	t.diagnostic(describeEntry22Summary("Q", tr));
 	assert.equal(tr.caseId, "Q");
 	assert.equal(tr.mode, "quiet");
-	assert.equal(tr.measured, true);
+	assert.equal(tr.measured, true, describeEntry22Failure("Q", r, "the real entry was measured"));
 	const tl = tr.timeline;
 	assert.ok(tl.select !== null && tl.snapshotValidated !== null && tl.snapshotParsed !== null && tl.terminalCommitted !== null);
 	assert.equal(tr.childFrameComplete.state, "observed");
@@ -160,9 +149,9 @@ test("step 22/24 Q: nonempty-then-quiet real-entry modern publish (correct conte
 	assert.equal(tr.cleanup.runnerExitedByOrderedInput, true);
 	assert.equal(tr.cleanup.ok, true, "cleanup.ok reflects the ordered sequence");
 	assert.equal(tr.cleanup.rootRemoved, true);
+	if (!tr.fastAndCorrect) t.diagnostic(describeEntry22Failure("Q", r, "step 22/24 Q budget or correctness failure"));
 	assert.equal(tr.fastAndCorrect, true, "the qualified complete frame publishes within the 200 ms target");
 	assert.equal(tr.target200ms.met, true);
-	t.diagnostic(`Q: total=${tr.totalEntryMs.toFixed(1)}ms component=${tr.componentMs.toFixed(1)}ms quiet=${tr.continuity.quiet} fastAndCorrect=${tr.fastAndCorrect}`);
 });
 
 test("step 22 CLI: an unsupported case fails with exit 2 and no stdout", async () => {
@@ -174,7 +163,7 @@ test("step 22 CLI: an unsupported case fails with exit 2 and no stdout", async (
 	child.stderr.setEncoding("utf8");
 	child.stdout.on("data", (c) => (stdout += c));
 	child.stderr.on("data", (c) => (stderr += c));
-	const code = await new Promise((resolveExit) => child.once("exit", resolveExit));
+	const code = await new Promise((resolveExit) => child.once("close", resolveExit));
 	assert.equal(code, 2);
 	assert.equal(stdout, "");
 	assert.ok(stderr.length > 0);

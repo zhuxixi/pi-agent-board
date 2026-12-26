@@ -186,3 +186,121 @@ function d2TimeoutEvidenceJson(facts) {
 function tail(text, maxChars) {
 	return text.length > maxChars ? text.slice(text.length - maxChars) : text;
 }
+
+const ENTRY22_TIMELINE_KEYS = [
+	["resolverStart", "resolverStart"],
+	["resolverEnd", "resolverEnd"],
+	["overlayMounted", "overlay"],
+	["connected", "connected"],
+	["snapshotBeginReceived", "snapBegin"],
+	["snapshotValidated", "snapValid"],
+	["snapshotParsed", "snapParsed"],
+	["renderRequested", "renderReq"],
+	["terminalCommitted", "committed"],
+];
+
+/** @param {unknown} value */
+function formatMs(value) {
+	return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(1)}ms` : "null";
+}
+
+/**
+ * Render timeline milestones relative to `timeline.select` so a budget overrun
+ * or UNMEASURED first-frame timeout immediately shows which hop stalled.
+ * @param {unknown} timeline
+ * @returns {Record<string, string | null> | null}
+ */
+function formatEntry22TimelineDeltas(timeline) {
+	if (!timeline || typeof timeline !== "object") return null;
+	const base = timeline.select;
+	const hasBase = typeof base === "number" && Number.isFinite(base);
+	/** @type {Record<string, string | null>} */
+	const out = { select: hasBase ? "0.0ms" : null };
+	for (const [key, shortName] of ENTRY22_TIMELINE_KEYS) {
+		const raw = timeline[key];
+		if (typeof raw === "number" && Number.isFinite(raw)) {
+			out[shortName] = hasBase ? `+${(raw - base).toFixed(1)}ms` : `${raw.toFixed(1)}ms`;
+		} else {
+			out[shortName] = null;
+		}
+	}
+	return out;
+}
+
+/**
+ * Compact one-line diagnostic summary for step 22/24 B and Q, safe to emit
+ * BEFORE assertions so CI logs retain timing, observer, transport, and error
+ * evidence even when `measured` or `fastAndCorrect` fails (issue #325).
+ * @param {string} caseId
+ * @param {unknown} parsed
+ * @returns {string}
+ */
+export function describeEntry22Summary(caseId, parsed) {
+	if (!parsed || typeof parsed !== "object") {
+		return `${caseId}: parsed=null`;
+	}
+	const tr = /** @type {Record<string, any>} */ (parsed);
+	const parts = [
+		`${caseId}: measured=${Boolean(tr.measured)}`,
+		`total=${formatMs(tr.totalEntryMs)}`,
+		`component=${formatMs(tr.componentMs)}`,
+		`overlay=${formatMs(tr.overlayMs)}`,
+		`resolver=${formatMs(tr.resolverMs)}`,
+		`fastAndCorrect=${Boolean(tr.fastAndCorrect)}`,
+	];
+	if (tr.continuity && typeof tr.continuity === "object") {
+		if (typeof tr.continuity.quiet === "boolean") parts.push(`quiet=${tr.continuity.quiet}`);
+		if (typeof tr.continuity.childFramesAfterSeed === "number") parts.push(`childFrames=${tr.continuity.childFramesAfterSeed}`);
+		if (typeof tr.continuity.outerCommitsAfterFirst === "number") parts.push(`outerCommits=${tr.continuity.outerCommitsAfterFirst}`);
+	}
+	if (tr.evidenceCounts && typeof tr.evidenceCounts === "object") {
+		parts.push(`evidence=${JSON.stringify(tr.evidenceCounts)}`);
+	}
+	if (tr.measured !== true || tr.fastAndCorrect !== true) {
+		const deltas = formatEntry22TimelineDeltas(tr.timeline);
+		if (deltas) parts.push(`timeline=${JSON.stringify(deltas)}`);
+		if (typeof tr.error === "string" && tr.error.trim() !== "") {
+			parts.push(`trial.error=${escapeTrialError(tr.error)}`);
+		}
+	}
+	return parts.join(" ");
+}
+
+/**
+ * Detailed failure formatter for step 22/24 B and Q failure branches (issue #325),
+ * mirroring `describeDelayedBFailure` / `describeD2Failure`: surfaces exit/signal,
+ * timing breakdown, relative timeline milestones, observer/transport counts,
+ * `trial.error` (2 KiB UTF-8 capped), and the 400-char stderr tail.
+ * @param {string} caseId
+ * @param {{ code?: number | null; signal?: string | null; parsed?: unknown; stderr?: string }} result
+ * @param {string} [label]
+ * @returns {string}
+ */
+export function describeEntry22Failure(caseId, result, label = `${caseId} must run`) {
+	const signal = typeof result?.signal === "string" && result.signal !== "" ? `, signal ${result.signal}` : "";
+	const stderr = typeof result?.stderr === "string" ? result.stderr : "";
+	const tr = result?.parsed && typeof result.parsed === "object"
+		? /** @type {Record<string, any>} */ (result.parsed)
+		: null;
+	const errorText = tr && typeof tr.error === "string" && tr.error.trim() !== ""
+		? escapeTrialError(tr.error)
+		: "unavailable";
+	const summary = tr
+		? JSON.stringify({
+			measured: Boolean(tr.measured),
+			totalEntryMs: tr.totalEntryMs ?? null,
+			componentMs: tr.componentMs ?? null,
+			overlayMs: tr.overlayMs ?? null,
+			resolverMs: tr.resolverMs ?? null,
+			selectToOverlayMs: tr.selectToOverlayMs ?? null,
+			fastAndCorrect: Boolean(tr.fastAndCorrect),
+			correctnessAll: tr.correctness?.all ?? null,
+			cleanupOk: tr.cleanup?.ok ?? null,
+			firstContentFrameId: tr.firstContentFrameId ?? null,
+			timeline: formatEntry22TimelineDeltas(tr.timeline),
+			frames: tr.frames ?? null,
+			evidenceCounts: tr.evidenceCounts ?? null,
+		})
+		: "null";
+	return `${label} (exit code ${result?.code}${signal}, summary=${summary}, trial.error=${errorText}, stderr: ${tail(stderr, TRIAL_ERROR_TAIL_CHARS)})`;
+}
