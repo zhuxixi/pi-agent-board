@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { main, parseProcessList, runPhases, runSuite, selectOrphanCoordinators } from "../scripts/run-tests.mjs";
+import { main, parseProcessList, runPhases, runSuite, selectOrphanCoordinators, spawnPhase } from "../scripts/run-tests.mjs";
 
 // --- A5: pure process parsing and coordinator selection (issue #241 §3.3) ---
 
@@ -305,4 +305,107 @@ test("A6: an old Node degrades with exactly one warning and no flag", async () =
 	});
 	assert.deepEqual(calls[0], ["--test", "test/b.test.mjs"]);
 	assert.equal(logs.filter((l) => l.includes("no --test-concurrency")).length, 1);
+});
+
+test("issue #372: runPhases streams live chunks, separates stderr, and preserves signal termination", async () => {
+	const outLogs = [];
+	const errLogs = [];
+	const outChunks = [];
+	const errChunks = [];
+	const calls = [];
+	const result = await runPhases({
+		nodeVersion: "24.0.0",
+		phases: [
+			{ name: "unit", files: ["test/a.test.mjs"] },
+			{ name: "process", files: ["test/b.test.mjs"] },
+		],
+		spawnPhase: async (args, io) => {
+			calls.push(args);
+			io.onStdout("# pass 3\n");
+			io.onStderr("warn: stderr line\n");
+			return { code: null, signal: "SIGTERM", stdout: "# pass 3\n", stderr: "warn: stderr line\n" };
+		},
+		log: (line) => outLogs.push(line),
+		logErr: (line) => errLogs.push(line),
+		writeStdout: (chunk) => outChunks.push(chunk),
+		writeStderr: (chunk) => errChunks.push(chunk),
+	});
+	assert.equal(result.exitCode, null);
+	assert.equal(result.signal, "SIGTERM");
+	assert.equal(result.passTotal, 3);
+	assert.equal(calls.length, 1, "a signalled phase stops later phases instead of spawning them");
+	assert.deepEqual(outChunks, ["# pass 3\n"]);
+	assert.deepEqual(errChunks, ["warn: stderr line\n"]);
+	assert.ok(!outLogs.includes("# pass 3"), "streamed stdout is not replayed a second time");
+	assert.ok(!outLogs.includes("warn: stderr line"), "stderr never leaks into stdout");
+	assert.deepEqual(errLogs, [], "streamed stderr is not replayed a second time");
+});
+
+test("issue #372: runPhases streams partial chunks through line-oriented log/logErr when raw writers are omitted", async () => {
+	const outLogs = [];
+	const errLogs = [];
+	const result = await runPhases({
+		nodeVersion: "24.0.0",
+		phases: [{ name: "unit", files: ["test/a.test.mjs"] }],
+		spawnPhase: async (_args, io) => {
+			io.onStdout("# pass ");
+			io.onStdout("4\ntrailing-out");
+			io.onStderr("part1-");
+			io.onStderr("part2\ntrailing-err");
+			return { code: 0, signal: null, stdout: "# pass 4\ntrailing-out", stderr: "part1-part2\ntrailing-err" };
+		},
+		log: (line) => outLogs.push(line),
+		logErr: (line) => errLogs.push(line),
+	});
+	assert.equal(result.exitCode, 0);
+	assert.equal(result.passTotal, 4);
+	assert.ok(outLogs.includes("# pass 4"));
+	assert.ok(outLogs.includes("trailing-out"));
+	assert.deepEqual(errLogs, ["part1-part2", "trailing-err"]);
+});
+
+test("issue #372: runPhases routes buffered stderr to logErr instead of stdout log", async () => {
+	const outLogs = [];
+	const errLogs = [];
+	const result = await runPhases({
+		nodeVersion: "24.0.0",
+		phases: [{ name: "unit", files: ["test/a.test.mjs"] }],
+		spawnPhase: async () => ({ code: 0, signal: null, stdout: "# pass 2\n", stderr: "diagnostic on stderr\n" }),
+		log: (line) => outLogs.push(line),
+		logErr: (line) => errLogs.push(line),
+	});
+	assert.equal(result.exitCode, 0);
+	assert.equal(result.signal, null);
+	assert.ok(outLogs.includes("# pass 2"));
+	assert.ok(!outLogs.includes("diagnostic on stderr"));
+	assert.deepEqual(errLogs, ["diagnostic on stderr"]);
+});
+
+test("issue #372: spawnPhase streams UTF-8 safely across split multi-byte chunks and preserves stderr/signals", async () => {
+	const outChunks = [];
+	const errChunks = [];
+	// Split the 3-byte UTF-8 sequence for "中" (0xE4 0xB8 0xAD) across two writes
+	// separated by a timer so two distinct pipe reads occur.
+	const splitScript = [
+		"const b = Buffer.from('中', 'utf8');",
+		"process.stdout.write(b.subarray(0, 1));",
+		"process.stderr.write('err-line\\n');",
+		"setTimeout(() => { process.stdout.write(b.subarray(1)); }, 30);",
+	].join(" ");
+	const utf8Result = await spawnPhase(process.cwd(), ["-e", splitScript], {
+		onStdout: (chunk) => outChunks.push(chunk),
+		onStderr: (chunk) => errChunks.push(chunk),
+	});
+	assert.equal(utf8Result.code, 0);
+	assert.equal(utf8Result.signal, null);
+	assert.equal(utf8Result.stdout, "中", "split multi-byte UTF-8 sequence decodes without U+FFFD");
+	assert.equal(outChunks.join(""), "中");
+	assert.equal(utf8Result.stderr, "err-line\n");
+	assert.equal(errChunks.join(""), "err-line\n");
+
+	if (process.platform !== "win32") {
+		const sigResult = await spawnPhase(process.cwd(), ["-e", "process.kill(process.pid, 'SIGTERM')"]);
+		assert.equal(sigResult.code, null);
+		assert.equal(sigResult.signal, "SIGTERM");
+	}
 });

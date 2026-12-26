@@ -295,22 +295,28 @@ export async function runSuite(deps) {
 }
 
 /**
- * Run the phases in order, forwarding each phase's captured output verbatim
- * (line by line) through `log`. Pure orchestration: spawn and log are injected
- * so the unit tests drive every branch without spawning anything; the real
- * shell lives in `main()`.
+ * Run the phases in order, streaming child output live when `spawnPhase`
+ * invokes the `onStdout`/`onStderr` hooks (or replaying buffered lines when a
+ * fake `spawnPhase` omits streaming). Stderr is routed to `logErr` /
+ * `writeStderr` separately from stdout, and a signal-terminated phase stops
+ * the sequence and propagates its signal name (issue #372).
  * @param {{
  *   nodeVersion: string,
  *   phases: Array<{name: string, files: string[], serial?: boolean}>,
- *   spawnPhase: (args: string[]) => Promise<{code: number|null, stdout: string, stderr: string}>,
+ *   spawnPhase: (args: string[], io?: { onStdout?: (chunk: string) => void, onStderr?: (chunk: string) => void }) => Promise<{code: number|null, signal?: string|null, stdout: string, stderr: string}>,
  *   log: (line: string) => void,
+ *   logErr?: (line: string) => void,
+ *   writeStdout?: (chunk: string) => void,
+ *   writeStderr?: (chunk: string) => void,
  * }} deps
- * @returns {Promise<{exitCode: number, passTotal: number}>}
+ * @returns {Promise<{exitCode: number|null, signal: string|null, passTotal: number}>}
  */
 export async function runPhases(deps) {
-	const { nodeVersion, phases, spawnPhase, log } = deps;
+	const { nodeVersion, phases, spawnPhase, log, writeStdout, writeStderr } = deps;
+	const logErr = deps.logErr ?? log;
 	const results = [];
 	let passTotal = 0;
+	let signal = null;
 	for (const phase of phases) {
 		if (phase.files.length === 0) continue;
 		// The process phase is the serial one; `serial` lets a caller override.
@@ -318,13 +324,64 @@ export async function runPhases(deps) {
 		const built = serial ? buildPhaseArgs(nodeVersion, phase.files) : { args: ["--test", ...phase.files], warning: null };
 		if (built.warning) log(built.warning);
 		log(`== ${phase.name} phase (${phase.files.length} files${serial ? ", serial" : ""}) :: node ${built.args.join(" ")} ==`);
-		const result = await spawnPhase(built.args);
-		for (const line of outputLines(result.stdout)) log(line);
-		for (const line of outputLines(result.stderr)) log(line);
+		let streamedStdout = false;
+		let streamedStderr = false;
+		const stdoutLines = createLineEmitter(log);
+		const stderrLines = createLineEmitter(logErr);
+		const result = await spawnPhase(built.args, {
+			onStdout: (chunk) => {
+				streamedStdout = true;
+				if (writeStdout) writeStdout(chunk);
+				else stdoutLines.push(chunk);
+			},
+			onStderr: (chunk) => {
+				streamedStderr = true;
+				if (writeStderr) writeStderr(chunk);
+				else stderrLines.push(chunk);
+			},
+		});
+		if (streamedStdout) {
+			if (!writeStdout) stdoutLines.flush();
+		} else {
+			for (const line of outputLines(result.stdout)) log(line);
+		}
+		if (streamedStderr) {
+			if (!writeStderr) stderrLines.flush();
+		} else {
+			for (const line of outputLines(result.stderr)) logErr(line);
+		}
 		results.push({ code: result.code });
 		passTotal += countPass(result.stdout);
+		if (result.signal) {
+			signal = result.signal;
+			break;
+		}
 	}
-	return { exitCode: aggregatePhaseResults(results), passTotal };
+	return { exitCode: signal ? null : aggregatePhaseResults(results), signal, passTotal };
+}
+
+/**
+ * Stateful line splitter used when streaming chunks into a line-oriented log
+ * sink (`log` / `logErr`). Keeps incomplete trailing fragments until a newline
+ * arrives or `flush()` is called at phase end.
+ * @param {(line: string) => void} emit
+ */
+function createLineEmitter(emit) {
+	let pending = "";
+	return {
+		push(chunk) {
+			pending += String(chunk ?? "");
+			const parts = pending.split("\n");
+			pending = parts.pop() ?? "";
+			for (const line of parts) emit(line);
+		},
+		flush() {
+			if (pending !== "") {
+				emit(pending);
+				pending = "";
+			}
+		},
+	};
 }
 
 /**
@@ -383,25 +440,42 @@ function listNodeProcesses() {
 }
 
 /**
- * Run one phase through `node --test` and capture its output. Nothing is
- * written here: `runPhases` forwards the captured text through its injected
- * log, which is what keeps that forwarding testable.
+ * Run one phase through `node --test`, decoding stdout/stderr with stateful
+ * UTF-8 (`setEncoding("utf8")`), forwarding chunks live through `io` hooks as
+ * they arrive, and preserving any termination signal (issue #372).
  * @param {string} repoRoot
  * @param {string[]} args full argument vector after the node executable
- * @returns {Promise<{code: number|null, stdout: string, stderr: string}>}
+ * @param {{ onStdout?: (chunk: string) => void, onStderr?: (chunk: string) => void }} [io]
+ * @returns {Promise<{code: number|null, signal: string|null, stdout: string, stderr: string}>}
  */
-function spawnPhase(repoRoot, args) {
+export function spawnPhase(repoRoot, args, io = {}) {
 	return new Promise((settle) => {
 		const child = spawn(process.execPath, args, { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 		let stdout = "";
 		let stderr = "";
-		child.stdout.on("data", (chunk) => { stdout += chunk; });
-		child.stderr.on("data", (chunk) => { stderr += chunk; });
-		child.on("error", (error) => {
-			console.error(`run-tests: failed to spawn a phase: ${describeError(error)}`);
-			settle({ code: 1, stdout, stderr });
+		let settled = false;
+		const finish = (result) => {
+			if (settled) return;
+			settled = true;
+			settle(result);
+		};
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+			io.onStdout?.(chunk);
 		});
-		child.on("close", (code, signal) => settle({ code: signal ? null : (code ?? 1), stdout, stderr }));
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+			io.onStderr?.(chunk);
+		});
+		child.on("error", (error) => {
+			const line = `run-tests: failed to spawn a phase: ${describeError(error)}\n`;
+			stderr += line;
+			io.onStderr?.(line);
+			finish({ code: 1, signal: null, stdout, stderr });
+		});
+		child.on("close", (code, signal) => finish({ code: signal ? null : (code ?? 1), signal: signal ?? null, stdout, stderr }));
 	});
 }
 
@@ -445,7 +519,7 @@ export async function main() {
 	if (selection === "all" || selection === "process") phases.push({ name: "process", files: processFiles });
 	// Written by the orchestrator inside spawnTest, read after runSuite returns:
 	// runSuite grades {exitCode, signal}, so the pass total travels through here.
-	let phaseRun = { exitCode: 0, passTotal: 0 };
+	let phaseRun = { exitCode: 0, signal: null, passTotal: 0 };
 	const result = await runSuite({
 		repoRoot,
 		tmpRoot: tmpdir(),
@@ -454,10 +528,13 @@ export async function main() {
 			phaseRun = await runPhases({
 				nodeVersion: process.versions.node,
 				phases,
-				spawnPhase: (args) => spawnPhase(repoRoot, args),
+				spawnPhase: (args, io) => spawnPhase(repoRoot, args, io),
 				log: (line) => console.log(line),
+				logErr: (line) => console.error(line),
+				writeStdout: (chunk) => process.stdout.write(chunk),
+				writeStderr: (chunk) => process.stderr.write(chunk),
 			});
-			return { exitCode: phaseRun.exitCode, signal: null };
+			return { exitCode: phaseRun.exitCode, signal: phaseRun.signal };
 		},
 		listProcesses: () => listNodeProcesses(),
 		kill: (pid, signal) => {

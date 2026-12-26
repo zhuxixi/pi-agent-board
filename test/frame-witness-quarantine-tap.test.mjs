@@ -30,7 +30,7 @@ function runTargetFile() {
 	});
 }
 
-test("A7: TAP runs owned and skips only legacy with the issue reason", { timeout: 240_000 }, async () => { // budget: the pattern narrows the spawn to the 2 marker-failure cases, but a misordered pattern silently runs the whole 29-case file (45.08s local); 4 min keeps that failure observable instead of a timeout
+test("A7: TAP runs both owned and legacy un-skipped after D7 restoration (issue #372)", { timeout: 240_000 }, async () => { // budget: the pattern narrows the spawn to the 2 marker-failure cases, but a misordered pattern silently runs the whole 29-case file (45.08s local); 4 min keeps that failure observable instead of a timeout
 	const result = await runTargetFile();
 	assert.equal(result.signal, null, result.stderr);
 	assert.equal(result.code, 0, `target file failed\n${result.stdout}\n${result.stderr}`);
@@ -47,7 +47,6 @@ test("A7: TAP runs owned and skips only legacy with the issue reason", { timeout
 	assert.match(owned, /^ok \d+ - /);
 	assert.doesNotMatch(owned, /# SKIP/i);
 	assert.ok(legacy, `legacy TAP row missing\n${result.stdout}`);
-	// Node's TAP reporter escapes "#" as "\#" inside the skip directive (verified on
-	// Node 20 and 24), so the trailing "\\?" accepts both escaped and bare forms.
-	assert.match(legacy, /^ok \d+ - .*# SKIP issue \\?#95/);
+	assert.match(legacy, /^ok \d+ - /);
+	assert.doesNotMatch(legacy, /# SKIP/i);
 });

@@ -1313,10 +1313,19 @@ test("23b2c3a legacy summary: replacement and child-exit write the actual epoch/
 });
 
 for (const legacy of [false, true]) {
-	test(`internal marker failure revokes capability via onUnavailable (${legacy ? "legacy main" : "owned main"})`, { skip: legacy ? "issue #95: temporary quarantine for CI wall-clock contention; restore after process-phase serialization" : undefined }, async (t) => {
+	test(`internal marker failure revokes capability via onUnavailable (${legacy ? "legacy main" : "owned main"})`, async (t) => {
 		const childScript = resolve("test-support/attach-frame-failure-child.mjs");
-		const { root, viewId, socketPath, subscriberMessages } = await startHost(t, { legacy, script: childScript, scriptIsFile: true });
+		const { root, viewId, subscriberMessages, tokenFile } = await startHost(t, { legacy, script: childScript, scriptIsFile: true });
 		const capture = () => formatPostmortem(capturePostmortem(root, viewId, null));
+		// Wait until the reporter has negotiated enabled:true AND our subscriber
+		// socket has received at least one frame from the runner, then release the
+		// child's fault injection so the enabled:false broadcast cannot land before
+		// the subscriber is registered (issue #372).
+		await waitFor(
+			() => readHost(root, viewId)?.frameWitness?.enabled === true && subscriberMessages.length > 0,
+			15000, capture
+		);
+		writeFileSync(tokenFile, "GO", "utf8");
 		// The child fixture creates a real reporter, negotiates, and injects a marker failure.
 		// onUnavailable → socket.destroy → runner cleanup → enabled:false broadcast.
 		const disabled = await waitFor(
