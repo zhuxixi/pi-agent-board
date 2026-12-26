@@ -15,7 +15,11 @@ import { fileURLToPath } from "node:url";
 import { openSocket } from "../test-support/runner-socket.mjs";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const TARGET = "test/attach-frame-witness.integration.test.mjs";
+const TARGETS = [
+	{ path: "test/attach-frame-witness.integration.test.mjs", minFactoryCalls: 30 },
+	{ path: "test/attach-frame-witness.real.test.mjs", minFactoryCalls: 2 },
+	{ path: "test/attach-frame-witness.epoch.real.test.mjs", minFactoryCalls: 2 },
+];
 
 test("A1: a factory-opened socket survives a peer reset instead of crashing the process", async () => {
 	const server = createServer((conn) => {
@@ -45,13 +49,15 @@ test("A1: a factory-opened socket survives a peer reset instead of crashing the 
 	}
 });
 
-test("A2: the frame-witness harness opens sockets only through the factory", () => {
-	const source = readFileSync(join(PACKAGE_ROOT, TARGET), "utf8");
-	// Strip the import line first: importing createConnection is not itself the
-	// bug; bare call sites that skip the error handler are.
-	const stripped = source.split("\n").filter((line) => !/^import .*createConnection/.test(line)).join("\n");
-	const bare = (stripped.match(/\bcreateConnection\(/g) ?? []).length;
-	assert.equal(bare, 0, "no direct createConnection( call sites may remain in the harness");
-	const viaFactory = (source.match(/\bopenSocket\(/g) ?? []).length;
-	assert.ok(viaFactory >= 30, `expected at least 30 openSocket( call sites, found ${viaFactory}`);
+test("A2: the frame-witness harnesses open sockets only through the factory", () => {
+	for (const target of TARGETS) {
+		const source = readFileSync(join(PACKAGE_ROOT, target.path), "utf8");
+		// Strip the import line first: importing createConnection is not itself the
+		// bug; bare call sites that skip the error handler are.
+		const stripped = source.split("\n").filter((line) => !/^import .*createConnection/.test(line)).join("\n");
+		const bare = (stripped.match(/\bcreateConnection\(/g) ?? []).length;
+		assert.equal(bare, 0, `no direct createConnection( call sites may remain in ${target.path}`);
+		const viaFactory = (source.match(/\bopenSocket\(/g) ?? []).length;
+		assert.ok(viaFactory >= target.minFactoryCalls, `expected at least ${target.minFactoryCalls} openSocket( call sites in ${target.path}, found ${viaFactory}`);
+	}
 });

@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { once } from "node:events";
@@ -14,6 +13,7 @@ import test from "node:test";
 import { atomicWriteJson } from "../src/core/atomic.mjs";
 import * as P from "../src/core/paths.mjs";
 import { claimHost, createView, readHost } from "../src/core/store.mjs";
+import { openSocket } from "../test-support/runner-socket.mjs";
 
 const enabled = process.env.PI23B2C3A_REAL_PI === "1";
 const reason = "set PI23B2C3A_REAL_PI=1 to run the real second-session_start epoch test";
@@ -145,7 +145,7 @@ if (enabled) test(`23b2c3a real /new: second session_start epoch fencing [${reas
 		evidence.epoch1 = { instanceId: epoch1.instanceId, sessionEpoch: epoch1.sessionEpoch, tokenFingerprint: epoch1.tokenFingerprint, lastProof: epoch1.lastProof };
 		snapshot("epoch1");
 
-		const subscriber = createConnection(socketPath);
+		const subscriber = openSocket(socketPath);
 		await once(subscriber, "connect");
 		const subscriberMessages = listen(subscriber);
 		subscriber.on("data", (chunk) => {
@@ -154,7 +154,7 @@ if (enabled) test(`23b2c3a real /new: second session_start epoch fencing [${reas
 		});
 		send(subscriber, { type: "subscribe_terminal", viewProof: 1 });
 
-		const client = createConnection(socketPath);
+		const client = openSocket(socketPath);
 		await once(client, "connect");
 		const clientMessages = listen(client);
 		send(client, { type: "hello", clientId: "epoch-ui" });
