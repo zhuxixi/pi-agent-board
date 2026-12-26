@@ -321,6 +321,26 @@ function parseTxMessages(txLog: EntryState["txLog"]): Array<{ at: number; type: 
 	return out;
 }
 
+function summarizeSocketMessages(log: Array<{ at: number; data: string }>): { chunks: number; messages: number; byType: Record<string, number> } {
+	const byType: Record<string, number> = {};
+	let messages = 0;
+	// Join raw chunks before splitting lines so a JSON line split across two
+	// socket reads still counts as one protocol message (issue #325).
+	const combined = log.map((entry) => entry.data).join("");
+	for (const line of combined.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			const msg = JSON.parse(line);
+			const type = typeof msg?.type === "string" ? msg.type : "?";
+			byType[type] = (byType[type] ?? 0) + 1;
+			messages += 1;
+		} catch {
+			/* ignore non-JSON or torn trailing lines */
+		}
+	}
+	return { chunks: log.length, messages, byType };
+}
+
 /** Log-and-delegate wrapper around the component's REAL inner xterm parser
  *  `term.write`. It records the local parse-completion write-callback ONLY for
  *  the EXACT snapshot frame bytes (matched by full string identity against the
@@ -1326,6 +1346,18 @@ async function runEntryTrial22(options: { artifactDir: string; mode: EntryMode }
 		firstContent,
 		detach: { driven: entry.attachDone, result: entry.attachResult, input: DETACH_INPUT },
 		frames: { childFrameWrites: frameWrites.length, completeOuterCommits: completeCommits.length, markerCommits: markerCommits.length },
+		evidenceCounts: {
+			observer: {
+				observations: observations.length,
+				completeCommits: completeCommits.length,
+				markerCommits: markerCommits.length,
+				halfOrStaleCommits: halfOrStaleCommits.length,
+			},
+			transport: {
+				rx: summarizeSocketMessages(entry.rxLog),
+				tx: summarizeSocketMessages(entry.txLog),
+			},
+		},
 		declared,
 		cleanup,
 		artifactErrors,

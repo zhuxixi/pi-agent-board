@@ -6,6 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { underCoverageInstrumentation } from "../test-support/instrumentation-gate.mjs";
+
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TARGET = "test/attach-entry-22.test.mjs";
 const CASE_B = "step 22/24 B: 25 ms continuous real-entry modern publish";
@@ -38,15 +40,18 @@ function resultRows(stdout) {
 		.filter((line) => /^(?:not )?ok \d+ - /.test(line));
 }
 
-test("A4: B/Q run clean and skip only under instrumentation", { timeout: 120_000 }, async () => { // budget: the pattern narrows both spawns to B/Q; 2 min also absorbs a misordered pattern's full 4-case file
-	// Node re-injects NODE_V8_COVERAGE into spawned children while coverage is
-	// active in THIS process — even when the explicit env omits it — so deleting it
-	// here is the only way the clean child is actually plain (design D3: the guard
-	// constructs its own clean env; c8 exports the variable to the whole child tree).
-	delete process.env.NODE_V8_COVERAGE;
-	const { NODE_TEST_CONTEXT, ...base } = process.env;
+function cleanBaseEnv() {
+	const { NODE_TEST_CONTEXT, NODE_V8_COVERAGE, ...base } = process.env;
+	return base;
+}
 
-	const clean = await runTarget(base);
+test("A4: B/Q run un-skipped in a clean environment", {
+	timeout: 120_000,
+	skip: underCoverageInstrumentation()
+		? "issue #325: clean real-time 200 ms budget proof runs in plain suites, not under c8 coverage"
+		: undefined,
+}, async () => { // budget: the pattern narrows the spawn to B/Q; 2 min also absorbs a misordered pattern's full 4-case file
+	const clean = await runTarget(cleanBaseEnv());
 	assert.equal(clean.signal, null, clean.stderr);
 	assert.equal(clean.code, 0, `clean run failed\n${clean.stdout}\n${clean.stderr}`);
 	for (const name of [CASE_B, CASE_Q]) {
@@ -58,10 +63,12 @@ test("A4: B/Q run clean and skip only under instrumentation", { timeout: 120_000
 	// Exactly the B and Q rows are expected: the two non-budget cases of the file
 	// do not match the pattern, so 4 rows would mean the pattern was ignored.
 	assert.equal(resultRows(clean.stdout).length, 2, `pattern did not narrow the run\n${clean.stdout}`);
+});
 
+test("A4: B/Q skip under coverage instrumentation", { timeout: 60_000 }, async () => { // budget: both cases skip immediately under NODE_V8_COVERAGE; 1 min absorbs Node startup under c8
 	const covDir = mkdtempSync(join(tmpdir(), "issue305-cov-"));
 	try {
-		const instrumented = await runTarget({ ...base, NODE_V8_COVERAGE: covDir });
+		const instrumented = await runTarget({ ...cleanBaseEnv(), NODE_V8_COVERAGE: covDir });
 		assert.equal(instrumented.signal, null, instrumented.stderr);
 		assert.equal(instrumented.code, 0, `instrumented run failed\n${instrumented.stdout}\n${instrumented.stderr}`);
 		for (const name of [CASE_B, CASE_Q]) {
@@ -70,6 +77,7 @@ test("A4: B/Q run clean and skip only under instrumentation", { timeout: 120_000
 			// Node's TAP escapes "#" as "\#" in skip directives; "\\?" = optional literal backslash.
 			assert.match(row, /^ok \d+ - .*# SKIP issue \\?#305/);
 		}
+		assert.equal(resultRows(instrumented.stdout).length, 2, `pattern did not narrow the run\n${instrumented.stdout}`);
 	} finally {
 		rmSync(covDir, { recursive: true, force: true });
 	}
