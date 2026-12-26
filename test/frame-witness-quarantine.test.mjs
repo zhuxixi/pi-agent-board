@@ -41,17 +41,16 @@ test("A2: the shared wait keeps its 15000 ms default and 25 ms interval", () => 
 	assert.match(source, /waitForWithPostmortem\(predicate, \{ timeoutMs, intervalMs: 25, capture \}\)/);
 });
 
-test("A3: both marker-failure waits carry the named postmortem capture", () => {
+test("A3: all marker-failure waits carry the named postmortem capture", () => {
 	const calls = waitForCalls(targetCase());
-	assert.equal(calls.length, 2);
+	assert.equal(calls.length, 3);
 	for (const args of calls) assert.match(args, /,\s*capture\s*$/);
 });
 
-test("A4: only the legacy branch carries the temporary issue #95 skip", () => {
+test("A4: both owned and legacy branches run un-skipped behind the readiness gate (issue #372)", () => {
 	const body = targetCase();
-	assert.match(body, /skip:\s*legacy\s*\?\s*"issue #95[^"]*"\s*:\s*undefined/);
-	assert.match(body, /temporary quarantine/);
-	assert.match(body, /restore after process-phase serialization/);
+	assert.doesNotMatch(body, /\bskip\s*:/, "the temporary #300 legacy quarantine must stay removed");
+	assert.match(body, /writeFileSync\(tokenFile,\s*"GO"/, "fault injection must be released only after subscriber readiness");
 });
 
 test("A5: both capability-loss assertions remain in the parameterized case", () => {

@@ -2,6 +2,7 @@
 // This script runs as a managed child under the actual runner/pty-runner.mjs.
 // It creates a FakeTerminal, negotiates with the runner, and injects a marker write failure.
 // The failure triggers onUnavailable → socket.destroy → runner cleanup.
+import { readFileSync } from "node:fs";
 import { createHostedFrameWitness } from "../src/core/hosted-frame-witness.mjs";
 
 const OPEN = "\x1b[?2026h";
@@ -61,6 +62,54 @@ socket.on("connect", () => {
 	reporter.announce();
 });
 
+// Optional synchronization gate passed as argv[2] (tokenFile from startHost).
+// When present, complete frame_witness_enable negotiation and wait for "GO" so
+// the test's subscriber socket is connected before onUnavailable tears down the
+// reporter and triggers the runner's enabled:false status broadcast (issue #372).
+const triggerFile = process.argv[2] ?? null;
+let injected = false;
+let gateTimer = null;
+
+function injectMarkerFailure() {
+	if (injected) return;
+	injected = true;
+	if (gateTimer) {
+		clearInterval(gateTimer);
+		gateTimer = null;
+	}
+	// Trigger a render pass to open a candidate
+	void terminal.columns;
+	void terminal.rows;
+	const widget = widgets.get("agent-board-frame-witness");
+	widget.render(80);
+	// Now write a frame — this will fail on marker write
+	terminal.write(FULL);
+}
+
+function tryInjectWhenReady() {
+	if (!triggerFile) {
+		injectMarkerFailure();
+		return;
+	}
+	try {
+		if (readFileSync(triggerFile, "utf8").trim() === "GO") {
+			injectMarkerFailure();
+			return;
+		}
+	} catch {
+		/* gate file not written yet */
+	}
+	if (!gateTimer) {
+		gateTimer = setInterval(() => {
+			try {
+				if (readFileSync(triggerFile, "utf8").trim() === "GO") injectMarkerFailure();
+			} catch {
+				/* gate file not written yet */
+			}
+		}, 20);
+	}
+}
+
 socket.on("data", (chunk) => {
 	const text = chunk.toString("utf8");
 	for (const line of text.split("\n").filter(Boolean)) {
@@ -70,13 +119,7 @@ socket.on("data", (chunk) => {
 				const negotiation = reporter.handleMessage(message);
 				if (negotiation.status === "enabled") {
 					reporter.install();
-					// Trigger a render pass to open a candidate
-					void terminal.columns;
-					void terminal.rows;
-					const widget = widgets.get("agent-board-frame-witness");
-					widget.render(80);
-					// Now write a frame — this will fail on marker write
-					terminal.write(FULL);
+					tryInjectWhenReady();
 				}
 			} else if (message.type === "frame_witness_intent") {
 				reporter.applyIntent(message);
@@ -93,9 +136,22 @@ socket.on("error", (err) => {
 });
 
 socket.on("close", () => {
-	// Runner should have cleaned up by now
+	if (gateTimer) {
+		clearInterval(gateTimer);
+		gateTimer = null;
+	}
+	// Do NOT exit here: in production the hosted Pi child keeps running after
+	// onUnavailable closes the reporter socket. Calling process.exit(0) on local
+	// socket close races child_exit against the runner's reporter-close handler,
+	// letting finishHost("child_exit") finalize host.json with enabled:true and
+	// skip the enabled:false status broadcast (issue #372). The test's t.after()
+	// stops the runner and terminates this child once assertions complete.
+});
+
+process.on("SIGTERM", () => {
+	if (gateTimer) clearInterval(gateTimer);
 	process.exit(0);
 });
 
-// Keep alive until socket closes
+// Keep alive until runner shutdown terminates the child
 setInterval(() => {}, 1000);
