@@ -120,6 +120,11 @@ try {
 		else await sleep(40);
 	}
 	if (!result.sawContent) throw new Error("streaming session content never rendered");
+	// Wait until the stream fills the 22-row viewport and begins scrolling into
+	// scrollback (baseY > 0) so the press->release window actually drifts the
+	// viewport base (fast local-sync attach can settle before 22 lines arrive).
+	const scrolled = await waitFor(() => component.term.buffer.active.baseY > 0, 5000);
+	if (!scrolled) throw new Error("streaming session never scrolled past the initial viewport");
 
 	component.clearPendingClick();
 	component.selection = null;

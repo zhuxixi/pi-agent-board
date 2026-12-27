@@ -772,7 +772,7 @@ async function runReconnect(artifactDir: string): Promise<Record<string, unknown
 		runner.stdout?.resume();
 		await waitFor(() => { const host = readHost(root, viewId); return !!host && host.state === "alive" && !!host.childPid; }, 10_000, "reconnect host alive");
 		if (measurementPath === "modern-reporter-viewproof") frameReporter = await connectModernFrameReporter(socketPath, frameTokenPath);
-		side = await mountRestartSide(socketPath, dims);
+		side = await mountRestartSide(socketPath, dims, { useFrameWitness: measurementPath === "modern-reporter-viewproof" });
 		await waitFor(() => side!.observer.observations.some((o) => o.kind === "frame" && rowsEqual(projectedRows(o, dims), seedLiteral)), 10_000, "gen-1 F0 commit");
 		f0Committed = true;
 		// Real same-generation nonempty resnapshot: instrument replacement only,
@@ -1032,7 +1032,7 @@ interface RestartSide {
 async function mountRestartSide(
 	socketPath: string,
 	dims: AttachSurfaceDims,
-	extra?: { trackRequestRender?: boolean; trackHookLifecycle?: boolean },
+	extra?: { trackRequestRender?: boolean; trackHookLifecycle?: boolean; useFrameWitness?: boolean },
 ): Promise<RestartSide> {
 	const { PtyAttachComponent } = await import("../src/ui/pty-attach.ts");
 	const observer = new AttachPresentationObserver({ cols: dims.cols, rows: dims.screenRows, now });
@@ -1086,6 +1086,7 @@ async function mountRestartSide(
 		{
 			socketPath,
 			title: "s20b",
+			...(extra?.useFrameWitness === true ? { useFrameWitness: true } : {}),
 			onDiagnostic: (event: unknown) => side.diagnostics.push(event),
 		} as never,
 	);
@@ -1217,7 +1218,7 @@ async function runRestart(artifactDir: string): Promise<Record<string, unknown>>
 			return !!host && host.state === "alive" && !!host.childPid;
 		}, 10_000, "gen-1 host alive");
 		if (measurementPath === "modern-reporter-viewproof") frameReporter = await connectModernFrameReporter(socketPath, frameTokenPath1);
-		side = await mountRestartSide(socketPath, dims);
+		side = await mountRestartSide(socketPath, dims, { useFrameWitness: measurementPath === "modern-reporter-viewproof" });
 		{
 			const comp = side.component as unknown as { handleAttachEvent: (event: string, payload: unknown) => void };
 			const originalHandle = comp.handleAttachEvent.bind(side.component);

@@ -305,6 +305,7 @@ try {
 			socketPath,
 			screenLogPath: join(root, "screen.log"),
 			title: `fallback ${mode}`,
+			...(mode === "delayed-snapshot-witness-idle" ? { useFrameWitness: true } : {}),
 			...(virtualClock ? { clock: { now: virtualClock.now, schedule: virtualClock.schedule, clear: virtualClock.clear } } : {}),
 			onDiagnostic: (event: any) => diagnostics.push(event),
 		} as never,

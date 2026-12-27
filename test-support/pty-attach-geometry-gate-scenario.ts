@@ -60,6 +60,7 @@ function createHarness(clockStart: number, terminal: { cols: number; rows: numbe
 	}, {
 		socketPath: "/no/such/geometry-gate-socket",
 		title: "geometry-gate",
+		useFrameWitness: true,
 		clock: { now: clock.now, schedule: clock.schedule, clear: clock.clear },
 		onDiagnostic: (event: unknown) => {
 			diagnostics.push(event as Record<string, unknown>);

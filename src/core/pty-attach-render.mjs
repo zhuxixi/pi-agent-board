@@ -522,3 +522,81 @@ function degradedViewDecision(state, wait) {
 	if (state.committedContentKind !== "complete") return wait(`content-kind-${state.committedContentKind ?? "unknown"}`);
 	return { action: "publish-degraded", reason: "committed-degraded" };
 }
+
+/** Issue #376: monotonic hard cap on the default local-sync protocol attach path. */
+export const ATTACH_LOCAL_HARD_TIMEOUT_MS = 600;
+/** Issue #376: short quiet settle for non-?2026 output after cross-size resize or empty baseline. */
+export const ATTACH_LOCAL_NON_SYNC_SETTLE_MS = 120;
+
+/**
+ * Issue #376: hosted frame-witness monkey-patching and fail-closed proof
+ * readiness are disabled on the default production path. Only an explicit
+ * `AGENT_BOARD_ENABLE_FRAME_WITNESS=1` opt-in enables them until issue #377
+ * removes the legacy subsystem. Pure by contract.
+ * @param {Record<string, string | undefined> | null | undefined} [env]
+ * @returns {boolean}
+ */
+export function isFrameWitnessEnabled(env = process.env) {
+	return env?.AGENT_BOARD_ENABLE_FRAME_WITNESS === "1";
+}
+
+/**
+ * Issue #376: pure client-side readiness decision for the default production
+ * protocol attach path (no hosted frame-witness monkey-patching, no S/F/A
+ * proof gates).
+ *
+ * Hard invariant: once `hardTimeoutElapsed === true` and the local parser has
+ * parsed authoritative or live content (`hasContent === true` &&
+ * `localParseComplete === true`), this always returns `publish`
+ * (`local-hard-timeout`), overriding `openSyncBlock`, `resizePending`, and
+ * missing `?2026l` closes.
+ *
+ * Pure by contract — consumes only immutable facts (no clock, timer, or I/O).
+ * @param {{
+ *   closed?: boolean,
+ *   mode?: "undecided" | "protocol" | "legacy" | string,
+ *   baselineState?: "unverified" | "hydrating" | "valid-empty" | "valid-content" | string,
+ *   localParseComplete?: boolean,
+ *   openSyncBlock?: boolean,
+ *   hasContent?: boolean,
+ *   resizePending?: boolean,
+ *   liveSyncClosed?: boolean,
+ *   liveNonSyncSettled?: boolean,
+ *   externalOutputActive?: boolean,
+ *   hardTimeoutElapsed?: boolean,
+ * } | null | undefined} state
+ * @returns {{ action: "closed" | "legacy" | "wait" | "publish", reason: string }}
+ */
+export function decideLocalSyncAttachReadiness(state) {
+	if (state === null || typeof state !== "object" || Array.isArray(state)) {
+		return { action: "wait", reason: "state-missing" };
+	}
+	if (state.closed === true) return { action: "closed", reason: "closed" };
+	if (state.mode === "legacy") return { action: "legacy", reason: "legacy-mode" };
+	if (state.mode !== "protocol") return { action: "wait", reason: `mode-${state.mode ?? "unknown"}` };
+	if (state.baselineState !== "valid-content" && state.baselineState !== "valid-empty") {
+		if (state.baselineState === "hydrating") return { action: "wait", reason: "local-hydrating" };
+		return { action: "wait", reason: "local-awaiting-baseline" };
+	}
+	if (state.localParseComplete !== true) return { action: "wait", reason: "local-parse-incomplete" };
+	if (state.hasContent !== true) return { action: "wait", reason: "local-awaiting-first-frame" };
+	if (state.hardTimeoutElapsed === true) return { action: "publish", reason: "local-hard-timeout" };
+	if (state.openSyncBlock === true) return { action: "wait", reason: "local-sync-open" };
+	if (state.baselineState === "valid-content" && state.resizePending !== true) {
+		return {
+			action: "publish",
+			reason: state.externalOutputActive === true ? "external-output" : "local-snapshot-ready",
+		};
+	}
+	if (state.liveSyncClosed === true) return { action: "publish", reason: "local-sync-ready" };
+	if (state.liveNonSyncSettled === true) {
+		return {
+			action: "publish",
+			reason: state.externalOutputActive === true ? "external-output" : "local-quiet-settle",
+		};
+	}
+	return {
+		action: "wait",
+		reason: state.resizePending === true ? "local-awaiting-resize-frame" : "local-awaiting-first-frame",
+	};
+}

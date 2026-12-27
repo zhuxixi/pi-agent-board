@@ -629,7 +629,7 @@ async function openTrial(options: TrialOptions): Promise<{ trial: Trial; dims: A
 		((result: unknown) => {
 			done.push(result);
 		}) as never,
-		{ socketPath, title: "s21b", onDiagnostic: () => {} } as never,
+		{ socketPath, title: "s21b", useFrameWitness: true, onDiagnostic: () => {} } as never,
 	);
 	let currentTerm: { write: (data: string, cb?: () => void) => void } | null = null;
 	let originalTermWrite: ((data: string, cb?: () => void) => void) | null = null;

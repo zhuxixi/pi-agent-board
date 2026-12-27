@@ -31,7 +31,7 @@ function harness() {
 		terminal: { rows: 24, cols: 80, columns: 80, write: (data: string) => terminalWrites.push(data) },
 		requestRender: () => {},
 	};
-	const component = new PtyAttachComponent(tui as never, theme, keybindings, () => {}, { socketPath: "/no/such/socket", title: "external-editor-test" });
+	const component = new PtyAttachComponent(tui as never, theme, keybindings, () => {}, { socketPath: "/no/such/socket", title: "external-editor-test", useFrameWitness: true });
 	return { component, tui, terminalWrites };
 }
 

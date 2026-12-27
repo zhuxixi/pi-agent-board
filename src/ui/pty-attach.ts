@@ -12,7 +12,7 @@ import { resolveAttachDetachChord } from "../core/attach-detach.mjs";
 import { createAttachScreenOwnerState, installAttachScreenOwnerObservers } from "../core/attach-screen-owner.mjs";
 import { createPtyKittyImages } from "../core/pty-kitty-images.mjs";
 import { findHttpUrlAtCells, findWordRangeAtCells } from "../core/pty-links.mjs";
-import { canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, reconcileResizeAppliedAck, reconcileWitnessGeometryRevision, resizeIntentEvidenceFromRecords, shouldCommitCommittedView, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
+import { ATTACH_LOCAL_HARD_TIMEOUT_MS, ATTACH_LOCAL_NON_SYNC_SETTLE_MS, canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, decideLocalSyncAttachReadiness, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isFrameWitnessEnabled, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, reconcileResizeAppliedAck, reconcileWitnessGeometryRevision, resizeIntentEvidenceFromRecords, shouldCommitCommittedView, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
 import { evaluateAttachReconnect, shouldEscapeAttach } from "../core/pty-attach-reconnect.mjs";
 import { installImeCursorCoalesce } from "../core/ime-cursor-coalesce.mjs";
 import { createJiggleRetryController } from "../core/pty-attach-jiggle-controller.mjs";
@@ -50,8 +50,19 @@ export interface AttachSettleDiagnosticPatch {
 	details: { probeApi?: string; outcome: string; report?: string; late?: boolean };
 }
 
-/** Issue #284 §3.4 / #334: which path settled this attach (recorded as readyReason). */
-export type AttachReadyReason = "complete" | "committed-degraded" | "external-output" | "legacy-settle" | "legacy-cap";
+/** Issue #284 §3.4 / #334 / #376: which path settled this attach (recorded as readyReason). */
+export type AttachReadyReason =
+	| "complete"
+	| "committed-degraded"
+	| "external-output"
+	| "legacy-settle"
+	| "legacy-cap"
+	| "local-snapshot-ready"
+	| "local-sync-ready"
+	| "local-quiet-settle"
+	| "local-hard-timeout";
+
+export { ATTACH_LOCAL_HARD_TIMEOUT_MS, ATTACH_LOCAL_NON_SYNC_SETTLE_MS };
 
 /** Issue #284 §3.4/D5: recovery facts recorded at attach settle (and, from
  *  issue #288 D2, at each attach WAIT phase expiry). Numbers and finite
@@ -133,6 +144,9 @@ export interface PtyAttachOptions {
 	 *  250ms settle / 2500ms cap / 250ms recovery budget boundaries are asserted
 	 *  deterministically instead of on wall clock. */
 	clock?: AttachClock;
+	/** Issue #376: opt in to the retired frame-witness readiness path (default:
+	 *  false in production, or true when AGENT_BOARD_ENABLE_FRAME_WITNESS=1). */
+	useFrameWitness?: boolean;
 }
 
 /** Issue #284 attach-lifecycle clock seam: `now` plus a scheduler pair. The
@@ -550,6 +564,16 @@ export class PtyAttachComponent implements Component {
 	private readonly viewProofTrailing = createSafeTrailingClassifier();
 	private recentProtocolOutput: Array<{ seq: number; data: string }> = [];
 	private proofResyncRequested = false;
+	/** Issue #376: whether this attach opts into the retired frame-witness path. */
+	private readonly useFrameWitness: boolean;
+	/** Issue #376: default local-sync protocol readiness state (when !useFrameWitness). */
+	private localResizePending = false;
+	private localLiveOutputParsed = false;
+	private localLiveSyncClosed = false;
+	private localLiveNonSyncSettled = false;
+	private localHardTimeoutElapsed = false;
+	private localHardTimeoutTimer: unknown = null;
+	private localNonSyncSettleTimer: unknown = null;
 	/** Runner-reported reporter capability. Without it the attach keeps the
 	 *  accepted legacy deadline path (old/no-reporter hosts are not stranded). */
 	private frameWitnessAvailable = false;
@@ -701,6 +725,7 @@ export class PtyAttachComponent implements Component {
 		// timestamps (nowFn) follow the injected clock too, so legacy deadline
 		// math never mixes virtual and wall time.
 		this.clock = opts.clock ?? hostAttachClock;
+		this.useFrameWitness = opts.useFrameWitness ?? isFrameWitnessEnabled(process.env);
 		this.attachStartedAt = this.clock.now();
 		if (opts.clock) this.nowFn = opts.clock.now;
 		this.selectionSettler = createFullscreenSelectionSettler({
@@ -1115,6 +1140,17 @@ export class PtyAttachComponent implements Component {
 			// pre-negotiation warm-start replay or raw-buffer output must not flip
 			// protocol ownership or destroy selection/scroll state.
 		}
+		if (this.localSyncProtocolMode() && this.localHydrationState !== "hydrating") {
+			if (syncOpenMarker) {
+				this.clearLocalNonSyncSettleTimer();
+				this.localLiveNonSyncSettled = false;
+			}
+			if (syncCloseMarker) {
+				this.localLiveSyncClosed = true;
+				this.clearLocalNonSyncSettleTimer();
+				this.localLiveNonSyncSettled = false;
+			}
+		}
 		if (syncCloseMarker) this.commitCommittedView(term, epoch, "sync-close");
 	}
 
@@ -1200,6 +1236,10 @@ export class PtyAttachComponent implements Component {
 		this.selection = null;
 		this.selectionDragging = false;
 		this.localHydrationState = "idle";
+		this.localLiveOutputParsed = false;
+		this.localLiveSyncClosed = false;
+		this.localLiveNonSyncSettled = false;
+		this.clearLocalNonSyncSettleTimer();
 		for (const observer of previousObservers) {
 			try { observer.dispose(); } catch { /* best effort */ }
 		}
@@ -1282,6 +1322,8 @@ export class PtyAttachComponent implements Component {
 			}
 			this.commitGateDeadlineElapsed = false;
 			this.committedView = null;
+			this.clearLocalNonSyncSettleTimer();
+			this.localLiveNonSyncSettled = false;
 			// Issue #284 view layer (I6): a connection-generation change also
 			// invalidates the old proof facts — only the new connection's
 			// snapshot/records may re-establish them. The latch survives: it is
@@ -1420,6 +1462,11 @@ export class PtyAttachComponent implements Component {
 	 */
 	private startAttachSettle(): void {
 		if (!this.attaching) return;
+		if (this.localSyncProtocolMode()) {
+			this.armLocalHardTimeout();
+			return;
+		}
+		if (!this.useFrameWitness && this.attachMode === "undecided") return;
 		this.armAttachRecoveryBudget();
 		this.attachWaitToken += 1;
 		const waitToken = this.attachWaitToken;
@@ -1429,11 +1476,66 @@ export class PtyAttachComponent implements Component {
 		this.attachHardTimeout = this.clock.schedule(() => this.handleAttachHardTimeout(waitToken), remainingHard);
 	}
 
+	private clearLocalNonSyncSettleTimer(): void {
+		if (this.localNonSyncSettleTimer !== null) {
+			this.clock.clear(this.localNonSyncSettleTimer);
+			this.localNonSyncSettleTimer = null;
+		}
+	}
+
+	private clearLocalAttachTimers(): void {
+		if (this.localHardTimeoutTimer !== null) {
+			this.clock.clear(this.localHardTimeoutTimer);
+			this.localHardTimeoutTimer = null;
+		}
+		this.clearLocalNonSyncSettleTimer();
+	}
+
+	/** Issue #376: monotonic 600ms hard cap anchored at attachStartedAt. Never
+	 *  extended on reconnect or resize; once elapsed, any parsed content reveals
+	 *  unconditionally. */
+	private armLocalHardTimeout(): void {
+		if (!this.attaching || this.closed || !this.localSyncProtocolMode()) return;
+		if (this.localHardTimeoutElapsed || this.localHardTimeoutTimer !== null) return;
+		const remaining = Math.max(0, ATTACH_LOCAL_HARD_TIMEOUT_MS - (this.clock.now() - this.attachStartedAt));
+		if (remaining <= 0) {
+			this.localHardTimeoutElapsed = true;
+			return;
+		}
+		this.localHardTimeoutTimer = this.clock.schedule(() => this.handleLocalHardTimeout(), remaining);
+	}
+
+	private handleLocalHardTimeout(): void {
+		this.localHardTimeoutTimer = null;
+		if (!this.attaching || this.closed || !this.localSyncProtocolMode()) return;
+		this.localHardTimeoutElapsed = true;
+		this.clearLocalNonSyncSettleTimer();
+		this.evaluateAttachReady();
+	}
+
+	private armLocalNonSyncSettleTimer(): void {
+		if (!this.attaching || this.closed || !this.localSyncProtocolMode() || this.localHardTimeoutElapsed) return;
+		this.clearLocalNonSyncSettleTimer();
+		this.localLiveNonSyncSettled = false;
+		this.localNonSyncSettleTimer = this.clock.schedule(
+			() => this.handleLocalNonSyncSettleTimeout(),
+			ATTACH_LOCAL_NON_SYNC_SETTLE_MS,
+		);
+	}
+
+	private handleLocalNonSyncSettleTimeout(): void {
+		this.localNonSyncSettleTimer = null;
+		if (!this.attaching || this.closed || !this.localSyncProtocolMode()) return;
+		if (this.parserSyncOpen) return;
+		this.localLiveNonSyncSettled = true;
+		this.evaluateAttachReady();
+	}
+
 	/** Arm the recovery budget once per attach lifetime; every later
 	 *  startAttachSettle re-entry (reconnect) is a no-op so the deadline never
 	 *  moves (I5). */
 	private armAttachRecoveryBudget(): void {
-		if (this.budgetArmed || this.closed || !this.attaching) return;
+		if (!this.useFrameWitness || this.budgetArmed || this.closed || !this.attaching) return;
 		this.budgetArmed = true;
 		const remaining = Math.max(0, ATTACH_RECOVERY_BUDGET_MS - (this.clock.now() - this.attachStartedAt));
 		this.attachRecoveryBudgetTimer = this.clock.schedule(() => this.handleAttachRecoveryBudgetTimeout(), remaining);
@@ -1478,7 +1580,7 @@ export class PtyAttachComponent implements Component {
 		// Protocol sessions never defer the legacy settle; a LATCHED session
 		// stays on that path even after capability loss (issue #284 I6) — a
 		// post-loss reconnect/output must not resurrect the legacy settle.
-		if (!this.attaching || this.modernCommittedMode()) return;
+		if (!this.attaching || this.modernCommittedMode() || this.localSyncProtocolMode()) return;
 		if (this.attachSettleTimer !== null) this.clock.clear(this.attachSettleTimer);
 		const waitToken = this.attachWaitToken;
 		this.attachSettleTimer = this.clock.schedule(() => this.handleAttachSettleTimeout(waitToken), ATTACH_SETTLE_MS);
@@ -1489,11 +1591,11 @@ export class PtyAttachComponent implements Component {
 	private handleAttachSettleTimeout(waitToken = this.attachWaitToken): void {
 		if (waitToken !== this.attachWaitToken) return;
 		this.attachSettleTimer = null;
-		if (!this.attaching || this.closed) return;
+		if (!this.attaching || this.closed || this.localSyncProtocolMode()) return;
 		// A latched protocol attach is never legacy-compatible: capability loss
 		// keeps the committed path (issue #284 I6), so this timer may not consume
 		// the transition for it.
-		const legacyCompatible = this.attachMode === "legacy" || (this.attachMode === "protocol" && !this.modernCommittedMode());
+		const legacyCompatible = this.attachMode === "legacy" || (this.useFrameWitness && this.attachMode === "protocol" && !this.modernCommittedMode());
 		if (legacyCompatible) this.finishAttachTransition("legacy-settle");
 	}
 
@@ -1507,10 +1609,10 @@ export class PtyAttachComponent implements Component {
 	private handleAttachHardTimeout(waitToken = this.attachWaitToken): void {
 		if (waitToken !== this.attachWaitToken) return;
 		this.attachHardTimeout = null;
-		if (!this.attaching || this.closed) return;
+		if (!this.attaching || this.closed || this.localSyncProtocolMode()) return;
 		// Same latch rule as the settle timeout: a latched attach never falls
 		// back to the legacy reveal branch (issue #284 I6).
-		const legacyCompatible = this.attachMode === "legacy" || (this.attachMode === "protocol" && !this.modernCommittedMode());
+		const legacyCompatible = this.attachMode === "legacy" || (this.useFrameWitness && this.attachMode === "protocol" && !this.modernCommittedMode());
 		if (legacyCompatible) {
 			this.finishAttachTransition("legacy-cap");
 			return;
@@ -1581,7 +1683,7 @@ export class PtyAttachComponent implements Component {
 	 *  when no intent is pending (the evidence predicate reports satisfied for
 	 *  every F then; there is no gate to open). */
 	private noteCommitGateOpened(): void {
-		if (!this.resizeIntentRequired) return;
+		if (!this.useFrameWitness || !this.resizeIntentRequired) return;
 		this.commitGateDeadlineElapsed = false;
 		this.commitGateBlockedEmitted = false;
 		if (this.commitGateDeadlineTimer !== null) {
@@ -1607,7 +1709,7 @@ export class PtyAttachComponent implements Component {
 	 *  frame is open, so the committed grid is the F frame (or later), never the
 	 *  reflowed content that preceded it. */
 	private maybeCommitOnOpen(term: XtermLike, epoch: number): void {
-		if (!this.commitOnOpenPending) return;
+		if (!this.useFrameWitness || !this.commitOnOpenPending) return;
 		if (this.closed || this.term !== term || this.parserEpoch !== epoch) return;
 		// Issue #316: an overflowed parser never publishes. Clear the stale
 		// pending flag before any gate diagnostic so a matching F or deadline
@@ -1779,10 +1881,16 @@ export class PtyAttachComponent implements Component {
 	}
 
 	/** Committed-path membership (projection, commits, recovery, selection
-	 *  source): protocol mode with the reporter capability OR the #284 latch —
-	 *  capability loss after a latched attach keeps this path alive (spec §3.3). */
+	 *  source): opt-in frame-witness protocol mode with the reporter capability
+	 *  OR the #284 latch — capability loss after a latched attach keeps this path
+	 *  alive (spec §3.3). */
 	private modernCommittedMode(): boolean {
-		return this.attachMode === "protocol" && (this.frameWitnessAvailable || this.witnessLatched);
+		return this.useFrameWitness && this.attachMode === "protocol" && (this.frameWitnessAvailable || this.witnessLatched);
+	}
+
+	/** Issue #376: default production protocol readiness path (no frame-witness). */
+	private localSyncProtocolMode(): boolean {
+		return !this.useFrameWitness && this.attachMode === "protocol";
 	}
 
 	/** Issue #316: the rejected parser drives the visible recovery surface in a
@@ -1946,6 +2054,10 @@ export class PtyAttachComponent implements Component {
 	 *  fact alone never publishes. */
 	private evaluateAttachReady(): void {
 		if (!this.attaching || this.closed || this.attachMode !== "protocol") return;
+		if (this.localSyncProtocolMode()) {
+			this.evaluateLocalSyncAttachReady();
+			return;
+		}
 		// A latched attach keeps evaluating after capability loss (I6): the
 		// committed presentation path — and with it the recovery facts — stays
 		// alive until detach/dispose. Never-latched/legacy sessions keep the
@@ -2050,6 +2162,34 @@ export class PtyAttachComponent implements Component {
 			this.finishAttachTransition("committed-degraded");
 		} else if (decision.action === "wait") {
 			this.publishabilityState = this.deadlineState === "expired" ? "unknown" : "wait";
+		}
+	}
+
+	/** Issue #376: thin fact assembly for the pure local-sync readiness policy. */
+	private evaluateLocalSyncAttachReady(): void {
+		const baselineState = this.localHydrationState === "hydrating" ? "hydrating" : this.protocolBaselineState;
+		const hasContent =
+			(this.protocolBaselineState === "valid-content" && this.localHydrationState === "complete") ||
+			(this.protocolBaselineState === "valid-empty" && this.localLiveOutputParsed);
+		const decision = decideLocalSyncAttachReadiness({
+			closed: this.closed,
+			mode: this.attachMode,
+			baselineState,
+			localParseComplete: this.parserWritesInFlight === 0 && this.localHydrationState !== "hydrating",
+			openSyncBlock: this.parserSyncOpen,
+			hasContent,
+			resizePending: this.localResizePending,
+			liveSyncClosed: this.localLiveSyncClosed,
+			liveNonSyncSettled: this.localLiveNonSyncSettled,
+			externalOutputActive: this.externalOutputActive,
+			hardTimeoutElapsed: this.localHardTimeoutElapsed,
+		});
+		this.notReadyReason = decision.action === "wait" ? decision.reason : null;
+		if (decision.action === "publish") {
+			this.publishabilityState = "ready";
+			this.finishAttachTransition(decision.reason as AttachReadyReason);
+		} else if (decision.action === "wait") {
+			this.publishabilityState = this.localHardTimeoutElapsed ? "unknown" : "wait";
 		}
 	}
 
@@ -2181,6 +2321,7 @@ export class PtyAttachComponent implements Component {
 			this.attachHardTimeout = null;
 		}
 		this.clearAttachRecoveryBudget();
+		this.clearLocalAttachTimers();
 		this.stopLoadingTicker();
 		// Force a full clear so the loading banner is replaced atomically by the settled
 		// buffer, instead of diffing banner lines into buffer lines.
@@ -2823,6 +2964,12 @@ export class PtyAttachComponent implements Component {
 		}
 		this.cols = size.cols;
 		this.rows = size.rows;
+		if (this.attaching && this.localSyncProtocolMode()) {
+			this.localResizePending = true;
+			this.localLiveSyncClosed = false;
+			this.localLiveNonSyncSettled = false;
+			this.clearLocalNonSyncSettleTimer();
+		}
 		this.noteGeometryIntent(size.cols, size.rows);
 		// A real terminal resize supersedes the hold protocol: cancel any armed
 		// hold and adopt the new size as the baseline (guard G4, issue #25).
@@ -2864,7 +3011,7 @@ export class PtyAttachComponent implements Component {
 		// not let later resizes bypass the gate.
 		this.commitOnOpenPending = false;
 		this.commitGateBlockedEmitted = false;
-		this.armCommitGateDeadline();
+		if (this.useFrameWitness) this.armCommitGateDeadline();
 		this.resizeIntentProofSeq = null;
 		this.committedView = null;
 		this.recoveryView = null;
@@ -3060,49 +3207,51 @@ export class PtyAttachComponent implements Component {
 						}
 					}
 					this.status = "attached";
-					const status = (msg.status ?? msg) as { frameWitness?: { enabled?: unknown; geometryRevision?: unknown } };
-					if (status.frameWitness?.enabled === true) {
-						const wasAvailable = this.frameWitnessAvailable;
-						const reconciled = reconcileWitnessGeometryRevision({
-							messageType: msg.type,
-							localGeometryRevision: this.geometryRevision,
-							runnerGeometryRevision: status.frameWitness.geometryRevision,
-							resizeIntentRequired: this.resizeIntentRequired,
-							hasCommittedView: this.committedView !== null,
-							hasViewProofIdentity: this.viewProofIdentity !== null,
-						});
-						if (reconciled.action === "seed") {
-							this.runnerGeometryRevision = reconciled.geometryRevision;
-							if (this.parserWritesInFlight === 0) this.geometryRevision = reconciled.geometryRevision;
-						}
-						this.frameWitnessAvailable = true;
-						// Latch on the first observation of this attach (idempotent):
-						// later losses may not strand the attach on the legacy path.
-						this.witnessLatched = true;
-						if (!wasAvailable && this.attaching && this.attachMode === "protocol") {
-							if (this.attachSettleTimer !== null) {
-								this.clock.clear(this.attachSettleTimer);
-								this.attachSettleTimer = null;
+					if (this.useFrameWitness) {
+						const status = (msg.status ?? msg) as { frameWitness?: { enabled?: unknown; geometryRevision?: unknown } };
+						if (status.frameWitness?.enabled === true) {
+							const wasAvailable = this.frameWitnessAvailable;
+							const reconciled = reconcileWitnessGeometryRevision({
+								messageType: msg.type,
+								localGeometryRevision: this.geometryRevision,
+								runnerGeometryRevision: status.frameWitness.geometryRevision,
+								resizeIntentRequired: this.resizeIntentRequired,
+								hasCommittedView: this.committedView !== null,
+								hasViewProofIdentity: this.viewProofIdentity !== null,
+							});
+							if (reconciled.action === "seed") {
+								this.runnerGeometryRevision = reconciled.geometryRevision;
+								if (this.parserWritesInFlight === 0) this.geometryRevision = reconciled.geometryRevision;
 							}
-							this.deadlineState = "pending";
-							this.evaluateAttachReady();
-						}
-					} else if (status.frameWitness?.enabled === false && this.frameWitnessAvailable) {
-						this.frameWitnessAvailable = false;
-						this.latestViewProof = null;
-						this.viewProofIdentity = null;
-						if (this.attaching && this.attachMode === "protocol") {
-							if (this.witnessLatched) {
-								// Issue #284 latch layer (I6/§3.3): a latched attach keeps the
-								// committed presentation path — no restoreLegacyDeadlines, no
-								// latch clear. Record the loss and keep waiting for safe facts;
-								// the view layer rebuilds on the next new-identity snapshot or
-								// closed frame.
-								this.notReadyReason = "witness-capability-lost";
-							} else {
+							this.frameWitnessAvailable = true;
+							// Latch on the first observation of this attach (idempotent):
+							// later losses may not strand the attach on the legacy path.
+							this.witnessLatched = true;
+							if (!wasAvailable && this.attaching && this.attachMode === "protocol") {
+								if (this.attachSettleTimer !== null) {
+									this.clock.clear(this.attachSettleTimer);
+									this.attachSettleTimer = null;
+								}
 								this.deadlineState = "pending";
-								this.notReadyReason = "legacy-deadlines-without-reporter";
-								this.restoreLegacyDeadlines();
+								this.evaluateAttachReady();
+							}
+						} else if (status.frameWitness?.enabled === false && this.frameWitnessAvailable) {
+							this.frameWitnessAvailable = false;
+							this.latestViewProof = null;
+							this.viewProofIdentity = null;
+							if (this.attaching && this.attachMode === "protocol") {
+								if (this.witnessLatched) {
+									// Issue #284 latch layer (I6/§3.3): a latched attach keeps the
+									// committed presentation path — no restoreLegacyDeadlines, no
+									// latch clear. Record the loss and keep waiting for safe facts;
+									// the view layer rebuilds on the next new-identity snapshot or
+									// closed frame.
+									this.notReadyReason = "witness-capability-lost";
+								} else {
+									this.deadlineState = "pending";
+									this.notReadyReason = "legacy-deadlines-without-reporter";
+									this.restoreLegacyDeadlines();
+								}
 							}
 						}
 					}
@@ -3141,28 +3290,44 @@ export class PtyAttachComponent implements Component {
 			this.attachMode = payload as "protocol" | "legacy";
 			if (this.attachMode === "protocol") {
 				// Snapshot mode owns screen correctness: unwind anything already
-				// armed (restores a held resize; no-ops otherwise). The legacy
-				// 250 ms settle is cancelled permanently for this attach; the hard
-				// deadline only marks an explicit expired wait, never a forced
-				// publish.
+				// armed (restores a held resize; no-ops otherwise).
 				this.jiggleRetry.restoreAndStop();
-				if (this.modernCommittedMode() && this.attachSettleTimer !== null) {
-					this.clock.clear(this.attachSettleTimer);
-					this.attachSettleTimer = null;
+				if (this.localSyncProtocolMode()) {
+					if (this.attachSettleTimer !== null) {
+						this.clock.clear(this.attachSettleTimer);
+						this.attachSettleTimer = null;
+					}
+					if (this.attachHardTimeout !== null) {
+						this.clock.clear(this.attachHardTimeout);
+						this.attachHardTimeout = null;
+					}
+					this.clearAttachRecoveryBudget();
+					this.budgetArmed = false;
+					this.deadlineState = "pending";
+					this.notReadyReason = "local-awaiting-baseline";
+					this.armLocalHardTimeout();
+					this.evaluateAttachReady();
+				} else {
+					if (this.modernCommittedMode() && this.attachSettleTimer !== null) {
+						this.clock.clear(this.attachSettleTimer);
+						this.attachSettleTimer = null;
+					}
+					this.deadlineState = "pending";
+					this.notReadyReason = this.frameWitnessAvailable
+						? "awaiting-complete-frame"
+						: this.witnessLatched
+							? "witness-capability-lost"
+							: "legacy-deadlines-without-reporter";
+					this.evaluateAttachReady();
 				}
-				this.deadlineState = "pending";
-				this.notReadyReason = this.frameWitnessAvailable
-					? "awaiting-complete-frame"
-					: this.witnessLatched
-						? "witness-capability-lost"
-						: "legacy-deadlines-without-reporter";
-				this.evaluateAttachReady();
 			} else if (this.attachMode === "legacy") {
 				// Both undecided→legacy (forced legacy, mismatch, probe timeout)
 				// and protocol→legacy (recovery exhaustion) arm the legacy
 				// screen-healing machinery immediately while the socket is alive —
 				// including post-settle downgrades, where a previously stopped
 				// chain would otherwise stay inert.
+				this.clearLocalAttachTimers();
+				this.localResizePending = false;
 				this.externalOutputActive = false;
 				if (prev !== "legacy") this.armLegacyJiggle();
 				this.restoreLegacyDeadlines();
@@ -3225,8 +3390,20 @@ export class PtyAttachComponent implements Component {
 			) {
 				// One early size-sync pairs with the next render of the same target.
 				// Later independent size-syncs to an already-seen target still advance.
+				if (!this.useFrameWitness) {
+					this.localResizePending = true;
+					this.localLiveSyncClosed = false;
+					this.localLiveNonSyncSettled = false;
+					this.clearLocalNonSyncSettleTimer();
+				}
 				this.noteGeometryIntent(this.cols, this.rows, { early: true });
 				this.sendResize();
+			} else if (
+				!this.useFrameWitness &&
+				typeof beginSize.cols === "number" &&
+				typeof beginSize.rows === "number"
+			) {
+				this.localResizePending = false;
 			}
 			return;
 		}
@@ -3267,6 +3444,7 @@ export class PtyAttachComponent implements Component {
 			this.viewProofRecords = records;
 			this.viewProofRecordCount = records.length;
 			if (
+				this.useFrameWitness &&
 				!this.proofResyncRequested &&
 				records.some((record) => (record as { marker?: unknown } | null)?.marker === "F") &&
 				(snap.viewProof as { status?: string } | null | undefined)?.status !== "covered"
@@ -3295,9 +3473,23 @@ export class PtyAttachComponent implements Component {
 				this.viewProofIdentity = null;
 			}
 			if (typeof snap.frame === "string") {
-				this.protocolBaselineState = "valid-content";
-				this.localHydrationState = "hydrating";
-				this.pushOutput(snap.frame, { authoritative: true, scrollbackLines: snap.scrollbackLines });
+				if (snap.frame.length === 0 && !this.useFrameWitness) {
+					this.childInputReady = false;
+					this.childInputModeCarry = "";
+					this.protocolBaselineState = "valid-content";
+					this.localHydrationState = "complete";
+					this.hydrateResizeTo = null;
+					if (this.term.cols !== this.cols || this.term.rows !== this.rows) {
+						this.term.resize(this.cols, this.rows);
+					}
+					this.receivedOutput = true;
+					this.outputRenderScheduler.request();
+					this.evaluateAttachReady();
+				} else {
+					this.protocolBaselineState = "valid-content";
+					this.localHydrationState = "hydrating";
+					this.pushOutput(snap.frame, { authoritative: true, scrollbackLines: snap.scrollbackLines });
+				}
 			} else if (snap.empty || snap.resnapshot) {
 				if (snap.empty === true) {
 					this.committedView = null;
@@ -3432,6 +3624,15 @@ export class PtyAttachComponent implements Component {
 			this.invalidateRecoveryView();
 			this.invalidateViewProof("epoch-reset");
 			this.externalOutputActive = false;
+			if (!this.useFrameWitness) {
+				this.protocolBaselineState = "unverified";
+				this.localHydrationState = "idle";
+				this.localLiveOutputParsed = false;
+				this.localLiveSyncClosed = false;
+				this.localLiveNonSyncSettled = false;
+				this.localResizePending = false;
+				this.clearLocalNonSyncSettleTimer();
+			}
 		}
 		// "viewProof"/"viewProofRecord": independent protocol facts in this stage;
 		// the component has no readiness/publish hook for them yet.
@@ -3560,7 +3761,14 @@ export class PtyAttachComponent implements Component {
 				targetRows: this.rows,
 				closed: this.closed,
 			};
-			if (!canPublishAttachView(capturedIdentity, currentIdentity)) return;
+			const identityValid = this.useFrameWitness
+				? canPublishAttachView(capturedIdentity, currentIdentity)
+				: !this.closed &&
+					(this.baselineToken > 0 || this.connectionToken === connectionToken) &&
+					this.baselineToken === baselineToken &&
+					currentIdentity.generation === generation &&
+					this.term === term;
+			if (!identityValid) return;
 			if (opts.forwardProtocols || opts.authoritative) this.flushPendingSchemeReport();
 			// Issue #205: baseY is only final once this chunk parsed, and the callback
 			// has no buffer binding — re-read it. Rows past the runner-vouched
@@ -3579,8 +3787,14 @@ export class PtyAttachComponent implements Component {
 					this.historyFloor = historyFloorAfterHydrate(term.buffer.active.baseY, opts.scrollbackLines);
 					this.handleHydrateOverflow(term, opts.scrollbackLines);
 				} else {
-					if (resizeTo !== null && (term.cols !== resizeTo.cols || term.rows !== resizeTo.rows)) {
-						term.resize(resizeTo.cols, resizeTo.rows);
+					const targetCols = this.useFrameWitness ? resizeTo?.cols : this.cols;
+					const targetRows = this.useFrameWitness ? resizeTo?.rows : this.rows;
+					if (
+						typeof targetCols === "number" &&
+						typeof targetRows === "number" &&
+						(term.cols !== targetCols || term.rows !== targetRows)
+					) {
+						term.resize(targetCols, targetRows);
 						this.emitGeometryDiagnostic("hydrate_resized_to_target", { cols: term.cols, rows: term.rows, scrollbackLines: opts.scrollbackLines ?? null });
 					}
 					this.historyFloor = historyFloorAfterHydrate(term.buffer.active.baseY, opts.scrollbackLines);
@@ -3596,6 +3810,11 @@ export class PtyAttachComponent implements Component {
 				// evaluateAttachReady so a synchronous settle renders the hydrated grid.
 				this.receivedOutput = true;
 				if (!this.parserSyncOpen) this.commitCommittedView(term, parserEpoch, "snapshot");
+			} else if (this.localSyncProtocolMode()) {
+				this.localLiveOutputParsed = true;
+				if ((this.localResizePending || this.protocolBaselineState === "valid-empty") && !this.parserSyncOpen && !this.localLiveSyncClosed) {
+					this.armLocalNonSyncSettleTimer();
+				}
 			}
 			this.receivedOutput = true;
 				this.deferAttachSettle();
@@ -3693,6 +3912,7 @@ export class PtyAttachComponent implements Component {
 			this.attachHardTimeout = null;
 		}
 		this.clearAttachRecoveryBudget();
+		this.clearLocalAttachTimers();
 		this.budgetArmed = false;
 		// Issue #284 latch layer: the latch is attach-scoped — detach/dispose
 		// ends this attach; a new component re-observes the capability fresh.
