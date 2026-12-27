@@ -18,7 +18,7 @@ function build() {
 		terminal: { rows: 24, cols: 80, columns: 80, write: (data) => writes.push(data) },
 		requestRender: () => { renders += 1; },
 	};
-	const component = new PtyAttachComponent(tui, theme, keybindings, () => {}, { socketPath: "/no/such/socket", title: "idle-candidate-open" });
+	const component = new PtyAttachComponent(tui, theme, keybindings, () => {}, { socketPath: "/no/such/socket", title: "idle-candidate-open", useFrameWitness: true });
 	return { component, writes, renderCount: () => renders };
 }
 

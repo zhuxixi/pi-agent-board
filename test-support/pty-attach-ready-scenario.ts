@@ -1163,7 +1163,7 @@ async function connectFrameReporter(socketPath: string, tokenPath: string): Prom
 
 async function attachSide(
 	label: string,
-	opts: { socketPath: string; screenLogPath?: string; onDiagnostic: (event: unknown) => void; onDone: (result: unknown) => void; dims?: AttachSurfaceDims },
+	opts: { socketPath: string; screenLogPath?: string; onDiagnostic: (event: unknown) => void; onDone: (result: unknown) => void; dims?: AttachSurfaceDims; useFrameWitness?: boolean },
 ): Promise<Side> {
 	const dims = opts.dims ?? WORK_AREA;
 	const { PtyAttachComponent } = await loadRuntime();
@@ -1183,6 +1183,7 @@ async function attachSide(
 		socketPath: opts.socketPath,
 		screenLogPath: opts.screenLogPath,
 		title: TITLE,
+		...(opts.useFrameWitness === true ? { useFrameWitness: true } : {}),
 		onDiagnostic: (event: unknown) => {
 			side.diagnostics.push(event);
 			opts.onDiagnostic(event);
@@ -1409,6 +1410,7 @@ export async function runTrial(options: {
 		primary = await attachSide("primary", {
 			socketPath,
 			screenLogPath: P.screenLogPath(root, viewId),
+			useFrameWitness: measurementPath === "modern-reporter-viewproof",
 			onDiagnostic: (event) => primary?.diagnostics.push(event),
 			onDone: (result) => {
 				doneResult = result;
@@ -1458,6 +1460,7 @@ export async function runTrial(options: {
 					// separated from the later render trigger).
 					secondary = await attachSide("secondary", {
 						socketPath,
+						useFrameWitness: measurementPath === "modern-reporter-viewproof",
 						onDiagnostic: (event) => secondary?.diagnostics.push(event),
 						onDone: () => {},
 					});
@@ -2687,6 +2690,7 @@ export async function withDiagTrial(
 			socketPath,
 			screenLogPath: options.attachScreenLog ? P.screenLogPath(root, viewId) : undefined,
 			dims: attachDims,
+			useFrameWitness: options.frameWitness === true,
 			// Log-and-delegate: the REAL component diagnostics are recorded with
 			// their actual parent-monotonic receipt times (a read-for-wait sampling
 			// time is only an upper bound; this log is the exact callback receipt).

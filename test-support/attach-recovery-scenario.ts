@@ -90,6 +90,7 @@ function createHarness(clockStart: number) {
 	const component = new PtyAttachComponent(tui as never, theme, keybindings, () => {}, {
 		socketPath: "/no/such/attach-recovery-socket",
 		title: "attach-recovery",
+		useFrameWitness: true,
 		clock: { now: clock.now, schedule: clock.schedule, clear: clock.clear },
 		// T7: collect the settle diagnostics so tests can assert the recorded
 		// recovery facts (numbers/finite enums only).

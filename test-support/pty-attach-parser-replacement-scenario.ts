@@ -16,7 +16,7 @@ function harness() {
 			renders += 1;
 		},
 	};
-	const component = new PtyAttachComponent(tui as never, theme, keybindings, () => {}, { socketPath: "/no/such/socket", title: "parser-test" });
+	const component = new PtyAttachComponent(tui as never, theme, keybindings, () => {}, { socketPath: "/no/such/socket", title: "parser-test", useFrameWitness: true });
 	return { component, terminalWrites, renderCount: () => renders };
 }
 

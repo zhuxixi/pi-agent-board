@@ -18,6 +18,7 @@ import { attachWarmHostSweeper } from "./core/warm-host-sweeper.mjs";
 import { openDashboard, registerAgentBoardCommand } from "./commands/agent-board.js";
 import { registerBgCommand } from "./commands/bg.js";
 import { createRemoteConfigLoader } from "./core/remote-client-loader.mjs";
+import { isFrameWitnessEnabled } from "./core/pty-attach-render.mjs";
 
 const RUNNER_SCRIPT = fileURLToPath(new URL("../runner/job-runner.mjs", import.meta.url));
 const PTY_RUNNER_SCRIPT = fileURLToPath(new URL("../runner/pty-runner.mjs", import.meta.url));
@@ -187,7 +188,11 @@ export default function piAgentBoard(pi: ExtensionAPI): void {
 					hostedFrameWitness.stop();
 					hostedFrameWitness = null;
 				}
-				await startHostedFrameWitness(ctx);
+				// Issue #376: hosted frame-witness monkey-patching is retired from the
+				// default production path; only explicit opt-in re-enables it until #377.
+				if (isFrameWitnessEnabled(process.env)) {
+					await startHostedFrameWitness(ctx);
+				}
 			} catch {
 				/* the frame witness must never break a hosted session */
 			}

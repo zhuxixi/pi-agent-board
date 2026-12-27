@@ -14,7 +14,7 @@ function fixture(t: TestContext) {
 		terminal: { rows: 12, cols: 40, columns: 40, write: (s: string) => writes.push(s) },
 		requestRender() {},
 	};
-	const component = new PtyAttachComponent(tui as never, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {} as never, () => {}, { socketPath: "/no/such/socket", title: "image-test" });
+	const component = new PtyAttachComponent(tui as never, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {} as never, () => {}, { socketPath: "/no/such/socket", title: "image-test", useFrameWitness: true });
 	// Intentionally inspect parser/projection state without launching a runner.
 	const attach = component as any;
 	attach.attaching = false;

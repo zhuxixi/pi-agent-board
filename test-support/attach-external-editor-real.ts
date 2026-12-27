@@ -72,7 +72,7 @@ function attachComponent(socketPath: string, title: string, onDone: (result: unk
 		terminal: { rows: 24, cols: 80, columns: 80, write: () => {} },
 		requestRender: () => {},
 	};
-	return new PtyAttachComponent(tui as never, theme, keybindings, onDone, { socketPath, title });
+	return new PtyAttachComponent(tui as never, theme, keybindings, onDone, { socketPath, title, useFrameWitness: true });
 }
 
 type RunnerProc = ReturnType<typeof spawn>;
@@ -163,7 +163,7 @@ async function main(): Promise<{ ok: boolean; evidence: Record<string, unknown> 
 		piArgsPrefix: ["--no-extensions", "--no-mcp", "--extension", extensionEntry, "--tui-mode", "fullscreen", "--verbose", "--offline", "-na"],
 		model: null,
 		tools: null,
-		env: { PI_CODING_AGENT_DIR: agentDir, AGENT_BOARD_ALLOW_PIPE_FALLBACK: "0", NVIM_NOTTYFAST: "1" },
+		env: { PI_CODING_AGENT_DIR: agentDir, AGENT_BOARD_ALLOW_PIPE_FALLBACK: "0", AGENT_BOARD_ENABLE_FRAME_WITNESS: "1", NVIM_NOTTYFAST: "1" },
 		cols: 80,
 		rows: 22,
 	});

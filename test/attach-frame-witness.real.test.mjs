@@ -170,7 +170,7 @@ realTest(`23b1 F1 real Pi provider topology [${reason}]`, async (t) => {
 		piArgsPrefix: ["--no-extensions", "--no-mcp", "--extension", extensionEntry, "--tui-mode", "fullscreen", "--verbose", "--offline", "-na"],
 		model: null,
 		tools: null,
-		env: { PI_CODING_AGENT_DIR: agentDir, AGENT_BOARD_ALLOW_PIPE_FALLBACK: "0" },
+		env: { PI_CODING_AGENT_DIR: agentDir, AGENT_BOARD_ALLOW_PIPE_FALLBACK: "0", AGENT_BOARD_ENABLE_FRAME_WITNESS: "1" },
 		cols: 80,
 		rows: 24,
 	});

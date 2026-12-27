@@ -862,7 +862,7 @@ export async function openTimingTrial(options: TrialOptions): Promise<TimingTria
 		((result: unknown) => {
 			done.push(result);
 		}) as never,
-		{ socketPath, title: "s21a", onDiagnostic: () => {} } as never,
+		{ socketPath, title: "s21a", useFrameWitness: true, onDiagnostic: () => {} } as never,
 	);
 	if (process.env.S21A_FORCE_LIVE_PROJECTION === "1") {
 		// RED-only fault injection: simulate the pre-step25 live projection while

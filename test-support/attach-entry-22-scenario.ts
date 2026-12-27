@@ -1073,13 +1073,20 @@ async function runEntryTrial22(options: { artifactDir: string; mode: EntryMode }
 
 		// The measured real entry: dashboard (stage1) → select → real resolver →
 		// real overlay attach (stage2) → first F0 commit → real detach.
-		await (dashboardAttachLoop as (c: unknown, s: unknown, r: string, id: string | null, get: (() => string) | undefined) => Promise<void>)(
-			ctx,
-			service,
-			root,
-			viewId,
-			() => "off",
-		);
+		const previousWitnessEnv = process.env.AGENT_BOARD_ENABLE_FRAME_WITNESS;
+		if (modernMeasurementPath) process.env.AGENT_BOARD_ENABLE_FRAME_WITNESS = "1";
+		try {
+			await (dashboardAttachLoop as (c: unknown, s: unknown, r: string, id: string | null, get: (() => string) | undefined) => Promise<void>)(
+				ctx,
+				service,
+				root,
+				viewId,
+				() => "off",
+			);
+		} finally {
+			if (previousWitnessEnv === undefined) delete process.env.AGENT_BOARD_ENABLE_FRAME_WITNESS;
+			else process.env.AGENT_BOARD_ENABLE_FRAME_WITNESS = previousWitnessEnv;
+		}
 	} catch (err) {
 		trialError = err instanceof Error ? (err.stack ?? err.message) : String(err);
 	} finally {

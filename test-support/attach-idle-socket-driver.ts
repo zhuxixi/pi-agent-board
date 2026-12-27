@@ -79,6 +79,7 @@ const diagnostics: Array<{ code?: string; details?: Record<string, unknown> }> =
 const component = new PtyAttachComponent(tui as never, theme, {} as never, () => {}, {
 	socketPath,
 	title: "s-then-idle",
+	useFrameWitness: true,
 	onDiagnostic: (event) => {
 		diagnostics.push(event as unknown as { code?: string; details?: Record<string, unknown> });
 	},
