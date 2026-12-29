@@ -2743,7 +2743,7 @@ export class PtyAttachComponent implements Component {
 				this.lastClickPoint = null;
 				this.lastClickAt = 0;
 				this.copySelectionToClipboard();
-				this.scheduleRender();
+				this.clearSelection();
 				return;
 			}
 			if (!point) {

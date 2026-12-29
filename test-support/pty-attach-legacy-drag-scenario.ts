@@ -84,9 +84,11 @@ const result = {
 	sawContent: false,
 	motionlessOsc52: null as string | null,
 	motionlessPrimary: null as string | null,
-	motionlessSelectionSurvives: false,
+	motionlessSelectionClearedImmediately: false,
+	motionlessSelectionCleared: false,
 	motionlessForwardedInput: false,
 	movefulOsc52: null as string | null,
+	movefulSelectionClearedImmediately: false,
 	clickPressedSelection: false,
 	clickOsc52: null as string | null,
 	clickSelectionCleared: false,
@@ -178,9 +180,10 @@ try {
 	component.handleInput("\x1b[<0;1;2M");
 	await sleep(20);
 	component.handleInput("\x1b[<0;16;2m");
+	result.motionlessSelectionClearedImmediately = !component.selection;
 	await sleep(400);
 	result.motionlessOsc52 = osc52Since(from1).at(-1) ?? null;
-	result.motionlessSelectionSurvives = !!component.selection;
+	result.motionlessSelectionCleared = !component.selection;
 	result.motionlessForwardedInput = forwardedInputs().length > 0;
 	await waitFor(() => mirroredWrites().length > mirroredBefore1, 2000);
 	result.motionlessPrimary = lastMirrored();
@@ -191,6 +194,7 @@ try {
 	component.handleInput("\x1b[<0;1;2M");
 	component.handleInput("\x1b[<32;8;2M");
 	component.handleInput("\x1b[<0;16;2m");
+	result.movefulSelectionClearedImmediately = !component.selection;
 	await sleep(400);
 	result.movefulOsc52 = osc52Since(from2).at(-1) ?? null;
 
