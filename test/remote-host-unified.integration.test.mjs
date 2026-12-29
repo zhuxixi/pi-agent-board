@@ -1443,7 +1443,7 @@ test("Issue #343: POST /v1/sessions/:id/prewarm authorizes hostAccess, triggers 
 	assert.deepEqual(await isolatedExecutor.prewarmSession(coldMeta.id), { ok: true, state: "skipped" });
 });
 
-test("Issue #346 PR 1: host-unified /v1/host/launch-context, /v1/host/dirs, and direct-cwd / worktree create with model & thinkingLevel", async (t) => {
+test("Issue #346 & #379: host-unified /v1/host/launch-context, /v1/host/dirs, and direct-cwd create with model & thinkingLevel", async (t) => {
 	const tempAgent = mkdtempSync(join(tmpdir(), "ab-host-agent-"));
 	t.after(() => rmSync(tempAgent, { recursive: true, force: true }));
 
@@ -1527,7 +1527,7 @@ test("Issue #346 PR 1: host-unified /v1/host/launch-context, /v1/host/dirs, and 
 	assert.deepEqual((await f.requestJson("laptop", `/v1/host/dirs?prefix=${encodeURIComponent(outsideDir)}`)).body.suggestions, []);
 	assert.equal((await f.requestJson("scoped", "/v1/host/dirs?prefix=~")).status, 403);
 
-	// 2) Direct-cwd create (worktree: false) on a non-Git folder with model & thinkingLevel.
+	// 2) Direct-cwd create on a non-Git folder with model & thinkingLevel.
 	const createKey = crypto.randomUUID();
 	const genHeaders = { "Idempotency-Key": createKey, "Board-Worker-Generation": f.generation };
 	const directCreate = await f.requestJson("laptop", "/v1/sessions", {
@@ -1536,7 +1536,6 @@ test("Issue #346 PR 1: host-unified /v1/host/launch-context, /v1/host/dirs, and 
 		body: {
 			cwd: nonGitDir,
 			prompt: "inspect host scratch notes",
-			worktree: false,
 			model: "zai-coding-cn/glm-5.4",
 			thinkingLevel: "high",
 		},
@@ -1556,7 +1555,7 @@ test("Issue #346 PR 1: host-unified /v1/host/launch-context, /v1/host/dirs, and 
 	assert.equal(meta.origin?.kind, "remote");
 	assert.ok((readCwdStats(f.boardRoot).entries[realpathSync(nonGitDir)]?.count ?? 0) >= 2);
 
-	// Idempotent retry with omitted `worktree` matches `worktree: false`; changed model conflicts (409).
+	// Idempotent retry with identical payload returns the same session; changed model conflicts (409).
 	const retryRes = await f.requestJson("laptop", "/v1/sessions", {
 		method: "POST",
 		headers: genHeaders,
@@ -1605,8 +1604,8 @@ test("Issue #346 PR 1: host-unified /v1/host/launch-context, /v1/host/dirs, and 
 		body: { cwd: outsideDir, prompt: "outside" },
 	})).status, 403);
 
-	// 3) Explicit worktree: true on a Git repo under allowedRoots provisions a worktree with model/thinking.
-	const wtCreate = await f.requestJson("laptop", "/v1/sessions", {
+	// 3) Removed `worktree` option on cwd create is explicitly rejected (400 invalid_payload) on both Git and non-Git folders (issue #379).
+	const wtTrueRes = await f.requestJson("laptop", "/v1/sessions", {
 		method: "POST",
 		headers: { "Idempotency-Key": crypto.randomUUID(), "Board-Worker-Generation": f.generation },
 		body: {
@@ -1617,23 +1616,16 @@ test("Issue #346 PR 1: host-unified /v1/host/launch-context, /v1/host/dirs, and 
 			thinkingLevel: "medium",
 		},
 	});
-	assert.equal(wtCreate.status, 202, JSON.stringify(wtCreate.body));
-	const wtSessionId = wtCreate.body.sessionId;
-	assert.ok(f.apiStore.getCheckoutReservation(wtSessionId));
-	const wtMeta = readMeta(f.boardRoot, wtSessionId);
-	assert.equal(wtMeta.worktreeMode, "worktree");
-	assert.equal(wtMeta.repoCwd, realpathSync(f.unregisteredRepo));
-	assert.equal(wtMeta.defaultModel, "deepseek/deepseek-flash");
-	assert.equal(wtMeta.defaultThinking, "medium");
+	assert.equal(wtTrueRes.status, 400);
+	assert.equal(wtTrueRes.body.code, "invalid_payload");
 
-	// worktree: true on a non-Git folder returns 400 invalid_repo_path.
-	const nonGitWt = await f.requestJson("laptop", "/v1/sessions", {
+	const wtFalseRes = await f.requestJson("laptop", "/v1/sessions", {
 		method: "POST",
 		headers: { "Idempotency-Key": crypto.randomUUID(), "Board-Worker-Generation": f.generation },
-		body: { cwd: nonGitDir, worktree: true, prompt: "not a repo" },
+		body: { cwd: nonGitDir, worktree: false, prompt: "not allowed" },
 	});
-	assert.equal(nonGitWt.status, 400);
-	assert.equal(nonGitWt.body.code, "invalid_repo_path");
+	assert.equal(wtFalseRes.status, 400);
+	assert.equal(wtFalseRes.body.code, "invalid_payload");
 
 	// 4) isolated-worker strictly rejects host context, dir listing, and reservation-less create.
 	const isoStore = openRequestStore(join(f.dir, "iso-346.sqlite"), { mode: "isolated-worker" });

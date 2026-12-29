@@ -251,31 +251,15 @@ export function createRemoteApi({
 		let workspaceId = request.target;
 		let repoRoot = null;
 		let directCwd = null;
-		let useWorktree = false;
 		let plan = null;
 		if (request.payload.cwd !== undefined) {
 			requireHostUnifiedAccess(context);
 			if (typeof executor.resolveAllowedDir !== "function") {
 				throw new ApiProblem(501, "unsupported_operation", "unsupported_operation");
 			}
-			if (request.payload.worktree === true) {
-				const resolved = await executor.resolveAllowedDir(request.payload.cwd, { requireGitRepo: true });
-				workspaceId = resolved.workspaceKey;
-				repoRoot = resolved.repoRoot;
-				useWorktree = true;
-				plan = planDynamicWorktree({
-					root,
-					repoRoot,
-					workspaceKey: workspaceId,
-					sessionId,
-					maxWriters: maxWritersLimit,
-					maxWritersLimit,
-				});
-			} else {
-				const resolved = await executor.resolveAllowedDir(request.payload.cwd, { requireGitRepo: false });
-				workspaceId = resolved.workspaceKey;
-				directCwd = resolved.cwd;
-			}
+			const resolved = await executor.resolveAllowedDir(request.payload.cwd);
+			workspaceId = resolved.workspaceKey;
+			directCwd = resolved.cwd;
 		} else if (request.payload.repoPath !== undefined) {
 			requireHostUnifiedAccess(context);
 			if (typeof executor.resolveAllowedRepo !== "function") {
@@ -306,7 +290,6 @@ export function createRemoteApi({
 				workspaceId,
 				...(repoRoot ? { repoRoot } : {}),
 				...(directCwd ? { cwd: directCwd } : {}),
-				...(useWorktree ? { worktree: true } : {}),
 				...(model ? { model } : {}),
 				...(thinkingLevel ? { thinkingLevel } : {}),
 				prompt: request.payload.prompt,

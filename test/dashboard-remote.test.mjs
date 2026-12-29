@@ -392,7 +392,7 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 	assert.doesNotMatch(result.hostDialogDefaultLocal, /worktree/);
 	assert.match(result.hostDialogInitial, /workspace 7700K \(remote host\)/);
 	assert.match(result.hostDialogInitial, /cwd\s+~\/notes/);
-	assert.match(result.hostDialogInitial, /worktree\s+off \(direct cwd\)/);
+	assert.doesNotMatch(result.hostDialogInitial, /worktree/);
 	assert.match(result.hostDialogInitial, /model\s+deepseek\/deepseek-flash/);
 	assert.match(result.hostDialogInitial, /thinking\s+max/);
 	assert.match(result.hostCwdFavoritesRender, /远端常用目录/);
@@ -408,7 +408,6 @@ test("remote dispatch returns rowKey and dashboard selects it, guards missing wo
 		text: "run on 7700k",
 		opts: {
 			cwd: "/home/elling/git-repo/zima",
-			worktree: true,
 			model: "zai-coding-cn/glm-5.4",
 			thinkingLevel: "medium",
 		},
@@ -749,7 +748,7 @@ test("Issue #346: dashboard-decisions pure helpers for host-unified targets, fie
 	);
 	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: false, targetKind: "local" }), ["start", "cwd", "model", "thinking", "action"]);
 	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "local" }), ["start", "workspace", "cwd", "model", "thinking", "action"]);
-	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "remote-host" }), ["start", "workspace", "cwd", "worktree", "model", "thinking", "action"]);
+	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "remote-host" }), ["start", "workspace", "cwd", "model", "thinking", "action"]);
 	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "remote", hasRemoteModels: true }), ["start", "workspace", "model", "thinking", "action"]);
 	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "remote", hasRemoteModels: false }), ["start", "workspace", "action"]);
 	assert.deepEqual(buildLaunchFields({ hasRemoteBackend: true, targetKind: "blocked" }), ["start", "workspace", "action"]);
@@ -839,7 +838,6 @@ test("Issue #346: client-backend hostLaunchContext, listHostDirs, extended dispa
 	assert.deepEqual(postedBodies, [{
 		cwd: "/home/elling/app",
 		prompt: "do work",
-		worktree: true,
 		model: "deepseek/deepseek-flash",
 		thinkingLevel: "max",
 	}]);

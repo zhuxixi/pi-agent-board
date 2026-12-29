@@ -21,7 +21,6 @@ import { computeSnapshotFingerprint, projectLocalRowToSnapshot, resolveSessionWo
 import { ApiProblem, sanitizeTerminalText, SESSION_STATE_ACTIONS } from "./protocol.mjs";
 import { activeRun, archiveAdmission, decideAdmission, emptyQueue, reduceQueue, requiresRecovery, sameOperation } from "./queue-machine.mjs";
 import {
-	hostAllowedRoots,
 	listAllowedHostDirectories,
 	PILOT_MAX_WRITERS,
 	planDynamicWorktree,
@@ -315,11 +314,8 @@ export function createExecutorAdapter({
 		return resolveAllowedRepoPath(repoPath, allowedRoots);
 	}
 
-	async function resolveAllowedDir(dirPath, opts = {}) {
+	async function resolveAllowedDir(dirPath) {
 		if (!isHostUnified) throw new ApiProblem(403, "forbidden", "forbidden");
-		if (opts?.requireGitRepo === true) {
-			return resolveAllowedRepoPath(dirPath, hostAllowedRoots({ homeDir: hostHomeDir, allowedRoots }));
-		}
 		return resolveAllowedHostDirectory(dirPath, { homeDir: hostHomeDir, allowedRoots });
 	}
 
@@ -373,7 +369,7 @@ export function createExecutorAdapter({
 
 		if (operation.kind === "create") {
 			const reservation = operation.reservation;
-			if (!reservation && typeof operation.payload?.cwd === "string" && operation.payload.cwd && operation.payload.worktree !== true) {
+			if (!reservation && typeof operation.payload?.cwd === "string" && operation.payload.cwd) {
 				const resolved = resolveAllowedHostDirectory(operation.payload.cwd, { homeDir: hostHomeDir, allowedRoots });
 				const res = await service.dispatchInDirectory({
 					viewId: operation.sessionId,

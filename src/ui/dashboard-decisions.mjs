@@ -173,26 +173,23 @@ export function resolveLaunchTarget({ hasRemoteBackend, selectedChoice = null, e
 
 /**
  * Compute the ordered list of interactive fields for the Start session dialog
- * (issue #346). Index 0 is always the bottom Start button; when a remote
+ * (issues #346, #379). Index 0 is always the bottom Start button; when a remote
  * backend is configured, `workspace` is placed first (index 1) so the user
- * chooses the target machine before cwd/worktree/model/thinking.
+ * chooses the target machine before cwd/model/thinking.
  *
  * @param {{
  *   hasRemoteBackend: boolean,
  *   targetKind: "local" | "remote-host" | "remote" | "blocked",
  *   hasRemoteModels?: boolean,
  * }} input
- * @returns {Array<"start" | "workspace" | "cwd" | "worktree" | "model" | "thinking" | "action">}
+ * @returns {Array<"start" | "workspace" | "cwd" | "model" | "thinking" | "action">}
  */
 export function buildLaunchFields({ hasRemoteBackend, targetKind, hasRemoteModels = false }) {
 	if (!hasRemoteBackend) {
 		return ["start", "cwd", "model", "thinking", "action"];
 	}
-	if (targetKind === "local") {
+	if (targetKind === "local" || targetKind === "remote-host") {
 		return ["start", "workspace", "cwd", "model", "thinking", "action"];
-	}
-	if (targetKind === "remote-host") {
-		return ["start", "workspace", "cwd", "worktree", "model", "thinking", "action"];
 	}
 	if (targetKind === "remote" && hasRemoteModels) {
 		return ["start", "workspace", "model", "thinking", "action"];

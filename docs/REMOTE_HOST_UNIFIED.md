@@ -2,8 +2,8 @@
 
 This guide deploys `@zhuxixi/pi-agent-board` in `mode: "host-unified"` on a Linux workstation so that:
 
-- Opening `/agent-board` directly on the workstation (pure local mode, without `AGENT_BOARD_REMOTE_URL`) displays and controls **all** sessions — both locally started sessions and remotely created worktree sessions.
-- A laptop connected over LAN or a double-loopback SSH relay tunnel sees and controls all workstation sessions with live SSE updates, cold-session PTY wake on attach, bidirectional Reply/Stop/Archive, and isolated Git worktree creation under registered `workspaces` or `allowedRoots`.
+- Opening `/agent-board` directly on the workstation (pure local mode, without `AGENT_BOARD_REMOTE_URL`) displays and controls **all** sessions — both locally started sessions and remotely created sessions.
+- A laptop connected over LAN or a double-loopback SSH relay tunnel sees and controls all workstation sessions with live SSE updates, cold-session PTY wake on attach, bidirectional Reply/Stop/Archive, direct-`cwd` remote host launches under `$HOME` / `allowedRoots`, and optional worktree launches for registered `workspaces`.
 - The workstation reuses its native Node runtime, native `pi` CLI, and `~/.pi/agent` settings/models/extensions — no second Pi configuration or pinned older Pi version is required.
 
 For the multi-tenant isolated deployment model (separate `pi-board-executor` user and pinned Node/Pi bundle), see [REMOTE_PILOT.md](REMOTE_PILOT.md).
@@ -286,7 +286,7 @@ curl --fail-with-body -sS --cacert "$AGENT_BOARD_REMOTE_CA_FILE" \
   "$AGENT_BOARD_REMOTE_URL/v1/workspaces" | jq .
 ```
 
-In the laptop's `/agent-board` launch dialog, loaded remote workspaces appear first. To intentionally start a local session on the laptop while connected to the workstation, open the workspace picker (`workspace` field) and explicitly select **Local (this machine)**. In the list view, remote folders show `[<host>]` (from `AGENT_BOARD_REMOTE_LABEL` or `workerId`), remote rows display the `⇄` badge, and `/` filter supports `remote:true` / `local:true` to narrow mixed boards.
+In the laptop's `/agent-board` launch dialog, **Local (this machine)** is the default initial target and the last confirmed target is remembered across reopens. Selecting the remote workstation target (`<host> (remote host)`) launches sessions directly in the chosen remote `cwd` (without creating a Git worktree), while selecting a registered workspace creates an isolated worktree under `remote-worktrees/`. In the list view, remote folders show `[<host>]` (from `AGENT_BOARD_REMOTE_LABEL` or `workerId`), remote rows display the `⇄` badge, and `/` filter supports `remote:true` / `local:true` to narrow mixed boards.
 
 ## 6. Operations, limits, and instant rollback
 

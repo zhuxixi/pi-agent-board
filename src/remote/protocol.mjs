@@ -106,18 +106,9 @@ const PAYLOAD_VALIDATORS = {
 			requireBoundedAbsolutePath(body.repoPath, "repoPath");
 			return { prompt: requirePrompt(body.prompt), repoPath: body.repoPath, ...optionalLaunchPrefs(body) };
 		}
-		requireAllowedKeys(body, ["cwd", "prompt", "worktree", "model", "thinkingLevel"], ["cwd", "prompt"]);
+		requireAllowedKeys(body, ["cwd", "prompt", "model", "thinkingLevel"], ["cwd", "prompt"]);
 		requireBoundedAbsolutePath(body.cwd, "cwd");
-		const payload = { prompt: requirePrompt(body.prompt), cwd: body.cwd, ...optionalLaunchPrefs(body) };
-		if (body.worktree !== undefined) {
-			if (body.worktree !== true && body.worktree !== false) {
-				throw invalidPayload("worktree must be a boolean");
-			}
-			// Only an explicit `true` enters the fingerprinted payload so omitted
-			// `worktree` and `worktree: false` retry identically.
-			if (body.worktree === true) payload.worktree = true;
-		}
-		return payload;
+		return { prompt: requirePrompt(body.prompt), cwd: body.cwd, ...optionalLaunchPrefs(body) };
 	},
 	follow_up(body) {
 		requireAllowedKeys(body, ["prompt", "resumeInterrupted"], ["prompt"]);

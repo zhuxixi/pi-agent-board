@@ -138,20 +138,18 @@ test("A01: payload keys are validated per route", () => {
 	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: "relative/repo", prompt: "x" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: "/srv/\0bad", prompt: "x" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { repoPath: `/${"a".repeat(4096)}`, prompt: "x" } }), 400, "invalid_payload");
-	// Direct cwd create + optional worktree / model / thinkingLevel fields (issue #346).
+	// Direct cwd create + optional model / thinkingLevel fields (issues #346, #379).
 	const cwdDefault = parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "hi", model: "deepseek/deepseek-flash", thinkingLevel: "max" } });
 	assert.equal(cwdDefault.kind, "create");
 	assert.equal(cwdDefault.target, "/home/u/notes");
 	assert.deepEqual(cwdDefault.payload, { prompt: "hi", cwd: "/home/u/notes", model: "deepseek/deepseek-flash", thinkingLevel: "max" });
-	const cwdExplicitFalse = parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "hi", worktree: false, model: "deepseek/deepseek-flash", thinkingLevel: "max" } });
-	assert.equal(requestFingerprint(cwdDefault), requestFingerprint(cwdExplicitFalse));
-	const cwdWorktree = parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "hi", worktree: true } });
-	assert.deepEqual(cwdWorktree.payload, { prompt: "hi", cwd: "/home/u/notes", worktree: true });
-	assert.notEqual(requestFingerprint(cwdDefault), requestFingerprint(cwdWorktree));
+	// Removed `worktree` option is explicitly rejected on cwd create (issue #379).
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "hi", worktree: true } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "hi", worktree: false } }), 400, "invalid_payload");
+	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", worktree: "yes" } }), 400, "invalid_payload");
 	const wsWithPrefs = parseRequest({ ...base, body: { workspaceId: "ws1", prompt: "x", model: "ollama/glm-5.3:cloud", thinkingLevel: "high" } });
 	assert.deepEqual(wsWithPrefs.payload, { prompt: "x", model: "ollama/glm-5.3:cloud", thinkingLevel: "high" });
 	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "relative/dir", prompt: "x" } }), 400, "invalid_payload");
-	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", worktree: "yes" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", model: "no-slash" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", model: "a/b c" } }), 400, "invalid_payload");
 	assertApiProblem(() => parseRequest({ ...base, body: { cwd: "/home/u/notes", prompt: "x", model: "a/b\x1b[31m" } }), 400, "invalid_payload");

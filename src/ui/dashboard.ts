@@ -89,7 +89,7 @@ type LaunchModel = {
 };
 type LaunchChoice = { model: LaunchModel; thinkingLevel?: ThinkingLevel };
 type LaunchPicker = "cwd" | "model" | "thinking" | "workspace" | null;
-type LaunchField = "start" | "workspace" | "cwd" | "worktree" | "model" | "thinking" | "action";
+type LaunchField = "start" | "workspace" | "cwd" | "model" | "thinking" | "action";
 
 interface RemoteHostLaunchContext {
 	homeDir?: string;
@@ -157,7 +157,6 @@ interface LaunchState {
 	remoteHomeDir: string | null;
 	remoteCwd: string;
 	remoteCwdOverridden: boolean;
-	remoteWorktree: boolean;
 	remoteFavorites: CwdCandidate[];
 	remoteChoices: LaunchChoice[];
 	remoteScopeSource: "scoped" | "all";
@@ -179,7 +178,6 @@ export interface DashboardDeps {
 			text: string,
 			opts?: {
 				cwd?: string;
-				worktree?: boolean;
 				workspaceId?: string;
 				repoPath?: string;
 				model?: string | null;
@@ -1025,10 +1023,6 @@ export class DashboardComponent implements Component {
 			return;
 		}
 		if (field === "cwd") return this.openLaunchPicker("cwd");
-		if (field === "worktree") {
-			launch.remoteWorktree = !launch.remoteWorktree;
-			return;
-		}
 		if (field === "model") return this.openLaunchPicker("model", "");
 		if (field === "thinking") {
 			const target = this.currentLaunchTarget(launch);
@@ -1312,7 +1306,6 @@ export class DashboardComponent implements Component {
 		if (target.target === "remote-host") {
 			this.submitDispatch({
 				cwd: launch.remoteCwd,
-				worktree: launch.remoteWorktree,
 				model: launch.remoteModel ? canonicalModelRef(launch.remoteModel) : null,
 				thinkingLevel: launch.remoteThinking,
 				attach: launch.action === "attach",
@@ -1388,7 +1381,6 @@ export class DashboardComponent implements Component {
 			remoteHomeDir: null,
 			remoteCwd: "",
 			remoteCwdOverridden: false,
-			remoteWorktree: false,
 			remoteFavorites: [],
 			remoteChoices: [],
 			remoteScopeSource: "all",
@@ -1483,7 +1475,6 @@ export class DashboardComponent implements Component {
 		next.remoteHomeDir = prev.remoteHomeDir;
 		next.remoteCwd = prev.remoteCwd;
 		next.remoteCwdOverridden = prev.remoteCwdOverridden;
-		next.remoteWorktree = prev.remoteWorktree;
 		next.remoteFavorites = prev.remoteFavorites;
 		next.remoteChoices = prev.remoteChoices;
 		next.remoteScopeSource = prev.remoteScopeSource;
@@ -1579,7 +1570,6 @@ export class DashboardComponent implements Component {
 
 	private submitDispatch(launchOpts?: {
 		cwd?: string;
-		worktree?: boolean;
 		model?: string | null;
 		thinkingLevel?: ThinkingLevel | null;
 		attach?: boolean;
@@ -1628,7 +1618,6 @@ export class DashboardComponent implements Component {
 		const launchThinking = launchOpts?.thinkingLevel !== undefined
 			? launchOpts.thinkingLevel
 			: (isRemoteDispatch ? (this.launch?.remoteThinking ?? null) : (this.launch?.thinking ?? this.deps.currentThinkingLevel));
-		const launchWorktree = launchOpts?.worktree === true;
 		// Clear synchronously, BEFORE the async dispatch: closes the double-submit
 		// window — a second Enter during the coordinator round-trip (mark_queued
 		// lands before the runner spawns, issue #91) must not re-dispatch.
@@ -1644,7 +1633,6 @@ export class DashboardComponent implements Component {
 			if (launchTarget.target === "remote-host" && this.deps.remoteBackend) {
 				return this.deps.remoteBackend.dispatch(text, {
 					cwd: launchCwd,
-					...(launchWorktree ? { worktree: true } : {}),
 					...(launchModel ? { model: launchModel } : {}),
 					...(launchThinking ? { thinkingLevel: launchThinking } : {}),
 				});
@@ -2579,9 +2567,8 @@ export class DashboardComponent implements Component {
 				: (launch.remoteLoading ? "(loading…)" : "default");
 			const remoteThinkingLabel = launch.remoteLoading && !launch.remoteHostSupported ? "(loading…)" : launch.remoteThinking;
 			lines.push(this.renderLaunchField(inner, 2, `cwd       ${remoteCwdLabel}`, activeField === "cwd"));
-			lines.push(this.renderLaunchField(inner, 3, `worktree  ${launch.remoteWorktree ? "on (isolated git worktree)" : "off (direct cwd)"}`, activeField === "worktree"));
-			lines.push(this.renderLaunchField(inner, 4, `model     ${remoteModelLabel}`, activeField === "model"));
-			lines.push(this.renderLaunchField(inner, 5, `thinking  ${remoteThinkingLabel}`, activeField === "thinking"));
+			lines.push(this.renderLaunchField(inner, 3, `model     ${remoteModelLabel}`, activeField === "model"));
+			lines.push(this.renderLaunchField(inner, 4, `thinking  ${remoteThinkingLabel}`, activeField === "thinking"));
 		} else {
 			const wsDisplay = selectedWs?.displayName ?? (isRemoteWorkspace ? target.workspaceId : "workspace");
 			const readonlyCwd = isRemoteWorkspace

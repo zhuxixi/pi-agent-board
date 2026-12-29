@@ -84,7 +84,6 @@ export function createAdmissionService({ store, executor, now = Date.now, afterA
 				prompt: input.prompt,
 				...(input.repoRoot ? { repoRoot: input.repoRoot } : {}),
 				...(input.cwd ? { cwd: input.cwd } : {}),
-				...(input.worktree === true ? { worktree: true } : {}),
 				...(input.model ? { model: input.model } : {}),
 				...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
 			},

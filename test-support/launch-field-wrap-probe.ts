@@ -127,11 +127,11 @@ try {
 	await new Promise((resolve) => setTimeout(resolve, 15));
 	hostUnified.handleInput(UP); // 1 -> 0 Start
 	const hostUnifiedSequence = [hostUnified.launch.fieldIndex];
-	for (let i = 0; i < 6; i++) hostUnified.handleInput(DOWN); // 0 -> 1..6 (action)
+	for (let i = 0; i < 5; i++) hostUnified.handleInput(DOWN); // 0 -> 1..5 (action)
 	hostUnifiedSequence.push(hostUnified.launch.fieldIndex);
-	hostUnified.handleInput(DOWN); // 6 -> 0 Start
+	hostUnified.handleInput(DOWN); // 5 -> 0 Start
 	hostUnifiedSequence.push(hostUnified.launch.fieldIndex);
-	hostUnified.handleInput(UP); // 0 -> 6 action
+	hostUnified.handleInput(UP); // 0 -> 5 action
 	hostUnifiedSequence.push(hostUnified.launch.fieldIndex);
 	const hostUnifiedRenderedFields = hostUnified.renderLaunch(120);
 	hostUnified.dispose();
@@ -150,7 +150,7 @@ try {
 		remoteShowsModelDefaultPlaceholder: remoteRenderedFields.some((line: string) => line.includes("(remote host default)")),
 		remoteLeaksLocalRoot: remoteRenderedFields.some((line: string) => line.includes(root)),
 		hostUnifiedSequence,
-		hostUnifiedRendersWorktree: hostUnifiedRenderedFields.some((line: string) => line.includes("worktree  off (direct cwd)")),
+		hostUnifiedRendersWorktree: hostUnifiedRenderedFields.some((line: string) => line.includes("worktree")),
 		hostUnifiedRendersRemoteCwd: hostUnifiedRenderedFields.some((line: string) => line.includes("~/proj")),
 		hostUnifiedRendersRemoteModel: hostUnifiedRenderedFields.some((line: string) => line.includes("deepseek/deepseek-flash")),
 	}));

@@ -503,7 +503,6 @@ export function createRemoteBackend({
 				return mutate("create", null, {
 					cwd: opts.cwd,
 					prompt: text,
-					...(opts.worktree === true ? { worktree: true } : {}),
 					...prefs,
 				});
 			}
