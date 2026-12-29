@@ -155,10 +155,8 @@ try {
 	await waitFor(() => copies() > mixedCopies, 3000);
 	checks.mixedCopies = copies() === mixedCopies + 1;
 	checks.mixedForwardedOnlyReport = forwardedExactly(mixedFrames, "\x1b[I");
-	// The pending-click window (DOUBLE_CLICK_MS = 260) is what used to wipe the selection: nothing to
-	// await here, so this wait is the assertion's own window.
-	await sleep(400);
-	checks.selectionSurvivesMixed = selectionPresent();
+	// Issue #250: copy-on-release clears the highlight immediately once copied.
+	checks.selectionClearedAfterMixedCopy = !selectionPresent();
 
 	// A3 case 2: report FIRST, release after, still ONE read.
 	const reportFirstCopies = copies();

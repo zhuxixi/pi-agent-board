@@ -22,11 +22,13 @@ test("attach legacy drag: a motion-less press→release copies; clicks still beh
 	// A2
 	assert.equal(p.motionlessOsc52, "fake pi ready", "a motion-less drag must copy the selected line via OSC 52");
 	assert.equal(p.motionlessPrimary, "fake pi ready", "the copy must also mirror into X11 PRIMARY");
-	assert.equal(p.motionlessSelectionSurvives, true, "the selection must survive the 260 ms pending-click timer");
+	assert.equal(p.motionlessSelectionClearedImmediately, true, "copy-on-release must clear the selection highlight immediately (issue #250)");
+	assert.equal(p.motionlessSelectionCleared, true, "the selection must remain cleared past the 260 ms pending-click window");
 	assert.equal(p.motionlessForwardedInput, false, "mouse events must never be forwarded to the child as input");
 	// A3
 	assert.equal(p.movefulOsc52, "fake pi ready", "the move-ful drag must copy the same text");
 	assert.equal(p.movefulOsc52, p.motionlessOsc52, "both drag shapes must produce the same payload");
+	assert.equal(p.movefulSelectionClearedImmediately, true, "move-ful copy-on-release must clear the selection highlight immediately (issue #250)");
 	// A4
 	assert.equal(p.clickPressedSelection, true, "the press must create a selection (otherwise this case is vacuous)");
 	assert.equal(p.clickOsc52, null, "a stationary click must not copy");

@@ -7,11 +7,11 @@ import { join } from "node:path";
 const ROOT_DIR = fileURLToPath(new URL("../", import.meta.url));
 const SCENARIO = join(ROOT_DIR, "test-support", "pty-attach-mixed-input-scenario.ts");
 
-// Component-level coverage (issue #189): the REAL PtyAttachComponent against a REAL runner socket
-// and a fake PTY. Asserts that a read mixing mouse reports with terminal reports is dispatched per
-// segment: the gesture still copies (OSC 52) and keeps its selection, no raw mouse bytes reach the
-// child, a spontaneous report clears neither selection nor viewport, and the mid-read detach guard
-// stops the rest of the read.
+// Component-level coverage (issue #189, updated for #250): the REAL PtyAttachComponent against a
+// REAL runner socket and a fake PTY. Asserts that a read mixing mouse reports with terminal reports
+// is dispatched per segment: the gesture still copies (OSC 52) and clears its selection on release,
+// no raw mouse bytes reach the child, a spontaneous report clears neither an active drag selection
+// nor the viewport, and the mid-read detach guard stops the rest of the read.
 test("attach mixed input: per-segment dispatch keeps copy/selection/viewport; reports pass through", () => {
 	const out = execFileSync(process.execPath, ["--experimental-transform-types", SCENARIO], {
 		encoding: "utf8",
@@ -40,7 +40,7 @@ test("attach mixed input: per-segment dispatch keeps copy/selection/viewport; re
 		"reportOnlyKeepsSelection",
 		"reportOnlyNoCopy",
 		"sawContent",
-		"selectionSurvivesMixed",
+		"selectionClearedAfterMixedCopy",
 		"viewportKeptOnReport",
 		"wheelMixedForwardedOnlyReport",
 		"wheelScrolledInMixedRead",
