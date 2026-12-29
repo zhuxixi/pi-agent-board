@@ -26,7 +26,7 @@ const methods = new Map([
 	["readEventsAfter", ([input]) => session(input) && (typeof input.cursor === "string" || input.cursor === null)],
 	["resolveAllowedRepo", ([repoPath]) => typeof repoPath === "string" && repoPath.length > 0 && repoPath.length <= 4096 && !repoPath.includes("\0")],
 	["resolveAllowedDir", ([dirPath, opts]) => typeof dirPath === "string" && dirPath.length > 0 && dirPath.length <= 4096 && !dirPath.includes("\0")
-		&& (opts === undefined || (record(opts) && (opts.requireGitRepo === undefined || typeof opts.requireGitRepo === "boolean")))],
+		&& (opts === undefined || (record(opts) && (opts.requireGitRepo === undefined || opts.requireGitRepo === false)))],
 	["hostLaunchContext", ([input]) => options(input)
 		&& (input?.cwd === undefined || (typeof input.cwd === "string" && input.cwd.length > 0 && input.cwd.length <= 4096 && !input.cwd.includes("\0")))],
 	["listHostDirs", ([input]) => record(input)

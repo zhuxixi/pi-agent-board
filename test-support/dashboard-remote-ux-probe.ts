@@ -229,9 +229,9 @@ try {
 
 	dashboard.dispose();
 
-	// 7. Host-unified remote launch dialog (issues #346, #351): defaults to Local (this machine) on fresh root,
+	// 7. Host-unified remote launch dialog (issues #346, #351, #379): defaults to Local (this machine) on fresh root,
 	// switches to remote host for remote favorites & live dir browse, project-scoped remote models/thinking,
-	// worktree toggle, remembers remote target across reopen, and switches back to Local cleanly.
+	// direct cwd launch (no worktree toggle), remembers remote target across reopen, and switches back to Local cleanly.
 	const hostRoot = mkdtempSync(join(tmpdir(), "dashboard-host-ux-"));
 	const hostContextCwds: Array<string | undefined> = [];
 	const hostDirPrefixes: string[] = [];
@@ -332,10 +332,8 @@ try {
 	await sleep(30);
 	const hostDialogAfterRemoteCwd = hostDash.renderLaunch(120).join("\n");
 
-	// Toggle worktree (field 3) -> on, and toggle action (field 6) -> start & attach, then launch!
-	hostDash.launch.fieldIndex = 3;
-	hostDash.activateLaunchField();
-	hostDash.launch.fieldIndex = 6;
+	// Toggle action (field 5) -> start & attach, then launch!
+	hostDash.launch.fieldIndex = 5;
 	hostDash.activateLaunchField();
 	hostDash.confirmLaunch();
 	await sleep(20);
