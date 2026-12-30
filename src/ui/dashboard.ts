@@ -218,6 +218,10 @@ export class DashboardComponent implements Component {
 	private orderedIds: string[] = [];
 	private selectedId: string | null = null;
 	private selectedSection: SectionState | null = null;
+	/** Monotonic counter bumped only on user-driven navigation/filter/focus changes
+	 *  (issue #304): lets async demote callbacks distinguish a mid-flight poll
+	 *  refresh() from actual user navigation. */
+	private navEpoch = 0;
 	private foldedSections = new Set<SectionState>();
 	private listTargets: ListTarget[] = [];
 	private selectedBodyLine = 0;
@@ -272,6 +276,7 @@ export class DashboardComponent implements Component {
 			this.input = this.editor.getExpandedText();
 			if (this.mode === "filter") {
 				this.filterQuery = text;
+				this.navEpoch += 1;
 				this.refresh();
 			}
 		};
@@ -357,6 +362,7 @@ export class DashboardComponent implements Component {
 		if (!target) return;
 		this.selectedId = target;
 		this.selectedSection = null;
+		this.navEpoch += 1;
 		// Defer like every other prewarm entry point: a burst of `h` presses must
 		// spawn at most one host, for the resting selection (prewarm-schedule.mjs).
 		this.schedulePrewarm();
@@ -437,6 +443,7 @@ export class DashboardComponent implements Component {
 		const target = targets[next];
 		this.selectedId = target.kind === "row" ? target.id : null;
 		this.selectedSection = target.kind === "section" ? target.state : null;
+		this.navEpoch += 1;
 		if (this.selectedId) this.schedulePrewarm();
 		else this.cancelPrewarm();
 	}
@@ -460,6 +467,7 @@ export class DashboardComponent implements Component {
 		// hidden session as the target of attach/delete/hold actions.
 		this.selectedId = null;
 		this.selectedSection = state;
+		this.navEpoch += 1;
 		this.refresh();
 		try {
 			saveFoldedSections(this.deps.root, this.foldedSections);
@@ -1563,6 +1571,7 @@ export class DashboardComponent implements Component {
 	private clearFilter(): void {
 		this.setInput("");
 		this.filterQuery = "";
+		this.navEpoch += 1;
 		this.refresh();
 		this.mode = "list";
 		this.notifyInputState("Filter cleared — NORMAL mode", "muted");
@@ -1670,7 +1679,11 @@ export class DashboardComponent implements Component {
 				}
 			}
 			const nextRowKey = "rowKey" in res && typeof res.rowKey === "string" ? res.rowKey : undefined;
-			this.selectedId = (nextRowKey ?? res.viewId) ?? this.selectedId;
+			const createdKey = nextRowKey ?? res.viewId;
+			if (createdKey) {
+				this.selectedId = createdKey;
+				this.navEpoch += 1;
+			}
 			if (launchOpts?.attach && res.viewId) {
 				if (isRemoteDispatch) {
 					this.done({ action: "attach", viewId: res.viewId, stopFirst: false, remote: true, ...(nextRowKey ? { rowKey: nextRowKey } : {}) });
@@ -1763,16 +1776,15 @@ export class DashboardComponent implements Component {
 		this.pending = {
 			prompt: `Mark "${row.meta.name}" as done? (y/N)`,
 			onYes: () => {
-				// Issue #254 & #370: use rowKey(row) so remote rows anchor properly.
+				// Issue #254, #304 & #370: use rowKey(row) so remote rows anchor properly.
+				// Capture only when the list cursor currently sits on this row (peek repeats
+				// act on peekId while selectedId is parked elsewhere); compare navEpoch so a
+				// mid-flight poll refresh() is never mistaken for user navigation.
 				const key = rowKey(row);
-				const anchor = this.capturePositionAnchor(key);
+				const anchor = this.selectedId === key ? this.capturePositionAnchor(key) : null;
+				const epochBefore = this.navEpoch;
 				void this.markCompleted(row).then((res) => {
-					// Read the cursor BEFORE refresh(): a j/k during the round-trip moved it
-					// already, and refresh() re-anchors selectedId off the demoted row in the
-					// active-filter case — so the comparison must see the pre-refresh value.
-					// Peek mode acts on peekId, so a peek repeat is "moved" and skips the
-					// anchor but must still refresh.
-					const moved = this.selectedId !== key;
+					const moved = this.navEpoch !== epochBefore;
 					if (!res.ok) this.notice(res.error ?? "Mark done failed", "error");
 					else this.notice("Marked done", "info");
 					this.refresh();
@@ -1791,9 +1803,12 @@ export class DashboardComponent implements Component {
 		if (!row) return;
 		const holding = row.state?.semanticState === "holding";
 		if (!holding && isAgentBusy(row)) return this.notice("Wait for the active run to finish before placing on hold", "warn");
-		// Issue #254 & #370: remember the slot before the state command moves the row.
+		// Issue #254, #304 & #370: remember the slot before the state command moves the row.
+		// Only anchor when the list cursor sits on this row (a second hold from peek acts on
+		// peekId while selectedId is already parked on the neighbor).
 		const key = rowKey(row);
-		const anchor = this.capturePositionAnchor(key);
+		const anchor = this.selectedId === key ? this.capturePositionAnchor(key) : null;
+		const epochBefore = this.navEpoch;
 		const run = row.meta.remote
 			? (holding
 				? (this.deps.remoteBackend?.clearHoldView?.(row.meta.id) ?? { ok: false, error: "Remote host does not support hold" })
@@ -1806,12 +1821,9 @@ export class DashboardComponent implements Component {
 				return;
 			}
 			this.notice(holding ? "Resumed — needs instructions" : "On hold", "info");
-			// The command is async IPC; a j/k (or a new peek target) during the
-			// round-trip moved the cursor already — never override that newer choice.
-			// Read it BEFORE refresh(): refresh() re-anchors selectedId off the demoted
-			// row in the active-filter case. Peek mode acts on peekId, so a peek repeat
-			// is "moved" and skips the anchor but must still refresh.
-			const moved = this.selectedId !== key;
+			// Compare navEpoch rather than selectedId so a mid-flight poll refresh()
+			// (active filter or folded section) cannot defeat the anchor (issue #304).
+			const moved = this.navEpoch !== epochBefore;
 			this.refresh();
 			if (!moved) this.applyPositionAnchor(anchor);
 		});
@@ -1839,13 +1851,11 @@ export class DashboardComponent implements Component {
 				const anchor = Number.isFinite(topmost)
 					? this.capturePositionAnchor(this.orderedIds[topmost], doneIds)
 					: null;
-				// The cursor the batch was confirmed from; a j/k during the round-trip
-				// moves it, and the anchor must not override that newer choice.
-				const cursorBefore = this.selectedId;
+				// Capture navEpoch before the async round-trip: a mid-flight poll refresh()
+				// does not bump it, whereas user navigation does (issue #304).
+				const epochBefore = this.navEpoch;
 				void Promise.resolve(this.deps.service.markCompletedMany?.(doneIds) ?? { ok: true, completed: 0, skipped: doneIds.length, completedIds: [] }).then((res) => {
-					// Read the cursor BEFORE refresh(): refresh() re-anchors selectedId off
-					// a demoted row in the active-filter case.
-					const moved = this.selectedId !== cursorBefore;
+					const moved = this.navEpoch !== epochBefore;
 					if (!res.ok) this.notice("Mark done failed", "error");
 					else this.notice(`Moved ${res.completed} to Done${res.skipped ? ` · skipped ${res.skipped}` : ""}${localRows.length !== rows.length ? ` · excluded ${rows.length - localRows.length} remote` : ""}`, "info");
 					this.refresh();
@@ -2022,6 +2032,7 @@ export class DashboardComponent implements Component {
 		const next = ((idx + delta) % len + len) % len;
 		this.peekId = this.orderedIds[next];
 		this.selectedId = this.peekId;
+		this.navEpoch += 1;
 	}
 
 	private attachSelected(): void {

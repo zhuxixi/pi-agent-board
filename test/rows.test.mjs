@@ -351,6 +351,11 @@ test("neighborAfterRemoval: same slot semantics as the delete helper (issue #254
 		{ neighborId: "b", anchorIndex: 2 },
 		"Set input works and block removal prefers the previous surviving row",
 	);
+	assert.deepEqual(
+		neighborAfterRemoval(["a", "b", "c", "d"], ["c", "d"], "d"),
+		{ neighborId: "b", anchorIndex: 3 },
+		"backward scan skips removed rows preceding the anchor (issue #304)",
+	);
 });
 
 test("Issue #343: remote rows namespace folderKey, carry hostLabel, split local/remote folders, and filter via remote:/local:", () => {

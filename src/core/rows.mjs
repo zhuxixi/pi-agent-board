@@ -337,7 +337,7 @@ export function nextVisibleIdAfterRemoval(rows, id, now) {
  * @param {readonly string[]} orderedIds visible row ids in board order
  * @param {Iterable<string>} removedIds ids that will leave their positions
  * @param {string} anchorId the id whose slot must be kept
- * @returns {{ neighborId: string | null, anchorIndex: number } | null} null when anchorId is not visible
+ * @returns {{ neighborId: string | null, anchorIndex: number } | null} null when anchorId is not visible; anchorIndex indexes the pre-removal orderedIds order
  */
 export function neighborAfterRemoval(orderedIds, removedIds, anchorId) {
 	const anchorIndex = orderedIds.indexOf(anchorId);

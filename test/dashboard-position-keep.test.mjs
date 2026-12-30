@@ -91,3 +91,30 @@ test("A7: the batch anchor follows board order, not selection order", () => {
 test("A13: a batch that completed nothing leaves the cursor alone", () => {
 	assert.equal(report.batchAllSkipped.selectedId, "v3");
 });
+
+test("issue #304: d+y into a folded Done section clears selectedSection and keeps the slot", () => {
+	assert.equal(report.doneIntoFolded.selectedId, "v4");
+	assert.equal(report.doneIntoFolded.selectedSection, null, "applyPositionAnchor must clear folded section focus");
+	assert.ok(!report.doneIntoFolded.orderedIds.includes("v3"), "completed row must be hidden inside the folded Done section");
+});
+
+test("issue #304: a mid-flight poll refresh under an active filter does not defeat the anchor", () => {
+	assert.equal(report.pollRaceFiltered.midFlightSelectedId, "v1", "poll refresh must actually jump to orderedIds[0] first (otherwise race is vacuous)");
+	assert.equal(report.pollRaceFiltered.selectedId, "v4", "navEpoch guard must still apply the anchor after the poll refresh");
+	assert.ok(!report.pollRaceFiltered.orderedIds.includes("v3"));
+});
+
+test("issue #304: a mid-flight poll refresh into a folded Done section does not defeat the anchor", () => {
+	assert.equal(report.pollRaceFoldedDone.midFlightSelectedId, null, "poll refresh must first drop selectedId onto the folded section");
+	assert.equal(report.pollRaceFoldedDone.midFlightSelectedSection, "completed");
+	assert.equal(report.pollRaceFoldedDone.selectedId, "v4");
+	assert.equal(report.pollRaceFoldedDone.selectedSection, null);
+});
+
+test("issue #304: real user navigation during the IPC round-trip skips the anchor while still refreshing", () => {
+	assert.equal(report.userMovedDuringRoundTrip.selectedId, "v2", "user's k press must not be overridden by the stale anchor");
+	assert.ok(
+		report.userMovedDuringRoundTrip.orderedIds.indexOf("v3") > report.userMovedDuringRoundTrip.orderedIds.indexOf("v5"),
+		"refresh() must still run so v3 reflects its new On hold grouping",
+	);
+});
