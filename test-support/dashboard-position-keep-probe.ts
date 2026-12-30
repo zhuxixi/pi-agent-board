@@ -6,6 +6,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveFoldedSections } from "../src/core/dashboard-prefs.mjs";
 import { createService } from "../src/runtime/service.mjs";
 import { createView } from "../src/core/store.mjs";
 import { DashboardComponent } from "../src/ui/dashboard.ts";
@@ -45,8 +46,9 @@ function priv(dash: DashboardComponent): Priv {
 // Every scenario gets its own root: seeding goes through the real service
 // commands (clearHoldView / holdView), so the disk state stays the source of
 // truth and nothing has to be faked in the row view.
-async function makeEnv(count: number): Promise<Env> {
+async function makeEnv(count: number, folded: string[] = []): Promise<Env> {
 	const root = mkdtempSync(join(tmpdir(), "agentview-position-keep-"));
+	if (folded.length > 0) saveFoldedSections(root, new Set(folded));
 	const ids = Array.from({ length: count }, (_, i) => `v${i + 1}`);
 	for (const id of ids) createView(root, { id, name: id, cwd: root });
 	const service = createService({
@@ -92,7 +94,7 @@ async function waitFor(pred: () => boolean, ms = 5000): Promise<boolean> {
 
 function cursor(dash: DashboardComponent, extra: Record<string, unknown> = {}): Record<string, unknown> {
 	const p = priv(dash);
-	return { selectedId: p.selectedId, orderedIds: [...p.orderedIds], mode: p.mode, ...extra };
+	return { selectedId: p.selectedId, selectedSection: p.selectedSection, orderedIds: [...p.orderedIds], mode: p.mode, ...extra };
 }
 
 const report: Record<string, unknown> = {};
@@ -101,9 +103,10 @@ const report: Record<string, unknown> = {};
 {
 	const env = await makeEnv(5);
 	select(env.dash, "v3");
+	const demotedId = priv(env.dash).selectedId;
 	env.dash.handleInput("h");
 	await waitFor(() => priv(env.dash).selectedId === "v4");
-	report.holdMiddle = cursor(env.dash, { demotedId: "v3" });
+	report.holdMiddle = cursor(env.dash, { demotedId });
 	env.dash.dispose();
 }
 
@@ -134,9 +137,10 @@ const report: Record<string, unknown> = {};
 	await env.service.holdView("v4");
 	env.dash.refresh();
 	select(env.dash, "v3");
+	const demotedId = priv(env.dash).selectedId;
 	env.dash.handleInput("h");
 	await waitFor(() => priv(env.dash).selectedId === "v4");
-	report.unhold = cursor(env.dash, { demotedId: "v3" });
+	report.unhold = cursor(env.dash, { demotedId });
 	env.dash.dispose();
 }
 
@@ -157,9 +161,10 @@ const report: Record<string, unknown> = {};
 	priv(env.dash).filterQuery = "s:idle";
 	env.dash.refresh();
 	select(env.dash, "v3");
+	const demotedId = priv(env.dash).selectedId;
 	env.dash.handleInput("h");
 	await waitFor(() => priv(env.dash).selectedId === "v4");
-	report.holdFiltered = cursor(env.dash, { demotedId: "v3" });
+	report.holdFiltered = cursor(env.dash, { demotedId });
 	env.dash.dispose();
 }
 
@@ -167,24 +172,25 @@ const report: Record<string, unknown> = {};
 {
 	const env = await makeEnv(5);
 	select(env.dash, "v3");
+	const demotedId = priv(env.dash).selectedId;
 	env.dash.handleInput(" "); // space opens peek
 	env.dash.handleInput("h");
 	await waitFor(() => priv(env.dash).selectedId === "v4");
-	report.holdPeek = cursor(env.dash, { peekId: priv(env.dash).peekId, demotedId: "v3" });
+	report.holdPeek = cursor(env.dash, { peekId: priv(env.dash).peekId, demotedId });
 	env.dash.dispose();
 }
 
-// A10b: a second distinct demote from peek must still refresh the board. The
-// guard sees `moved` (the list cursor sits on v4, peek still targets v3) and
-// correctly skips the anchor, but refresh() has to run so the grouping is not
-// left stale until the next poll tick.
+// A10b: a second distinct demote from peek must still refresh the board. At
+// capture time the list cursor sits on v4 while peek still targets v3, so no
+// anchor is captured (selectedId !== key), yet refresh() still runs so the
+// grouping is not left stale until the next poll tick.
 {
 	const env = await makeEnv(5);
 	select(env.dash, "v3");
 	env.dash.handleInput(" "); // space opens peek on v3
 	env.dash.handleInput("h"); // hold v3 from peek — the list cursor moves to v4
 	await waitFor(() => priv(env.dash).selectedId === "v4");
-	env.dash.handleInput("h"); // unhold v3 from peek — guard sees moved, refresh must run
+	env.dash.handleInput("h"); // unhold v3 from peek — no anchor captured, refresh must run
 	await waitFor(() => priv(env.dash).orderedIds.indexOf("v3") < priv(env.dash).orderedIds.indexOf("v4"));
 	report.peekRepeat = cursor(env.dash, { peekId: priv(env.dash).peekId });
 	env.dash.dispose();
@@ -204,10 +210,11 @@ const report: Record<string, unknown> = {};
 {
 	const env = await makeEnv(5);
 	select(env.dash, "v3");
+	const demotedId = priv(env.dash).selectedId;
 	env.dash.handleInput("d");
 	env.dash.handleInput("y");
 	await waitFor(() => priv(env.dash).selectedId === "v4");
-	report.doneMiddle = cursor(env.dash, { demotedId: "v3" });
+	report.doneMiddle = cursor(env.dash, { demotedId });
 	env.dash.dispose();
 }
 
@@ -260,6 +267,12 @@ const report: Record<string, unknown> = {};
 {
 	const env = await makeEnv(5);
 	select(env.dash, "v5");
+	const origMarkMany = env.service.markCompletedMany?.bind(env.service);
+	let observedDoneIds: string[] = [];
+	env.service.markCompletedMany = (async (ids: string[]) => {
+		observedDoneIds = [...ids];
+		return origMarkMany ? origMarkMany(ids) : { ok: true, completed: 0, skipped: ids.length, completedIds: [] };
+	}) as typeof env.service.markCompletedMany;
 	env.dash.handleInput("m");
 	env.dash.handleInput(" ");
 	env.dash.handleInput("k");
@@ -269,7 +282,83 @@ const report: Record<string, unknown> = {};
 	env.dash.handleInput("d");
 	env.dash.handleInput("y");
 	await waitFor(() => priv(env.dash).selectedId === "v3");
-	report.batchBoardOrder = cursor(env.dash, { doneIds: ["v5", "v2"] });
+	report.batchBoardOrder = cursor(env.dash, { doneIds: observedDoneIds });
+	env.dash.dispose();
+}
+
+// Issue #304: folded-section recovery clears selectedSection and restores row focus.
+{
+	const env = await makeEnv(5, ["completed"]);
+	select(env.dash, "v3");
+	env.dash.handleInput("d");
+	env.dash.handleInput("y");
+	await waitFor(() => priv(env.dash).selectedId === "v4" && priv(env.dash).selectedSection === null);
+	report.doneIntoFolded = cursor(env.dash);
+	env.dash.dispose();
+}
+
+// Issue #304: mid-flight poll refresh under active filter moves selectedId to orderedIds[0],
+// but navEpoch is unchanged so the anchor still restores v4 when the IPC promise settles.
+{
+	const env = await makeEnv(5);
+	priv(env.dash).filterQuery = "s:idle";
+	env.dash.refresh();
+	select(env.dash, "v3");
+	const origHold = env.service.holdView.bind(env.service);
+	let midFlightSelectedId: string | null = null;
+	env.service.holdView = (async (id: string) => {
+		const res = await origHold(id);
+		// Simulate the 700 ms poll observing the write before the command callback runs.
+		env.dash.refresh();
+		midFlightSelectedId = priv(env.dash).selectedId;
+		return res;
+	}) as typeof env.service.holdView;
+	env.dash.handleInput("h");
+	await waitFor(() => priv(env.dash).flash !== null);
+	report.pollRaceFiltered = cursor(env.dash, { midFlightSelectedId });
+	env.dash.dispose();
+}
+
+// Issue #304: mid-flight poll refresh with a folded Done section parks focus on the folded
+// section header (selectedId = null, selectedSection = "completed"); once the IPC settles,
+// the anchor clears selectedSection and restores v4.
+{
+	const env = await makeEnv(5, ["completed"]);
+	select(env.dash, "v3");
+	const origDone = env.service.markCompleted.bind(env.service);
+	let midFlightSelectedId: string | null = "unset";
+	let midFlightSelectedSection: string | null = null;
+	env.service.markCompleted = (async (id: string) => {
+		const res = await origDone(id);
+		env.dash.refresh();
+		midFlightSelectedId = priv(env.dash).selectedId;
+		midFlightSelectedSection = priv(env.dash).selectedSection;
+		return res;
+	}) as typeof env.service.markCompleted;
+	env.dash.handleInput("d");
+	env.dash.handleInput("y");
+	await waitFor(() => priv(env.dash).flash !== null);
+	report.pollRaceFoldedDone = cursor(env.dash, { midFlightSelectedId, midFlightSelectedSection });
+	env.dash.dispose();
+}
+
+// Issue #304: real user navigation (k) during an async IPC round-trip bumps navEpoch,
+// so the callback still refreshes grouping but does NOT override the user's newer choice.
+{
+	const env = await makeEnv(5);
+	select(env.dash, "v3");
+	const origHold = env.service.holdView.bind(env.service);
+	let releaseHold!: () => void;
+	const holdGate = new Promise<void>((resolve) => { releaseHold = resolve; });
+	env.service.holdView = (async (id: string) => {
+		await holdGate;
+		return origHold(id);
+	}) as typeof env.service.holdView;
+	env.dash.handleInput("h");
+	env.dash.handleInput("k"); // user moves to v2 while holdView is in flight
+	releaseHold();
+	await waitFor(() => priv(env.dash).flash !== null);
+	report.userMovedDuringRoundTrip = cursor(env.dash);
 	env.dash.dispose();
 }
 
