@@ -11,6 +11,7 @@ import {
 	resizeJiggleSize,
 	resolveAttachMouseAction,
 	resolveAttachWheelRoute,
+	resolveFullscreenLinkClick,
 	resolvePasteSelectionSource,
 	resolveWheelLines,
 	sameMousePoint,
@@ -261,6 +262,47 @@ test("isFullscreenSelectionEnd: only the left button's release/click ends a full
 	for (const [type, button] of cases) {
 		assert.equal(isFullscreenSelectionEnd(ev(type, button)), false, `${type}/${button}`);
 	}
+});
+
+test("resolveFullscreenLinkClick classifies single left clicks and rejects drags/multi-clicks (issue #195)", () => {
+	// Plain single left-click (0-based -> 1-based, debounced)
+	assert.deepEqual(
+		resolveFullscreenLinkClick({ type: "click", button: "left", x: 10, y: 1, shift: false, alt: false, ctrl: false, clickCount: 1 }),
+		{ row: 2, col: 11, immediate: false },
+	);
+	// Missing clickCount defaults to 1
+	assert.deepEqual(
+		resolveFullscreenLinkClick({ type: "click", button: "left", x: 0, y: 0 }),
+		{ row: 1, col: 1, immediate: false },
+	);
+	// Ctrl or Alt modifier opens immediately (even if combined with Shift)
+	assert.deepEqual(
+		resolveFullscreenLinkClick({ type: "click", button: "left", x: 4, y: 2, ctrl: true, alt: false, shift: false, clickCount: 1 }),
+		{ row: 3, col: 5, immediate: true },
+	);
+	assert.deepEqual(
+		resolveFullscreenLinkClick({ type: "click", button: "left", x: 4, y: 2, ctrl: false, alt: true, shift: true, clickCount: 1 }),
+		{ row: 3, col: 5, immediate: true },
+	);
+	// Plain Shift+click is reserved for selection extension
+	assert.equal(
+		resolveFullscreenLinkClick({ type: "click", button: "left", x: 4, y: 2, shift: true, alt: false, ctrl: false, clickCount: 1 }),
+		null,
+	);
+	// Double/triple clicks never open links
+	assert.equal(resolveFullscreenLinkClick({ type: "click", button: "left", x: 4, y: 2, clickCount: 2 }), null);
+	assert.equal(resolveFullscreenLinkClick({ type: "click", button: "left", x: 4, y: 2, clickCount: 3 }), null);
+	// Non-click events and non-left buttons are ignored
+	assert.equal(resolveFullscreenLinkClick({ type: "press", button: "left", x: 4, y: 2 }), null);
+	assert.equal(resolveFullscreenLinkClick({ type: "release", button: "left", x: 4, y: 2 }), null);
+	assert.equal(resolveFullscreenLinkClick({ type: "drag", button: "left", x: 4, y: 2 }), null);
+	assert.equal(resolveFullscreenLinkClick({ type: "click", button: "right", x: 4, y: 2, clickCount: 1 }), null);
+	assert.equal(resolveFullscreenLinkClick({ type: "click", button: "middle", x: 4, y: 2, clickCount: 1 }), null);
+	// Invalid coordinates are rejected
+	assert.equal(resolveFullscreenLinkClick({ type: "click", button: "left", x: -1, y: 2, clickCount: 1 }), null);
+	assert.equal(resolveFullscreenLinkClick({ type: "click", button: "left", x: 2, y: -1, clickCount: 1 }), null);
+	assert.equal(resolveFullscreenLinkClick({ type: "click", button: "left", x: Number.NaN, y: 2, clickCount: 1 }), null);
+	assert.equal(resolveFullscreenLinkClick(null), null);
 });
 
 

@@ -281,6 +281,39 @@ export function isFullscreenSelectionEnd(event) {
 }
 
 /**
+ * Issue #195: classify a normalized pi-tui fullscreen mouse event as a
+ * link-open candidate on the attach surface.
+ *
+ * Only single left-clicks (`type === "click"`, `button === "left"`,
+ * `clickCount === 1`) qualify; multi-clicks (`clickCount > 1`), drag releases,
+ * other buttons, and plain Shift+click (reserved for selection extension) return
+ * `null` so pi's fullscreen selection keeps working undisturbed.
+ *
+ * Coordinates are converted from pi-tui's 0-based component-local `(x, y)` to
+ * the 1-based `(row, col)` convention used by `mousePointForEvent`.
+ * Modifier-assisted clicks (`ctrl` or `alt`) set `immediate: true` so the caller
+ * opens immediately without waiting out the double-click debounce window.
+ *
+ * @param {{ type?: string, button?: string, x?: number, y?: number, shift?: boolean, alt?: boolean, ctrl?: boolean, clickCount?: number } | null | undefined} event
+ * @returns {{ row: number, col: number, immediate: boolean } | null}
+ */
+export function resolveFullscreenLinkClick(event) {
+	if (!event || event.type !== "click" || event.button !== "left") return null;
+	const clickCount = event.clickCount ?? 1;
+	if (clickCount !== 1) return null;
+	const immediate = event.ctrl === true || event.alt === true;
+	if (event.shift === true && !immediate) return null;
+	if (typeof event.x !== "number" || typeof event.y !== "number") return null;
+	if (!Number.isFinite(event.x) || !Number.isFinite(event.y)) return null;
+	if (event.x < 0 || event.y < 0) return null;
+	return {
+		row: Math.floor(event.y) + 1,
+		col: Math.floor(event.x) + 1,
+		immediate,
+	};
+}
+
+/**
  * Issue #169: whether the attach surface should manage the OUTER terminal's
  * mouse mode. Only in regular TUI mode — in fullscreen, TuiAltScreen owns
  * mouse reporting (asserted once at startup, never re-asserted), so any write

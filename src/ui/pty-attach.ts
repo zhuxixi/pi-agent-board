@@ -23,7 +23,7 @@ import { createSafeTrailingClassifier } from "../core/attach-view-proof.mjs";
 import { backgroundRgbFromTerminalColors, buildSettleSchemePatch, colorSchemeForBackgroundRgb, extractOscQuerySequences, resolveProbeApi, toColorSchemeReport } from "../core/terminal-query-sequences.mjs";
 import { REPLY_GUARD_WINDOW_MS, createReplyGuard, isReplyGuardEnabled } from "../core/terminal-reply-guard.mjs";
 import { createFullscreenSelectionSettler } from "../core/fullscreen-selection.mjs";
-import { clampInt, encodeWheelReport, fullscreenMouseEnableSequence, historyFloorAfterHydrate, hydrateOverflowed, isFullscreenSelectionEnd, resolveAttachMouseAction, resolveAttachWheelRoute, resolvePasteSelectionSource, resolveWheelLines, sameMousePoint, scrollableHistoryLines, scrollViewportTop, selectionDragScrollLines, selectionReleaseIsDrag, shouldOwnOuterMouseMode, splitAttachInput, wheelScrollLinesUp } from "../core/pty-scroll.mjs";
+import { clampInt, encodeWheelReport, fullscreenMouseEnableSequence, historyFloorAfterHydrate, hydrateOverflowed, isFullscreenSelectionEnd, resolveAttachMouseAction, resolveAttachWheelRoute, resolveFullscreenLinkClick, resolvePasteSelectionSource, resolveWheelLines, sameMousePoint, scrollableHistoryLines, scrollViewportTop, selectionDragScrollLines, selectionReleaseIsDrag, shouldOwnOuterMouseMode, splitAttachInput, wheelScrollLinesUp } from "../core/pty-scroll.mjs";
 
 export type PtyAttachResult = { action: "detached" } | { action: "closed"; exitCode?: number | null } | { action: "delete" };
 
@@ -148,6 +148,8 @@ export interface PtyAttachOptions {
 	/** Issue #376: opt in to the retired frame-witness readiness path (default:
 	 *  false in production, or true when AGENT_BOARD_ENABLE_FRAME_WITNESS=1). */
 	useFrameWitness?: boolean;
+	/** Issue #195: injectable external link opener (default: openExternalTarget). */
+	openExternal?: (target: string) => boolean;
 }
 
 /** Issue #284 attach-lifecycle clock seam: `now` plus a scheduler pair. The
@@ -950,6 +952,30 @@ export class PtyAttachComponent implements Component {
 			this.clearSelection();
 			this.forwardWheelToChild(wheelLinesUp, event);
 			return { handled: true, render: false };
+		}
+		// Issue #195: cancel any pending first-click link open as soon as a new
+		// left press starts (e.g. the second press of a double-click word selection).
+		if (event.type === "press" && event.button === "left") {
+			this.clearPendingClick();
+		}
+		// Issue #195: under pi >= 1.0 fullscreen TUI, TuiAltScreen dispatches a
+		// `click` event only for stationary left-releases that were neither drags
+		// nor already opened by TuiAltScreen's own OSC-8 openUrl handler. Resolve
+		// plain-text URLs and OSC-8 targets here while leaving non-link clicks and
+		// drags to fall through to pi's selection and copy-on-select pipeline.
+		const linkClick = resolveFullscreenLinkClick(event);
+		if (linkClick && this.canInteractWithTerminalBody()) {
+			const point = this.mousePointForEvent(linkClick.row, linkClick.col, false);
+			const target = point ? this.linkAtPoint(point) : null;
+			if (point && target) {
+				if (linkClick.immediate) {
+					this.clearPendingClick();
+					(this.opts.openExternal ?? openExternalTarget)(target);
+				} else {
+					this.schedulePendingClick(point);
+				}
+				return { handled: true, render: false };
+			}
 		}
 		const nativePasteEnabled = process.env.AGENT_BOARD_ATTACH_NATIVE_PASTE !== "0";
 		// Issue #172 + #258: observe the gesture; the shared settler owns the
@@ -2833,9 +2859,16 @@ export class PtyAttachComponent implements Component {
 		return true;
 	}
 
+	private canInteractWithTerminalBody(): boolean {
+		if (this.closed) return false;
+		if (this.modernCommittedMode() && this.emptyResetPending) return false;
+		if (this.showHydrateOverflowRecovery()) return this.recoveryViewValid();
+		return !this.attaching && this.receivedOutput;
+	}
+
 	private openLinkAtPoint(point: MousePoint): boolean {
 		const target = this.linkAtPoint(point);
-		return target ? openExternalTarget(target) : false;
+		return target ? (this.opts.openExternal ?? openExternalTarget)(target) : false;
 	}
 
 	private linkAtPoint(point: MousePoint): string | null {
