@@ -16,6 +16,7 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { appendLine, readJson } from "../src/core/atomic.mjs";
+import { attachUtf8LineReader } from "../src/core/json-line-reader.mjs";
 import { createRunStatus, finalizeRun, reduceEvent } from "../src/core/events.mjs";
 import { encodePromptForCliArg } from "../src/core/prompt-transport.mjs";
 import { createStopLatch } from "../src/core/stop-latch.mjs";
@@ -336,7 +337,6 @@ async function bootstrapRun({ root, viewId, runId, config, status, meta, evidenc
 	};
 
 	// ---- stdout: JSON event stream -----------------------------------------
-	let buffer = "";
 	const onLine = (line) => {
 		const trimmed = line.trim();
 		if (!trimmed) return;
@@ -356,17 +356,14 @@ async function bootstrapRun({ root, viewId, runId, config, status, meta, evidenc
 		if (statusChanged || evidenceChanged) scheduleFlush();
 	};
 
-	worker.stdout.on("data", (chunk) => {
-		const text = chunk.toString();
-		try {
-			appendLine(stdoutLog, text.replace(/\n$/, ""));
-		} catch {
-			/* ignore raw-log failures */
-		}
-		buffer += text;
-		const lines = buffer.split("\n");
-		buffer = lines.pop() ?? "";
-		for (const line of lines) onLine(line);
+	const stdoutReader = attachUtf8LineReader(worker.stdout, onLine, {
+		onText: (text) => {
+			try {
+				appendLine(stdoutLog, text.replace(/\n$/, ""));
+			} catch {
+				/* ignore raw-log failures */
+			}
+		},
 	});
 
 	worker.stderr.on("data", (chunk) => {
@@ -423,7 +420,7 @@ async function bootstrapRun({ root, viewId, runId, config, status, meta, evidenc
 	});
 
 	worker.on("close", async (code) => {
-		if (buffer.trim()) onLine(buffer);
+		stdoutReader.flush();
 		if (flushTimer) {
 			clearTimeout(flushTimer);
 			flushTimer = null;
@@ -800,22 +797,16 @@ function runOneShot(command, args, timeoutMs = 20000) {
 	return new Promise((resolve) => {
 		let out = "";
 		const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, env: { ...process.env, AGENT_BOARD_NO_SWEEP: "1" } });
-		let buf = "";
-		child.stdout.on("data", (c) => {
-			buf += c.toString();
-			const lines = buf.split("\n");
-			buf = lines.pop() ?? "";
-			for (const line of lines) {
-				try {
-					const e = JSON.parse(line);
-					if (e?.type === "message_end" && e.message?.role === "assistant") {
-						for (const b of e.message.content ?? []) {
-							if (b.type === "text") out += b.text;
-						}
+		attachUtf8LineReader(child.stdout, (line) => {
+			try {
+				const e = JSON.parse(line);
+				if (e?.type === "message_end" && e.message?.role === "assistant") {
+					for (const b of e.message.content ?? []) {
+						if (b.type === "text") out += b.text;
 					}
-				} catch {
-					/* ignore */
 				}
+			} catch {
+				/* ignore */
 			}
 		});
 		child.on("close", () => resolve(out));

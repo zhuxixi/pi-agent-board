@@ -12,6 +12,7 @@
 import { createConnection } from "node:net";
 import { lstatSync } from "node:fs";
 import { classifyProbeResult } from "./host-coordination.mjs";
+import { attachUtf8LineReader } from "./json-line-reader.mjs";
 import { resolveTestMs } from "./test-knobs.mjs";
 
 /** Default probe timeout. */
@@ -65,7 +66,6 @@ export function probeHost(socketPath, opts = {}) {
 		/** @type {any} */ let socket;
 		/** @type {NodeJS.Timeout|null} */ let timer = null;
 		let settled = false;
-		let buffer = "";
 		/** @type {ProbeResult} */ let result;
 
 		const finish = () => {
@@ -119,15 +119,13 @@ export function probeHost(socketPath, opts = {}) {
 			}
 		});
 
-		socket.on("data", (chunk) => {
-			if (settled) return;
-			buffer += chunk.toString("utf8");
-			const newline = buffer.indexOf("\n");
-			if (newline < 0) return;
-			const line = buffer.slice(0, newline).trim();
+		attachUtf8LineReader(socket, (rawLine) => {
+			if (settled) return false;
+			const line = rawLine.trim();
 			const parsed = parseReply(line);
 			result = buildResultFromReply(parsed, expectedViewId, expectedInstanceId);
 			finish();
+			return false;
 		});
 
 		// A close before any data settles the probe as an error-path unknown.

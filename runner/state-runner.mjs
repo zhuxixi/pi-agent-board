@@ -8,6 +8,7 @@
  */
 import { spawn } from "node:child_process";
 import { readJson } from "../src/core/atomic.mjs";
+import { attachUtf8LineReader } from "../src/core/json-line-reader.mjs";
 import { appendDiagnostic } from "../src/core/diagnostics.mjs";
 import { applyAutoStateToStatus, applyAutoStateToViewState, autoStateEnabled, autoStateFromModelOrHeuristic, autoStateModel, buildAutoStatePrompt, heuristicAutoState, isManualVerdict } from "../src/core/auto-state.mjs";
 import { finalizeEvidence, readEvidence, summarizeEvidence, writeEvidence } from "../src/core/evidence.mjs";
@@ -170,25 +171,19 @@ function runOneShot(command, args, opts = {}) {
 		let out = "";
 		let settled = false;
 		const child = spawn(command, args, { cwd: opts.cwd, env: opts.env ?? process.env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-		let buf = "";
 		const finish = () => {
 			if (settled) return;
 			settled = true;
 			resolve(out);
 		};
-		child.stdout.on("data", (c) => {
-			buf += c.toString();
-			const lines = buf.split("\n");
-			buf = lines.pop() ?? "";
-			for (const line of lines) {
-				try {
-					const e = JSON.parse(line);
-					if (e?.type === "message_end" && e.message?.role === "assistant") {
-						for (const b of e.message.content ?? []) if (b.type === "text") out += b.text;
-					}
-				} catch {
-					/* ignore */
+		attachUtf8LineReader(child.stdout, (line) => {
+			try {
+				const e = JSON.parse(line);
+				if (e?.type === "message_end" && e.message?.role === "assistant") {
+					for (const b of e.message.content ?? []) if (b.type === "text") out += b.text;
 				}
+			} catch {
+				/* ignore */
 			}
 		});
 		child.on("close", finish);

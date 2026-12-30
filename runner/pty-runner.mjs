@@ -43,6 +43,7 @@ import { classifyClientHello, helloBookkeeping, CLIENT_ID_FRAME_REPORTER } from 
 import { createFrameStreamParser } from "../src/core/attach-frame-stream.mjs";
 import { createViewProofTracker } from "../src/core/attach-view-proof.mjs";
 import { createFrameWitnessSummaryScheduler } from "../src/core/frame-witness-update.mjs";
+import { attachUtf8LineReader } from "../src/core/json-line-reader.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { markRowFailedDirect } from "./pty-runner-legacy.mjs";
 import { ensureNodePtySpawnHelperExecutable } from "../src/core/pty-support.mjs";
@@ -702,13 +703,7 @@ function legacyMain(config) {
 			createTerminalSubscription({ model: terminalModel, send: (msg) => send(socket, msg), generation: GENERATION, viewProof: createViewProofSource(() => frameReporter) }),
 		);
 		socket.write(JSON.stringify({ type: "hello", status: host, editorEmpty, generation: GENERATION }) + "\n");
-		let buffer = "";
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) handleClientLine(line, socket);
-		});
+		attachUtf8LineReader(socket, (line) => handleClientLine(line, socket));
 		socket.on("close", () => {
 			clients.delete(socket);
 			editorReporters.delete(socket);
@@ -1387,13 +1382,7 @@ async function ownedMain(config) {
 			);
 			socket.write(JSON.stringify({ type: "hello", status: host, editorEmpty, generation: GENERATION }) + "\n");
 			broadcast({ type: "status", status: host, generation: GENERATION });
-			let buffer = "";
-			socket.on("data", (chunk) => {
-				buffer += chunk.toString("utf8");
-				const lines = buffer.split("\n");
-				buffer = lines.pop() ?? "";
-				for (const line of lines) handleClientLine(line, socket);
-			});
+			attachUtf8LineReader(socket, (line) => handleClientLine(line, socket));
 			socket.on("close", () => {
 				clients.delete(socket);
 				editorReporters.delete(socket);

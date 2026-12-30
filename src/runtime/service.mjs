@@ -37,6 +37,7 @@ import { ensureCoordinator, sendStateCommand, coordinatorDisabled } from "../cor
 import { createDesyncEpisodeThrottle, rereadPair, statusRevisionDesynced } from "../core/status-consistency.mjs";
 import { commandRejectDiagnostic } from "../core/state-commands.mjs";
 import { HOST_PROBE_RETRY_MS, probeHost } from "../core/host-probe.mjs";
+import { attachUtf8LineReader } from "../core/json-line-reader.mjs";
 import * as P from "../core/paths.mjs";
 import {
 	claimHost,
@@ -3406,7 +3407,6 @@ function reconcileQueryCommand(socketPath, commandId, opts = {}) {
 	const { viewId, instanceId, clientId = "service", connect = createConnection, timeoutMs = HOST_INPUT_ACK_TIMEOUT_MS } = opts;
 	return new Promise((resolve) => {
 		let settled = false;
-		let buffer = "";
 		/** @type {import("node:net").Socket|null} */
 		let socket = null;
 		const finish = (verdict) => {
@@ -3431,19 +3431,15 @@ function reconcileQueryCommand(socketPath, commandId, opts = {}) {
 				finish("unavailable");
 			}
 		});
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) {
-				if (!line.trim()) continue;
-				let msg;
-				try { msg = JSON.parse(line); } catch { continue; }
-				if (msg?.type !== "reconcile_result") continue;
-				const unresolved = Array.isArray(msg.unresolved) ? msg.unresolved : [];
-				finish(unresolved.some((u) => u?.commandId === commandId) ? "accepted_unknown" : "reconciled_clean");
-				return;
-			}
+		attachUtf8LineReader(socket, (line) => {
+			if (settled) return false;
+			if (!line.trim()) return;
+			let msg;
+			try { msg = JSON.parse(line); } catch { return; }
+			if (msg?.type !== "reconcile_result") return;
+			const unresolved = Array.isArray(msg.unresolved) ? msg.unresolved : [];
+			finish(unresolved.some((u) => u?.commandId === commandId) ? "accepted_unknown" : "reconciled_clean");
+			return false;
 		});
 		socket.on("error", () => finish("unavailable"));
 		socket.on("close", () => finish("unavailable"));
@@ -3478,7 +3474,6 @@ function sendHostInputStaged(socketPath, text, opts = {}) {
 	const { viewId, instanceId } = opts;
 	return new Promise((resolve) => {
 		let settled = false;
-		let buffer = "";
 		let helloSeen = false;
 		let sawAccepted = false;
 		/** @type {import("node:net").Socket|null} */
@@ -3507,55 +3502,55 @@ function sendHostInputStaged(socketPath, text, opts = {}) {
 			finish({ ok: false, error: err instanceof Error ? err.message : String(err), retryable: true });
 			return;
 		}
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) {
-				if (!line.trim()) continue;
-				let msg;
-				try { msg = JSON.parse(line); } catch { continue; }
-				if (!helloSeen) {
-					if (msg?.type !== "hello") continue; // wait for the capability answer
-					helloSeen = true;
-					try {
-						if (typeof msg.generation === "string" && msg.generation) {
-							socket.write(JSON.stringify({ type: "input", durable: true, commandId, clientId, seq: 1, viewId, instanceId, data: text }) + "\n");
-						} else {
-							// Pre-lifecycle runner: legacy requestId contract, same bytes.
-							socket.write(JSON.stringify({ type: "input", requestId: commandId, data: text }) + "\n");
-						}
-					} catch (err) {
-						finish({ ok: false, error: err instanceof Error ? err.message : String(err), retryable: true });
+		attachUtf8LineReader(socket, (line) => {
+			if (settled) return false;
+			if (!line.trim()) return;
+			let msg;
+			try { msg = JSON.parse(line); } catch { return; }
+			if (!helloSeen) {
+				if (msg?.type !== "hello") return; // wait for the capability answer
+				helloSeen = true;
+				try {
+					if (typeof msg.generation === "string" && msg.generation) {
+						socket.write(JSON.stringify({ type: "input", durable: true, commandId, clientId, seq: 1, viewId, instanceId, data: text }) + "\n");
+					} else {
+						// Pre-lifecycle runner: legacy requestId contract, same bytes.
+						socket.write(JSON.stringify({ type: "input", requestId: commandId, data: text }) + "\n");
 					}
-					continue;
+				} catch (err) {
+					finish({ ok: false, error: err instanceof Error ? err.message : String(err), retryable: true });
+					return false;
 				}
-				if (msg?.type === "cmd_ack" && msg.commandId === commandId) {
-					if (msg.stage === "applied") finish({ ok: true, applied: true });
-					if (msg.stage === "accepted") {
-						sawAccepted = true;
-						// accepted → applied is synchronous runner-side (Task 2 ruling 4);
-						// a dropped socket between them is resolved by the deadline's query.
-					}
-					continue;
-				}
-				if (msg?.type === "input_ack" && msg.requestId === commandId) {
-					// Legacy fallback answer on this same connection.
-					finish({ ok: true });
-					return;
-				}
-				if (msg?.type === "error") {
-					const code = msg.code ?? msg.message ?? "host_error";
-					if (code === "command_failed") {
-						// Taxonomy: reconcile by commandId before any retry decision.
-						resolveByReconcile(code);
-						return;
-					}
-					finish({ ok: false, error: code, retryable: code !== "envelope_invalid" });
-					return;
-				}
-				// hello/status/output lines are ignored — keep waiting.
+				return;
 			}
+			if (msg?.type === "cmd_ack" && msg.commandId === commandId) {
+				if (msg.stage === "applied") {
+					finish({ ok: true, applied: true });
+					return false;
+				}
+				if (msg.stage === "accepted") {
+					sawAccepted = true;
+					// accepted → applied is synchronous runner-side (Task 2 ruling 4);
+					// a dropped socket between them is resolved by the deadline's query.
+				}
+				return;
+			}
+			if (msg?.type === "input_ack" && msg.requestId === commandId) {
+				// Legacy fallback answer on this same connection.
+				finish({ ok: true });
+				return false;
+			}
+			if (msg?.type === "error") {
+				const code = msg.code ?? msg.message ?? "host_error";
+				if (code === "command_failed") {
+					// Taxonomy: reconcile by commandId before any retry decision.
+					resolveByReconcile(code);
+					return false;
+				}
+				finish({ ok: false, error: code, retryable: code !== "envelope_invalid" });
+				return false;
+			}
+			// hello/status/output lines are ignored — keep waiting.
 		});
 		socket.on("error", (err) => {
 			const code = /** @type {NodeJS.ErrnoException} */ (err).code;
@@ -3605,7 +3600,6 @@ export function sendHostInput(socketPath, text, opts = {}) {
 	const connect = opts.connect ?? createConnection;
 	return new Promise((resolve) => {
 		let settled = false;
-		let buffer = "";
 		/** @type {import("node:net").Socket|null} */
 		let socket = null;
 		const finish = (result) => {
@@ -3630,25 +3624,21 @@ export function sendHostInput(socketPath, text, opts = {}) {
 				finish({ ok: false, error: err instanceof Error ? err.message : String(err), retryable: true });
 			}
 		});
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) {
-				if (!line.trim()) continue;
-				let msg;
-				try { msg = JSON.parse(line); } catch { continue; }
-				if (msg?.type === "input_ack" && (requestId == null || msg.requestId === requestId)) {
-					finish({ ok: true });
-					return;
-				}
-				if (msg?.type === "error") {
-					// e.g. {type:"error", code:"host_starting", requestId} while the child boots.
-					finish({ ok: false, error: msg.code ?? msg.message ?? "host_error", retryable: true });
-					return;
-				}
-				// hello/status/output lines are ignored — keep waiting for the ack.
+		attachUtf8LineReader(socket, (line) => {
+			if (settled) return false;
+			if (!line.trim()) return;
+			let msg;
+			try { msg = JSON.parse(line); } catch { return; }
+			if (msg?.type === "input_ack" && (requestId == null || msg.requestId === requestId)) {
+				finish({ ok: true });
+				return false;
 			}
+			if (msg?.type === "error") {
+				// e.g. {type:"error", code:"host_starting", requestId} while the child boots.
+				finish({ ok: false, error: msg.code ?? msg.message ?? "host_error", retryable: true });
+				return false;
+			}
+			// hello/status/output lines are ignored — keep waiting for the ack.
 		});
 		socket.on("error", (err) => {
 			const code = /** @type {NodeJS.ErrnoException} */ (err).code;

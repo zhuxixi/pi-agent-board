@@ -22,6 +22,7 @@ import { createSafeTrailingClassifier } from "../core/attach-view-proof.mjs";
 import { backgroundRgbFromTerminalColors, buildSettleSchemePatch, colorSchemeForBackgroundRgb, extractOscQuerySequences, resolveProbeApi, toColorSchemeReport } from "../core/terminal-query-sequences.mjs";
 import { REPLY_GUARD_WINDOW_MS, createReplyGuard, isReplyGuardEnabled } from "../core/terminal-reply-guard.mjs";
 import { createFullscreenSelectionSettler } from "../core/fullscreen-selection.mjs";
+import { createUtf8TextCollector } from "../core/json-line-reader.mjs";
 import { clampInt, encodeWheelReport, fullscreenMouseEnableSequence, historyFloorAfterHydrate, hydrateOverflowed, isFullscreenSelectionEnd, resolveAttachMouseAction, resolveAttachWheelRoute, resolvePasteSelectionSource, resolveWheelLines, sameMousePoint, scrollableHistoryLines, scrollViewportTop, selectionDragScrollLines, selectionReleaseIsDrag, shouldOwnOuterMouseMode, splitAttachInput, wheelScrollLinesUp } from "../core/pty-scroll.mjs";
 
 export type PtyAttachResult = { action: "detached" } | { action: "closed"; exitCode?: number | null } | { action: "delete" };
@@ -2882,7 +2883,7 @@ export class PtyAttachComponent implements Component {
 		if (process.env.AGENT_BOARD_ATTACH_NATIVE_PASTE === "0") return;
 		try {
 			const child = spawn("xclip", ["-o", "-selection", resolvePasteSelectionSource(process.env.AGENT_BOARD_ATTACH_PASTE_SOURCE)], { stdio: ["ignore", "pipe", "ignore"] });
-			let out = "";
+			const collector = createUtf8TextCollector();
 			const timer = setTimeout(() => {
 				try {
 					child.kill("SIGKILL");
@@ -2891,11 +2892,12 @@ export class PtyAttachComponent implements Component {
 				}
 			}, 800);
 			child.stdout?.on("data", (chunk: Buffer) => {
-				out += chunk.toString("utf8");
+				collector.push(chunk);
 			});
 			child.on("error", () => clearTimeout(timer));
 			child.on("close", () => {
 				clearTimeout(timer);
+				const out = collector.end();
 				if (!this.closed && out) this.send({ type: "input", data: out });
 			});
 		} catch {

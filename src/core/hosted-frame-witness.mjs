@@ -9,6 +9,7 @@
  */
 import { createConnection } from "node:net";
 import { AttachFrameReporter } from "./attach-frame-reporter.mjs";
+import { attachUtf8LineReader } from "./json-line-reader.mjs";
 
 /**
  * Create a hosted frame-witness connection.
@@ -117,7 +118,7 @@ export function createHostedFrameWitnessSupervisor({
 	let stopped = false;
 	let backoffMs = initialBackoffMs;
 	let reconnectTimer = null;
-	/** @type {{ socket: any, reporter: any, installed: boolean, buffer: string, disposed: boolean } | null} */
+	/** @type {{ socket: any, reporter: any, installed: boolean, connected: boolean, disposed: boolean } | null} */
 	let active = null;
 
 	function teardownActive(reason, { graceful = false } = {}) {
@@ -195,7 +196,7 @@ export function createHostedFrameWitnessSupervisor({
 			return;
 		}
 		socket?.unref?.();
-		const cur = { socket, reporter: null, installed: false, connected: false, buffer: "", disposed: false };
+		const cur = { socket, reporter: null, installed: false, connected: false, disposed: false };
 		const reporter = makeReporter({
 			ui,
 			sessionEpoch,
@@ -222,36 +223,28 @@ export function createHostedFrameWitnessSupervisor({
 			cur.connected = true;
 			reporter.announce();
 		});
-		socket.on("data", (chunk) => {
-			if (active !== cur || cur.disposed) return;
-			cur.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-			let newline = cur.buffer.indexOf("\n");
-			while (newline >= 0) {
-				if (active !== cur || cur.disposed) return;
-				const line = cur.buffer.slice(0, newline);
-				cur.buffer = cur.buffer.slice(newline + 1);
-				try {
-					const message = JSON.parse(line);
-					if (message?.type === "frame_witness_enable") {
-						const negotiation = reporter.handleMessage(message);
-						if (negotiation.status === "enabled") {
-							backoffMs = initialBackoffMs;
-							if (!cur.installed) cur.installed = reporter.install();
-							if (reporter.state === "unsupported") {
-								stop("reporter-unsupported");
-								return;
-							}
-						} else if (negotiation.status === "unsupported") {
-							stop(`negotiation-unsupported:${negotiation.reason}`);
-							return;
+		attachUtf8LineReader(socket, (line) => {
+			if (active !== cur || cur.disposed) return false;
+			try {
+				const message = JSON.parse(line);
+				if (message?.type === "frame_witness_enable") {
+					const negotiation = reporter.handleMessage(message);
+					if (negotiation.status === "enabled") {
+						backoffMs = initialBackoffMs;
+						if (!cur.installed) cur.installed = reporter.install();
+						if (reporter.state === "unsupported") {
+							stop("reporter-unsupported");
+							return false;
 						}
-					} else if (message?.type === "frame_witness_intent") {
-						reporter.applyIntent(message);
+					} else if (negotiation.status === "unsupported") {
+						stop(`negotiation-unsupported:${negotiation.reason}`);
+						return false;
 					}
-				} catch {
-					/* malformed runner message: ignore, the capability stays as it is */
+				} else if (message?.type === "frame_witness_intent") {
+					reporter.applyIntent(message);
 				}
-				newline = cur.buffer.indexOf("\n");
+			} catch {
+				/* malformed runner message: ignore, the capability stays as it is */
 			}
 		});
 		socket.on("error", () => {

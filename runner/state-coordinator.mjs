@@ -63,6 +63,7 @@ import * as P from "../src/core/paths.mjs";
 import { readState, readStatus, writeState, writeStatus } from "../src/core/store.mjs";
 import { TRANSIENT_KINDS, decideStateTransition, validateCommand } from "../src/core/state-commands.mjs";
 import { COORDINATOR_PROTOCOL_VERSION } from "../src/core/coordinator-protocol.mjs";
+import { attachUtf8LineReader } from "../src/core/json-line-reader.mjs";
 
 /** In-memory processed-command ring size (FIFO). Beyond the journal, this covers
  *  idempotency when the journal prefix has already been GC'd away. */
@@ -309,13 +310,7 @@ async function main() {
 	let endpointCompromised = false;
 
 	const server = createServer((socket) => {
-		let buffer = "";
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) handleClientLine(line, socket);
-		});
+		attachUtf8LineReader(socket, (line) => handleClientLine(line, socket));
 		socket.on("error", () => {}); // client vanished mid-request; nothing to answer
 	});
 

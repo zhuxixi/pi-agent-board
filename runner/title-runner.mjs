@@ -8,6 +8,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { readJson } from "../src/core/atomic.mjs";
+import { attachUtf8LineReader } from "../src/core/json-line-reader.mjs";
 import { readMeta, writeMeta } from "../src/core/store.mjs";
 import { runTitleFlow } from "../src/core/title-flow.mjs";
 import { resolveTitleSettings, titlePrompt } from "../src/core/title.mjs";
@@ -55,22 +56,16 @@ function runOneShot(command, args, timeoutMs = 20000) {
 	return new Promise((resolve) => {
 		let out = "";
 		const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, env: { ...process.env, AGENT_BOARD_NO_SWEEP: "1" } });
-		let buf = "";
-		child.stdout.on("data", (c) => {
-			buf += c.toString();
-			const lines = buf.split("\n");
-			buf = lines.pop() ?? "";
-			for (const line of lines) {
-				try {
-					const e = JSON.parse(line);
-					if (e?.type === "message_end" && e.message?.role === "assistant") {
-						for (const b of e.message.content ?? []) {
-							if (b.type === "text") out += b.text;
-						}
+		attachUtf8LineReader(child.stdout, (line) => {
+			try {
+				const e = JSON.parse(line);
+				if (e?.type === "message_end" && e.message?.role === "assistant") {
+					for (const b of e.message.content ?? []) {
+						if (b.type === "text") out += b.text;
 					}
-				} catch {
-					/* ignore */
 				}
+			} catch {
+				/* ignore */
 			}
 		});
 		child.on("close", () => resolve(out));
