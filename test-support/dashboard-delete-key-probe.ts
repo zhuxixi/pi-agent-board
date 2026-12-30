@@ -232,8 +232,12 @@ const report: Record<string, unknown> = {};
 	// 240 cols: the hints line clips at narrow widths (pre-existing behavior);
 	// assert against the unclipped source string.
 	const hints = dash.render(240).join("\n");
+	// Issue #246: at 24 rows the help overlay is now a scrollable viewport with
+	// intact borders/footer, so capture full copy at 40 rows (matching vim-keys-wrap.ts).
+	tui.terminal.rows = 40;
 	d.mode = "help";
 	const help = dash.render(240).join("\n");
+	tui.terminal.rows = 24;
 	report.copy = { hints, help };
 	dash.dispose();
 }
