@@ -5,6 +5,32 @@ conventional commits by `scripts/release_helper.mjs`. Entries are
 forward-only: they begin with the first release after this file landed —
 for earlier history, see the git log and the pull-request list.
 
+## [0.16.0] - 2026-12-30
+
+### Features
+
+- **remote**: remove unused worktree launch option from Start session dialog (#380)
+
+### Fixes
+
+- **filter**: restore historical state aliases and fail closed on unknown s: tokens (#383)
+- **attach**: clear regular-mode selection highlight after copy-on-release (#381)
+- **attach**: replace production frame-witness gate with local sync readiness (#378)
+- **remote**: support holding (h) and marking done (d) on host-unified remote sessions (#371)
+- **runtime**: protect detached hosts with active external editors from warm-host eviction (#369)
+- **attach**: detect Pi 1.11+ external editor handoff via ?2004l (#368)
+- **bg**: guard active foreground turns from duplicate PTY host launch (#365)
+- **attach**: settle external-output sessions past proof and resize gates (#364)
+
+### Changes
+
+- add board-release skill and commit CI green triage plan (#382)
+- expose attach-entry-22 diagnostics and skip clean 200ms A4 under c8 (issue #325) (#375)
+- route .real frame-witness harnesses through openSocket (issue #311) (#374)
+- fix marker-failure race, restore legacy quarantine, and stream phase output (issue #372) (#373)
+
+[0.16.0]: https://github.com/zhuxixi/pi-agent-board/compare/v0.15.0...v0.16.0
+
 ## [0.15.0] - 2026-12-23
 
 ### Features
