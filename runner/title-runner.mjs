@@ -11,6 +11,7 @@ import { readJson } from "../src/core/atomic.mjs";
 import { readMeta, writeMeta } from "../src/core/store.mjs";
 import { runTitleFlow } from "../src/core/title-flow.mjs";
 import { resolveTitleSettings, titlePrompt } from "../src/core/title.mjs";
+import { attachJsonLineReader } from "../src/core/json-line-reader.mjs";
 
 function main() {
 	const configPath = process.argv[2];
@@ -55,25 +56,19 @@ function runOneShot(command, args, timeoutMs = 20000) {
 	return new Promise((resolve) => {
 		let out = "";
 		const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, env: { ...process.env, AGENT_BOARD_NO_SWEEP: "1" } });
-		let buf = "";
-		child.stdout.on("data", (c) => {
-			buf += c.toString();
-			const lines = buf.split("\n");
-			buf = lines.pop() ?? "";
-			for (const line of lines) {
-				try {
-					const e = JSON.parse(line);
-					if (e?.type === "message_end" && e.message?.role === "assistant") {
-						for (const b of e.message.content ?? []) {
-							if (b.type === "text") out += b.text;
-						}
+		const { reader } = attachJsonLineReader(child.stdout, {
+			onMessage: (e) => {
+				if (e?.type === "message_end" && e.message?.role === "assistant") {
+					for (const b of e.message.content ?? []) {
+						if (b.type === "text") out += b.text;
 					}
-				} catch {
-					/* ignore */
 				}
-			}
+			},
 		});
-		child.on("close", () => resolve(out));
+		child.on("close", () => {
+			reader.flush();
+			resolve(out);
+		});
 		child.on("error", () => resolve(""));
 		setTimeout(() => {
 			try {

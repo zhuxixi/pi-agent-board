@@ -33,6 +33,7 @@ import { isAlive } from "./pid.mjs";
 import { readProcessStartToken } from "./process-identity-probe.mjs";
 import * as P from "./paths.mjs";
 import { COORDINATOR_PROTOCOL_VERSION } from "./coordinator-protocol.mjs";
+import { attachJsonLineReader } from "./json-line-reader.mjs";
 
 const COORDINATOR_SCRIPT = fileURLToPath(
 	new URL("../../runner/state-coordinator.mjs", import.meta.url),
@@ -69,7 +70,6 @@ export function coordinatorDisabled() {
 function probeOnce(socketPath, connect, timeoutMs) {
 	return new Promise((resolve) => {
 		let settled = false;
-		let buffer = "";
 		/** @type {import("node:net").Socket|null} */
 		let socket = null;
 		const finish = (instanceId) => {
@@ -97,25 +97,17 @@ function probeOnce(socketPath, connect, timeoutMs) {
 				finish(null);
 			}
 		});
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) {
-				if (!line.trim()) continue;
-				try {
-					const msg = JSON.parse(line);
-					if (msg?.type === "pong" && typeof msg.instanceId === "string") {
-						finish({
-							instanceId: msg.instanceId,
-							protocolVersion: typeof msg.protocolVersion === "number" ? msg.protocolVersion : 1,
-						});
-						return;
-					}
-				} catch {
-					// malformed line — keep waiting for the pong
+		attachJsonLineReader(socket, {
+			shouldStop: () => settled,
+			onMessage: (msg) => {
+				if (msg?.type === "pong" && typeof msg.instanceId === "string") {
+					finish({
+						instanceId: msg.instanceId,
+						protocolVersion: typeof msg.protocolVersion === "number" ? msg.protocolVersion : 1,
+					});
+					return false;
 				}
-			}
+			},
 		});
 	});
 }
@@ -562,7 +554,6 @@ export async function sendStateCommand(root, command, opts = {}) {
 	return await new Promise((resolve) => {
 		let settled = false;
 		let wrote = false;
-		let buffer = "";
 		/** @type {import("node:net").Socket|null} */
 		let socket = null;
 		const finish = (result) => {
@@ -601,33 +592,24 @@ export async function sendStateCommand(root, command, opts = {}) {
 				finish({ status: "rejected", reason: "connection_failed", materializedRevision: 0 });
 			}
 		});
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) {
-				if (!line.trim()) continue;
-				let msg;
-				try {
-					msg = JSON.parse(line);
-				} catch {
-					continue; // malformed line — keep waiting for the result
-				}
+		attachJsonLineReader(socket, {
+			shouldStop: () => settled,
+			onMessage: (msg) => {
 				if (msg?.type === "state_command_result" && msg.commandId === commandId) {
 					finish({
 						status: msg.status === "applied" ? "applied" : "rejected",
 						reason: typeof msg.reason === "string" ? msg.reason : null,
 						materializedRevision: typeof msg.materializedRevision === "number" ? msg.materializedRevision : 0,
 					});
-					return;
+					return false;
 				}
 				if (msg?.type === "error") {
 					// Protocol misuse on our side — a definitive, non-journaled rejection.
 					finish({ status: "rejected", reason: `coordinator_error:${msg.message ?? "unknown"}`, materializedRevision: 0 });
-					return;
+					return false;
 				}
 				// pong/other lines are ignored — keep waiting for the matching result.
-			}
+			},
 		});
 	});
 }

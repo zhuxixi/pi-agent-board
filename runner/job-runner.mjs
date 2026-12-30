@@ -33,6 +33,7 @@ import { sendStateCommand, coordinatorDisabled } from "../src/core/coordinator-c
 import { commandRejectDiagnostic } from "../src/core/state-commands.mjs";
 import { legacyFollowupBootstrap, legacyPersistState, legacyPlanReadyStateWrite, legacyWriteState, legacyWriteStatus } from "./job-runner-legacy.mjs";
 import { buildApprovePlanPrompt, buildPlanChangesPrompt, buildPlanRequestPrompt } from "../src/core/steering-prompts.mjs";
+import { attachJsonLineReader, createJsonLineReader, createUtf8StreamDecoder } from "../src/core/json-line-reader.mjs";
 
 const WRITE_THROTTLE_MS = 250;
 
@@ -336,7 +337,6 @@ async function bootstrapRun({ root, viewId, runId, config, status, meta, evidenc
 	};
 
 	// ---- stdout: JSON event stream -----------------------------------------
-	let buffer = "";
 	const onLine = (line) => {
 		const trimmed = line.trim();
 		if (!trimmed) return;
@@ -355,22 +355,24 @@ async function bootstrapRun({ root, viewId, runId, config, status, meta, evidenc
 		const evidenceChanged = reduceEvidence(evidence, event, now);
 		if (statusChanged || evidenceChanged) scheduleFlush();
 	};
+	const stdoutDecoder = createUtf8StreamDecoder();
+	const stdoutReader = createJsonLineReader({ onLine });
+	const stderrDecoder = createUtf8StreamDecoder();
 
 	worker.stdout.on("data", (chunk) => {
-		const text = chunk.toString();
+		const text = stdoutDecoder.write(chunk);
+		if (!text) return;
 		try {
 			appendLine(stdoutLog, text.replace(/\n$/, ""));
 		} catch {
 			/* ignore raw-log failures */
 		}
-		buffer += text;
-		const lines = buffer.split("\n");
-		buffer = lines.pop() ?? "";
-		for (const line of lines) onLine(line);
+		stdoutReader.feed(text);
 	});
 
 	worker.stderr.on("data", (chunk) => {
-		const text = chunk.toString();
+		const text = stderrDecoder.write(chunk);
+		if (!text) return;
 		appendLine(stderrLog, text.replace(/\n$/, ""));
 		appendDiagnostic(root, viewId, { source: "runner", runId, level: "warn", code: "worker_stderr", message: "Worker wrote to stderr", details: { preview: text.slice(0, 300) } });
 	});
@@ -423,7 +425,21 @@ async function bootstrapRun({ root, viewId, runId, config, status, meta, evidenc
 	});
 
 	worker.on("close", async (code) => {
-		if (buffer.trim()) onLine(buffer);
+		const stdoutTail = stdoutDecoder.end();
+		if (stdoutTail) {
+			try {
+				appendLine(stdoutLog, stdoutTail.replace(/\n$/, ""));
+			} catch {
+				/* ignore raw-log failures */
+			}
+			stdoutReader.feed(stdoutTail);
+		}
+		stdoutReader.flush();
+		const stderrTail = stderrDecoder.end();
+		if (stderrTail) {
+			appendLine(stderrLog, stderrTail.replace(/\n$/, ""));
+			appendDiagnostic(root, viewId, { source: "runner", runId, level: "warn", code: "worker_stderr", message: "Worker wrote to stderr", details: { preview: stderrTail.slice(0, 300) } });
+		}
 		if (flushTimer) {
 			clearTimeout(flushTimer);
 			flushTimer = null;
@@ -800,25 +816,19 @@ function runOneShot(command, args, timeoutMs = 20000) {
 	return new Promise((resolve) => {
 		let out = "";
 		const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, env: { ...process.env, AGENT_BOARD_NO_SWEEP: "1" } });
-		let buf = "";
-		child.stdout.on("data", (c) => {
-			buf += c.toString();
-			const lines = buf.split("\n");
-			buf = lines.pop() ?? "";
-			for (const line of lines) {
-				try {
-					const e = JSON.parse(line);
-					if (e?.type === "message_end" && e.message?.role === "assistant") {
-						for (const b of e.message.content ?? []) {
-							if (b.type === "text") out += b.text;
-						}
+		const { reader } = attachJsonLineReader(child.stdout, {
+			onMessage: (e) => {
+				if (e?.type === "message_end" && e.message?.role === "assistant") {
+					for (const b of e.message.content ?? []) {
+						if (b.type === "text") out += b.text;
 					}
-				} catch {
-					/* ignore */
 				}
-			}
+			},
 		});
-		child.on("close", () => resolve(out));
+		child.on("close", () => {
+			reader.flush();
+			resolve(out);
+		});
 		child.on("error", () => resolve(""));
 		// Safety timeout so a hung summarizer never blocks finalization forever.
 		setTimeout(() => {
