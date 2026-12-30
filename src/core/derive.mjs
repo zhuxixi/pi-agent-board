@@ -15,7 +15,7 @@ import { firstSentence, truncate } from "./heuristics.mjs";
 /** @typedef {import("./types.mjs").RunStatus} RunStatus */
 /** @typedef {import("./types.mjs").SemanticState} SemanticState */
 
-const GENERIC_STATUS_TEXT = {
+export const GENERIC_STATUS_TEXT = {
 	queued: new Set(["Queued"]),
 	working: new Set(["Working", "Working…", "Running", "Running…"]),
 	needs_input: new Set(["Needs input", "Needs answer"]),

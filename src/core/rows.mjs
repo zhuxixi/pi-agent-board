@@ -3,7 +3,7 @@
  * semantic state, and filter them. No pi-tui / theme coupling (the dashboard component
  * applies colors); everything here is unit-tested.
  */
-import { normalizeGenericStatusText } from "./derive.mjs";
+import { GENERIC_STATUS_TEXT, normalizeGenericStatusText } from "./derive.mjs";
 import { baseName, relativeTime } from "./heuristics.mjs";
 import { GROUP_LABELS, GROUP_ORDER, SEMANTIC_STATES } from "./types.mjs";
 
@@ -374,15 +374,18 @@ function normalizeFolderKey(path) {
 
 /**
  * Parse a filter query into a state filter + free-text terms.
- * Supports `s:<state>` (state prefix), `pr:<number>` (exact PR reference),
+ * Supports `s:<state>` (state prefix across canonical names, display labels, and
+ * historical aliases), `pr:<number>` (exact PR reference),
  * `remote:true|false` / `local:true|false` (source filter),
  * and bare words (AND substring match).
  * @param {string} query
- * @returns {{ states: SemanticState[], terms: string[], prNumber: number|null, reviewReady: boolean, diagStalled: boolean, evidenceError: boolean, queued: boolean, steering: string|null, remote: boolean|null, sourceConflict: boolean }}
+ * @returns {{ states: SemanticState[], unknownStates: string[], terms: string[], prNumber: number|null, reviewReady: boolean, diagStalled: boolean, evidenceError: boolean, queued: boolean, steering: string|null, remote: boolean|null, sourceConflict: boolean }}
  */
 export function parseFilter(query) {
 	/** @type {Set<SemanticState>} */
 	const states = new Set();
+	/** @type {string[]} */
+	const unknownStates = [];
 	/** @type {string[]} */
 	const terms = [];
 	let reviewReady = false;
@@ -397,10 +400,17 @@ export function parseFilter(query) {
 		const m = /^s:(.+)$/i.exec(tok);
 		if (m) {
 			const want = normalizeStateToken(m[1]);
-			for (const s of SEMANTIC_STATES) {
-				const aliases = [s, GROUP_LABELS[s]];
-				if (aliases.some((alias) => matchesStateToken(alias, want))) states.add(s);
+			let matched = false;
+			if (want) {
+				for (const s of SEMANTIC_STATES) {
+					const aliases = [s, GROUP_LABELS[s], ...(GENERIC_STATUS_TEXT[s] ?? [])];
+					if (aliases.some((alias) => matchesStateToken(alias, want))) {
+						states.add(s);
+						matched = true;
+					}
+				}
 			}
+			if (!matched) unknownStates.push(m[1]);
 		} else if (/^pr:(?:#|!)?[1-9]\d*$/i.test(tok) && Number.isSafeInteger(Number(tok.replace(/^pr:(?:#|!)?/i, "")))) {
 			prNumber = Number(tok.replace(/^pr:(?:#|!)?/i, ""));
 		} else if (/^review:ready$/i.test(tok)) {
@@ -423,7 +433,7 @@ export function parseFilter(query) {
 	}
 	const sourceConflict = requireRemote && requireLocal;
 	const remote = sourceConflict ? null : (requireRemote ? true : (requireLocal ? false : null));
-	return { states: [...states], terms, prNumber, reviewReady, diagStalled, evidenceError, queued, steering, remote, sourceConflict };
+	return { states: [...states], unknownStates, terms, prNumber, reviewReady, diagStalled, evidenceError, queued, steering, remote, sourceConflict };
 }
 
 /** @param {string} value */
@@ -433,6 +443,7 @@ function normalizeStateToken(value) {
 
 /** @param {string} alias @param {string} want */
 function matchesStateToken(alias, want) {
+	if (!want) return false;
 	const normalized = normalizeStateToken(alias);
 	return normalized === want || normalized.startsWith(want);
 }
@@ -449,8 +460,8 @@ export function isFilterQuery(query) {
  * @returns {Row[]}
  */
 export function filterRows(rows, query) {
-	const { states, terms, prNumber, reviewReady, diagStalled, evidenceError, queued, steering, remote, sourceConflict } = parseFilter(query);
-	if (sourceConflict) return [];
+	const { states, unknownStates, terms, prNumber, reviewReady, diagStalled, evidenceError, queued, steering, remote, sourceConflict } = parseFilter(query);
+	if (sourceConflict || unknownStates.length > 0) return [];
 	if (states.length === 0 && terms.length === 0 && prNumber === null && !reviewReady && !diagStalled && !evidenceError && !queued && !steering && remote === null) return rows;
 	return rows.filter((row) => {
 		if (states.length > 0 && !states.includes(rowState(row))) return false;
