@@ -10,6 +10,7 @@ import { resolveAttachDeleteKey } from "../core/attach-delete.mjs";
 import { classifyProofInvalidFamily, classifyProofStatus, sanitizeViewProofEnumPair } from "../core/attach-recovery.mjs";
 import { resolveAttachDetachChord } from "../core/attach-detach.mjs";
 import { createAttachScreenOwnerState, installAttachScreenOwnerObservers } from "../core/attach-screen-owner.mjs";
+import { createUtf8StreamDecoder } from "../core/json-line-reader.mjs";
 import { createPtyKittyImages } from "../core/pty-kitty-images.mjs";
 import { findHttpUrlAtCells, findWordRangeAtCells } from "../core/pty-links.mjs";
 import { ATTACH_LOCAL_HARD_TIMEOUT_MS, ATTACH_LOCAL_NON_SYNC_SETTLE_MS, canPublishAttachView, createAttachOutputRenderScheduler, decideAttachPresentation, decideLocalSyncAttachReadiness, detectCursorDesync, HYDRATE_OVERFLOW_RESYNC_CAP, isFrameWitnessEnabled, isPtyCursorHidden, nextAttachRender, parserGeometryForHydrate, projectPtyCursor, reconcileResizeAppliedAck, reconcileWitnessGeometryRevision, resizeIntentEvidenceFromRecords, shouldCommitCommittedView, shouldScheduleAttachRenderForMessage } from "../core/pty-attach-render.mjs";
@@ -2882,6 +2883,7 @@ export class PtyAttachComponent implements Component {
 		if (process.env.AGENT_BOARD_ATTACH_NATIVE_PASTE === "0") return;
 		try {
 			const child = spawn("xclip", ["-o", "-selection", resolvePasteSelectionSource(process.env.AGENT_BOARD_ATTACH_PASTE_SOURCE)], { stdio: ["ignore", "pipe", "ignore"] });
+			const decoder = createUtf8StreamDecoder();
 			let out = "";
 			const timer = setTimeout(() => {
 				try {
@@ -2890,12 +2892,13 @@ export class PtyAttachComponent implements Component {
 					/* the child may have already exited before the timeout fired */
 				}
 			}, 800);
-			child.stdout?.on("data", (chunk: Buffer) => {
-				out += chunk.toString("utf8");
+			child.stdout?.on("data", (chunk: Buffer | string) => {
+				out += decoder.write(chunk);
 			});
 			child.on("error", () => clearTimeout(timer));
 			child.on("close", () => {
 				clearTimeout(timer);
+				out += decoder.end();
 				if (!this.closed && out) this.send({ type: "input", data: out });
 			});
 		} catch {

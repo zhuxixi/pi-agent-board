@@ -43,6 +43,7 @@ import { classifyClientHello, helloBookkeeping, CLIENT_ID_FRAME_REPORTER } from 
 import { createFrameStreamParser } from "../src/core/attach-frame-stream.mjs";
 import { createViewProofTracker } from "../src/core/attach-view-proof.mjs";
 import { createFrameWitnessSummaryScheduler } from "../src/core/frame-witness-update.mjs";
+import { attachJsonLineReader, createUtf8StreamDecoder } from "../src/core/json-line-reader.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { markRowFailedDirect } from "./pty-runner-legacy.mjs";
 import { ensureNodePtySpawnHelperExecutable } from "../src/core/pty-support.mjs";
@@ -702,12 +703,8 @@ function legacyMain(config) {
 			createTerminalSubscription({ model: terminalModel, send: (msg) => send(socket, msg), generation: GENERATION, viewProof: createViewProofSource(() => frameReporter) }),
 		);
 		socket.write(JSON.stringify({ type: "hello", status: host, editorEmpty, generation: GENERATION }) + "\n");
-		let buffer = "";
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) handleClientLine(line, socket);
+		attachJsonLineReader(socket, {
+			onLine: (line) => handleClientLine(line, socket),
 		});
 		socket.on("close", () => {
 			clients.delete(socket);
@@ -1387,12 +1384,8 @@ async function ownedMain(config) {
 			);
 			socket.write(JSON.stringify({ type: "hello", status: host, editorEmpty, generation: GENERATION }) + "\n");
 			broadcast({ type: "status", status: host, generation: GENERATION });
-			let buffer = "";
-			socket.on("data", (chunk) => {
-				buffer += chunk.toString("utf8");
-				const lines = buffer.split("\n");
-				buffer = lines.pop() ?? "";
-				for (const line of lines) handleClientLine(line, socket);
+			attachJsonLineReader(socket, {
+				onLine: (line) => handleClientLine(line, socket),
 			});
 			socket.on("close", () => {
 				clients.delete(socket);
@@ -1862,8 +1855,24 @@ function spawnInteractive(command, args, opts) {
 		resize: () => {},
 		kill: (signal) => proc.kill(signal),
 		onData: (fn) => {
-			proc.stdout.on("data", (c) => fn(c.toString()));
-			proc.stderr.on("data", (c) => fn(c.toString()));
+			const stdoutDecoder = createUtf8StreamDecoder();
+			const stderrDecoder = createUtf8StreamDecoder();
+			proc.stdout.on("data", (c) => {
+				const text = stdoutDecoder.write(c);
+				if (text) fn(text);
+			});
+			proc.stdout.on("end", () => {
+				const tail = stdoutDecoder.end();
+				if (tail) fn(tail);
+			});
+			proc.stderr.on("data", (c) => {
+				const text = stderrDecoder.write(c);
+				if (text) fn(text);
+			});
+			proc.stderr.on("end", () => {
+				const tail = stderrDecoder.end();
+				if (tail) fn(tail);
+			});
 		},
 		onExit: (fn) => proc.on("close", (code) => fn(code ?? 0)),
 		onError: (fn) => proc.on("error", fn),

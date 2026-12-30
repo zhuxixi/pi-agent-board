@@ -15,6 +15,7 @@ import { updateCodeRefsFromEvidence } from "../src/core/code-refs-store.mjs";
 import { readState, readStatus, readMeta, writeState, writeStatus } from "../src/core/store.mjs";
 import { sendStateCommand } from "../src/core/coordinator-client.mjs";
 import { commandRejectDiagnostic } from "../src/core/state-commands.mjs";
+import { attachJsonLineReader } from "../src/core/json-line-reader.mjs";
 
 async function main() {
 	const configPath = process.argv[2];
@@ -170,28 +171,22 @@ function runOneShot(command, args, opts = {}) {
 		let out = "";
 		let settled = false;
 		const child = spawn(command, args, { cwd: opts.cwd, env: opts.env ?? process.env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-		let buf = "";
 		const finish = () => {
 			if (settled) return;
 			settled = true;
 			resolve(out);
 		};
-		child.stdout.on("data", (c) => {
-			buf += c.toString();
-			const lines = buf.split("\n");
-			buf = lines.pop() ?? "";
-			for (const line of lines) {
-				try {
-					const e = JSON.parse(line);
-					if (e?.type === "message_end" && e.message?.role === "assistant") {
-						for (const b of e.message.content ?? []) if (b.type === "text") out += b.text;
-					}
-				} catch {
-					/* ignore */
+		const { reader } = attachJsonLineReader(child.stdout, {
+			onMessage: (e) => {
+				if (e?.type === "message_end" && e.message?.role === "assistant") {
+					for (const b of e.message.content ?? []) if (b.type === "text") out += b.text;
 				}
-			}
+			},
 		});
-		child.on("close", finish);
+		child.on("close", () => {
+			reader.flush();
+			finish();
+		});
 		child.on("error", finish);
 		setTimeout(() => {
 			try { child.kill("SIGKILL"); } catch {}
