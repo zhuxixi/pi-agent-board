@@ -50,6 +50,7 @@ import { filterRows, formatRemoteHostLabel, groupRowsByFolder, neighborAfterRemo
 import { loadSessionView } from "../core/session-view.mjs";
 import { GROUP_LABELS } from "../core/types.mjs";
 import { buildEvidencePanel } from "./dashboard-evidence.mjs";
+import { buildHelpDialogLines, computeHelpViewport, HELP_KEY_ROWS, resolveHelpKeyAction } from "./dashboard-help.mjs";
 import type { FullscreenSelectionHost } from "./pty-attach.ts";
 import { type Row } from "../core/store.mjs";
 import type { createService } from "../runtime/service.mjs";
@@ -231,6 +232,7 @@ export class DashboardComponent implements Component {
 	private pending: PendingConfirm | null = null;
 	private deleteArm: { id: string; at: number } | null = null;
 	private helpReturnMode: ReturnableMode = "list";
+	private helpScrollTop = 0;
 	private ptyHelpReturnMode: ReturnableMode = "list";
 	private peekId: string | null = null;
 	private scrollTop = 0;
@@ -402,6 +404,7 @@ export class DashboardComponent implements Component {
 
 	private openHelp(returnMode: ReturnableMode): void {
 		this.helpReturnMode = returnMode;
+		this.helpScrollTop = 0;
 		this.mode = "help";
 	}
 
@@ -576,7 +579,7 @@ export class DashboardComponent implements Component {
 				this.handleConfirmKey(data);
 				break;
 			case "help":
-				this.mode = this.helpReturnMode;
+				this.handleHelpKey(data);
 				break;
 			case "ptyHelp":
 				this.mode = this.ptyHelpReturnMode;
@@ -749,6 +752,24 @@ export class DashboardComponent implements Component {
 		if (data === "v") return this.openSessionView();
 		if (data === "a" || matchesKey(data, Key.enter) || matchesKey(data, Key.right) || data === "l") return this.attachSelected();
 		if (data === "x") return this.confirmClearDiagnostics();
+	}
+
+	private handleHelpKey(data: string): void {
+		const viewport = computeHelpViewport(HELP_KEY_ROWS.length, this.tui.terminal?.rows ?? 24, this.helpScrollTop);
+		const action = resolveHelpKeyAction(data, viewport, matchesKey, {
+			up: Key.up,
+			down: Key.down,
+			pageUp: Key.pageUp,
+			pageDown: Key.pageDown,
+			home: Key.home,
+			end: Key.end,
+		});
+		if (action.type === "scroll") {
+			this.helpScrollTop = action.nextScrollTop;
+			return;
+		}
+		this.helpScrollTop = 0;
+		this.mode = this.helpReturnMode;
 	}
 
 	private handleConfirmKey(data: string): void {
@@ -2679,40 +2700,17 @@ export class DashboardComponent implements Component {
 
 	private renderHelp(width: number): string[] {
 		const t = this.theme;
-		const rows: Array<[string, string]> = [
-			["normal/insert", "Normal: board keys; i enters insert; Esc returns to normal"],
-			["i", "Enter insert/compose mode; then / is literal for slash commands"],
-			["m", "Enter multi-select mode from the board list"],
-			["enter", "Normal/insert with draft: open start-session dialog; empty: attach/resume"],
-			["shift+enter", "Insert a newline while in insert/reply"],
-			["esc", "Insert → normal; Normal with draft clears; empty quits standalone dashboard"],
-			["↑/↓ or j/k", "Normal: navigate sessions and section headings; Insert: move cursor"],
-			["tab", "Fold/unfold the selected section (or session's section); remembered on reopen"],
-			["ctrl/alt+←/→", "Jump by word in insert mode"],
-			["→ / > / l", "Session: attach; section heading: →/l expand / ← collapse"],
-			["d", "Confirm and mark selected inactive session done"],
-			["h", "Hold / unhold the selected inactive session (on-hold state)"],
-			["space", "Session: peek; section: fold/unfold; multi-select: toggle row"],
-			["e", "Open evidence / diagnostics panel for selected session"],
-			["/", "Filter in normal mode (s:, pr:, remote:true, local:true); i then / for commands"],
-			["?", "Open the key help overlay (list and multi-select)"],
-			["!", "Open node-pty diagnostics and fix steps"],
-			["ctrl+n", "Open the new-session launch dialog (prompt pre-filled)"],
-			["ctrl+r/t/s", "Rename · pin · stop selected"],
-			["x", "Delete selected session (y/N confirm)"],
-			["ctrl+x x2", "Delete selected session (quick double-press, no confirm)"],
-			["X", "Delete all inactive sessions in selected state"],
-			["v", "Open read-only transcript view"],
-			["In select", "↑↓/j/k move · space toggle · a all · u clear · d done · ctrl+x delete · m/esc cancel"],
-			["In peek", "→/l attach · v transcript · e evidence · r reply · ↑↓/j/k adjacent"],
-			["In session", "← back · ↑↓/j/k scroll · e evidence · enter attach · r reply"],
-			["In evidence", "← back · ↑↓/j/k scroll · →/l attach · r reply · v transcript · x clear diag"],
-		];
-		const dialog = [t.fg("accent", t.bold("Hotkeys / keybindings")), ""];
-		for (const [k, v] of rows) dialog.push(`  ${t.fg("accent", k.padEnd(14))} ${t.fg("muted", v)}`);
-		dialog.push("");
-		dialog.push(t.fg("dim", `  press any key to return to ${this.helpReturnMode}`));
-		return renderCenteredBox(dialog, width, this.tui.terminal?.rows ?? 24, t);
+		const formattedRows = HELP_KEY_ROWS.map(([k, v]) => `  ${t.fg("accent", k.padEnd(14))} ${t.fg("muted", v)}`);
+		const terminalRows = this.tui.terminal?.rows ?? 24;
+		const { lines: dialog, viewport } = buildHelpDialogLines(formattedRows, {
+			terminalRows,
+			scrollTop: this.helpScrollTop,
+			returnMode: this.helpReturnMode,
+			theme: t,
+		});
+		this.helpScrollTop = viewport.scrollTop;
+		const minInnerWidth = Math.max(20, ...formattedRows.map((line) => visibleWidth(line)));
+		return renderCenteredBox(dialog, width, terminalRows, t, minInnerWidth);
 	}
 
 	private renderPtyHelp(width: number, health: PtyHealth): string[] {
@@ -2820,8 +2818,8 @@ function stripBracketedPaste(data: string): string {
 	return data.replace(/\x1b\[200~|\x1b\[201~/g, "");
 }
 
-function renderCenteredBox(lines: string[], width: number, height: number, theme: ThemeLike): string[] {
-	const innerWidth = Math.max(20, Math.min(width - 6, Math.max(...lines.map((line) => visibleWidth(line)), 20)));
+function renderCenteredBox(lines: string[], width: number, height: number, theme: ThemeLike, minInnerWidth = 20): string[] {
+	const innerWidth = Math.max(20, Math.min(width - 6, Math.max(...lines.map((line) => visibleWidth(line)), minInnerWidth)));
 	const boxWidth = Math.min(width, innerWidth + 4);
 	const left = Math.max(0, Math.floor((width - boxWidth) / 2));
 	const box = [
