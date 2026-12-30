@@ -256,7 +256,7 @@ queued:true
 steer:awaiting-approval
 ```
 
-- `s:<state>` matches a state prefix, including display-label aliases such as `needs-answer`.
+- `s:<state>` matches a state name, current display label, or historical label alias by prefix (for example `s:run`, `s:needs-answer`, `s:in-progress`). Note that `s:need` matches both `needs_input` and `idle` — use `s:needs-answer` or `s:idle` to disambiguate. Unrecognized `s:` tokens fail closed and return no rows.
 - A bare PR number (e.g. `227` or `#227`) matches extracted PR/MR references as you type (`2` → `22` → `227`). Names, latest summaries, and working directories are also searched; the full transcript is not scanned. Matches come from the board's persisted reference evidence, not a live GitHub search.
 - `pr:<number>` remains available for an exact PR/MR-number match (including secondary refs), excluding issue-only refs. `pr:#227` and `pr:!227` also work.
 - `review:ready` finds sessions with review-ready evidence.

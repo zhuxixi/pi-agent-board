@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { GENERIC_STATUS_TEXT } from "../src/core/derive.mjs";
 import { filterRows, formatRemoteHostLabel, groupRows, groupRowsByFolder, isFilterQuery, neighborAfterRemoval, nextVisibleIdAfterRemoval, parseFilter, rowState, rowView, stateColor, stateGlyph } from "../src/core/rows.mjs";
 import { createView, listRows } from "../src/core/store.mjs";
-import { GROUP_LABELS, GROUP_ORDER } from "../src/core/types.mjs";
+import { GROUP_LABELS, GROUP_ORDER, SEMANTIC_STATES } from "../src/core/types.mjs";
 
 /** @returns {import("../src/core/store.mjs").Row} */
 function row(id, semanticState, extra = {}) {
@@ -176,9 +177,46 @@ test("parseFilter prefix matches multiple states", () => {
 	assert.deepEqual(f.states, ["needs_input", "idle"]);
 });
 
-test("parseFilter accepts display-label aliases", () => {
+test("parseFilter accepts display-label and historical aliases (issue #19)", () => {
 	assert.deepEqual(parseFilter("s:run").states, ["working"]);
 	assert.deepEqual(parseFilter("s:needs-instructions").states, ["idle"]);
+	assert.deepEqual(parseFilter("s:in-progress").states, ["idle"]);
+	assert.deepEqual(parseFilter("s:in-progress").unknownStates, []);
+	assert.deepEqual(parseFilter("s:completed").states, ["completed"]);
+	assert.deepEqual(parseFilter("s:done").states, ["completed"]);
+});
+
+test("filterRows fails closed on unrecognized or punctuation-only s: tokens (issue #19)", () => {
+	const rows = [
+		row("a", "working", { name: "auth-fix" }),
+		row("b", "idle", { name: "idle-task" }),
+		row("c", "needs_input", { name: "question-task" }),
+	];
+	assert.deepEqual(parseFilter("s:xyzzy").states, []);
+	assert.deepEqual(parseFilter("s:xyzzy").unknownStates, ["xyzzy"]);
+	assert.deepEqual(filterRows(rows, "s:xyzzy"), []);
+	assert.deepEqual(filterRows(rows, "s:xyzzy auth"), []);
+	assert.deepEqual(filterRows(rows, "s:working s:xyzzy"), []);
+	assert.deepEqual(parseFilter("s:---").states, []);
+	assert.deepEqual(parseFilter("s:---").unknownStates, ["---"]);
+	assert.deepEqual(filterRows(rows, "s:---"), []);
+});
+
+test("filterRows s:need matches both needs_input and idle (accepted #18/#19 contract)", () => {
+	const rows = [row("a", "working"), row("b", "needs_input"), row("c", "idle")];
+	assert.deepEqual(filterRows(rows, "s:need").map((r) => r.meta.id), ["b", "c"]);
+	assert.deepEqual(filterRows(rows, "s:in-progress").map((r) => r.meta.id), ["c"]);
+});
+
+test("every label in GENERIC_STATUS_TEXT is reachable via s: filter (issue #19 drift guardrail)", () => {
+	for (const state of SEMANTIC_STATES) {
+		for (const label of GENERIC_STATUS_TEXT[state] ?? []) {
+			const slug = label.toLowerCase().replace(/\s+/g, "-");
+			const parsed = parseFilter(`s:${slug}`);
+			assert.equal(parsed.unknownStates.length, 0, `label "${label}" (s:${slug}) must not be unknown`);
+			assert.ok(parsed.states.includes(state), `label "${label}" (s:${slug}) must match state "${state}"`);
+		}
+	}
 });
 
 test("filterRows by state", () => {
