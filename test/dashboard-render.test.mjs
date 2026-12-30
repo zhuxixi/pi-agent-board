@@ -14,6 +14,7 @@ test("dashboard repaint preserves Pi TUI differential render state", () => {
 const ROOT_DIR = fileURLToPath(new URL("../", import.meta.url));
 const REFS_RENDER_SCRIPT = join(ROOT_DIR, "test-support", "dashboard-refs-render.ts");
 const SHRINK_RENDER_SCRIPT = join(ROOT_DIR, "test-support", "dashboard-shrink-render.ts");
+const METRICS_RENDER_SCRIPT = join(ROOT_DIR, "test-support", "dashboard-metrics-render.ts");
 
 test("dashboard repaint self-heals on mount and on content shrink (issue #88)", () => {
 	// Same transform-types requirement as the refs harness above.
@@ -53,4 +54,20 @@ test("dashboard row line shows issue/PR badge and peek renders the Refs section"
 	assert.equal(parsed.peekHasPrLine, true, "peek Refs must list the pr ref line");
 	assert.equal(parsed.peekHasMentionLine, true, "peek Refs must list lower-confidence mention refs");
 	assert.equal(parsed.plainPeekHasNoRefs, true, "peek without codeRefs must omit the Refs section");
+});
+
+test("dashboard list stays lazy while peek and evidence render Time metrics (issue #319)", () => {
+	const out = execFileSync(process.execPath, ["--experimental-transform-types", METRICS_RENDER_SCRIPT], {
+		encoding: "utf8",
+		timeout: 30_000,
+	});
+	const parsed = JSON.parse(out);
+	assert.equal(parsed.ok, true);
+	assert.equal(parsed.listMetricsCalls, 0, "list render and refresh must never invoke service.metrics()");
+	assert.equal(parsed.peekHasHeading, true, "peek must render Time metrics heading with approx · open");
+	assert.equal(parsed.peekHasDurations, true, "peek must render Lifetime/Agent/Wait/Hold summary");
+	assert.equal(parsed.peekHasInteractions, true, "peek must render H1/H2/H3 and model turns");
+	assert.equal(parsed.evidenceHasHeading, true, "evidence must render Time metrics heading");
+	assert.equal(parsed.evidenceHasWaitSplit, true, "evidence must split inter-round wait and holding");
+	assert.equal(parsed.emptyPeekHasFallback, true, "missing session file must show graceful fallback in peek");
 });

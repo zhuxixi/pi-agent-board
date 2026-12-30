@@ -33,6 +33,7 @@ import { canFinalizeLegacyHost, canReplaceHost, classifyUnverifiableProcess, des
 import { readProcessIdentityProbe, readProcessStartToken } from "../core/process-identity-probe.mjs";
 import { modelRefAvailable } from "../core/model-ref.mjs";
 import { applyLaunchModelPrefs, inspectSessionLaunchCapabilities } from "../core/session-launch-prefs.mjs";
+import { createTaskTimeMetricsCache } from "../core/session-metrics.mjs";
 import { ensureCoordinator, sendStateCommand, coordinatorDisabled } from "../core/coordinator-client.mjs";
 import { createDesyncEpisodeThrottle, rereadPair, statusRevisionDesynced } from "../core/status-consistency.mjs";
 import { commandRejectDiagnostic } from "../core/state-commands.mjs";
@@ -233,6 +234,8 @@ export function createService(opts) {
 	// Desync episode throttle: a stuck (stateRev:statusRev) pair logs once per
 	// service, not once per reconcile pass — see createDesyncEpisodeThrottle().
 	const desyncThrottle = createDesyncEpisodeThrottle();
+	// Lazy mtime+size structural cache for per-task time metrics (issue #319).
+	const metricsCache = createTaskTimeMetricsCache();
 	// Identity-aware observation/signalling for host recovery (issue #70). Callers must
 	// only signal after observeProcess returned "owned" for that exact identity.
 	// The default assembles the observation snapshot (issue #238 D4) and hands the
@@ -3241,6 +3244,42 @@ export function createService(opts) {
 					screenLog: P.screenLogPath(root, viewId),
 				},
 			};
+		},
+
+		/**
+		 * Lazily derive read-only per-task time metrics for one view (live or archived),
+		 * backed by an mtime+size structural cache (issue #319, Phase 1).
+		 * @param {string} viewId
+		 * @param {{ now?: number }} [metricsOpts]
+		 * @returns {import("../core/session-metrics.mjs").TaskTimeMetricsResult}
+		 */
+		metrics(viewId, metricsOpts = {}) {
+			const row = loadRow(root, viewId);
+			if (!row) return { ok: false, error: "Unknown session" };
+			if (row.meta.remote) {
+				return { ok: true, available: false, reason: "Local session file unavailable (remote)." };
+			}
+			const isRunning = Boolean(
+				row.alive ||
+				row.state?.semanticState === "working",
+			);
+			const currentRun = row.state?.currentRunId ? readStatus(root, viewId, row.state.currentRunId) : null;
+			const archivedAt = typeof (/** @type {any} */ (row.meta)).archivedAt === "number"
+				? /** @type {any} */ (row.meta).archivedAt
+				: null;
+			return metricsCache.get({
+				viewId,
+				sessionFile: row.meta.sessionFile,
+				createdAt: row.meta.createdAt,
+				archived: Boolean(row.meta.archived),
+				archivedAt,
+				updatedAt: row.meta.updatedAt,
+				isRunning,
+				steeringPath: P.steeringPath(root, viewId),
+				followUpQueuePath: P.followUpQueuePath(root, viewId),
+				dispatchRunPresent: currentRun?.kind === "dispatch",
+				now: metricsOpts.now ?? nowImpl(),
+			});
 		},
 
 		diagnostics(viewId, diagOpts = {}) {

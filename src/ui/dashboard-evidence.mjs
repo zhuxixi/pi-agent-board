@@ -1,8 +1,17 @@
 /** Pure evidence panel rendering helpers for dashboard evidence mode. */
 import { relativeTime, truncate } from "../core/heuristics.mjs";
+import { formatEvidenceTimeMetrics } from "../core/session-metrics.mjs";
 
 /**
- * @param {{ row:any, evidence:any, diagnostics:any[], paths?:Record<string,string>, width:number, now?:number }} opts
+ * @param {{
+ *   row:any,
+ *   evidence:any,
+ *   diagnostics:any[],
+ *   paths?:Record<string,string>,
+ *   metrics?:import("../core/session-metrics.mjs").TaskTimeMetricsResult|null,
+ *   width:number,
+ *   now?:number,
+ * }} opts
  * @returns {string[]}
  */
 export function buildEvidencePanel(opts) {
@@ -15,6 +24,24 @@ export function buildEvidencePanel(opts) {
 	lines.push(`Evidence / diagnostics for ${opts.row?.meta?.name ?? "session"}`);
 	lines.push(`State: ${opts.row?.state?.semanticState ?? "unknown"} · Outcome: ${evidence.outcome ?? "unknown"}${evidence.ready ? " · ready" : ""}`);
 	if (evidence.summary) lines.push(...wrap(`Summary: ${evidence.summary}`, width));
+	if (opts.metrics && opts.metrics.ok) {
+		lines.push("");
+		if (opts.metrics.available) {
+			for (const metricLine of formatEvidenceTimeMetrics(opts.metrics.metrics)) {
+				const indent = metricLine.match(/^\s*/)?.[0] ?? "";
+				const body = metricLine.slice(indent.length);
+				const innerWidth = Math.max(10, width - indent.length);
+				for (const wrapped of wrap(body, innerWidth, 4)) {
+					lines.push(`${indent}${wrapped}`);
+				}
+			}
+		} else {
+			lines.push("Time metrics");
+			for (const wrapped of wrap(opts.metrics.reason, Math.max(10, width - 2), 2)) {
+				lines.push(`  ${wrapped}`);
+			}
+		}
+	}
 	lines.push("");
 	lines.push(`Changed files (${evidence.fileChanges?.length ?? 0})`);
 	if (evidence.fileChanges?.length) {
