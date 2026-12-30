@@ -14,7 +14,7 @@ import {
 	projectTaskTimeMetrics,
 } from "../src/core/session-metrics.mjs";
 import { buildApprovePlanPrompt } from "../src/core/steering-prompts.mjs";
-import { createView, readMeta, writeMeta } from "../src/core/store.mjs";
+import { createView, readMeta, readState, writeMeta, writeState } from "../src/core/store.mjs";
 import { createService } from "../src/runtime/service.mjs";
 import * as P from "../src/core/paths.mjs";
 
@@ -436,6 +436,81 @@ test("service.metrics serves both live and archived rows, and handles missing/re
 
 		const unknownRes = service.metrics("does-not-exist");
 		assert.deepEqual(unknownRes, { ok: false, error: "Unknown session" });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("service.metrics threads archivedWhileRunning when archived mid-run with no post-archive entries (CR #1)", () => {
+	const root = mkdtempSync(join(tmpdir(), "agent-board-service-archive-running-"));
+	try {
+		// Case 1: archived while running (archiveView transitions busy row to semanticState="stopped");
+		// runner killed mid-tool-call so no session entries land after archive window end.
+		const stoppedView = createView(root, { id: "v-stopped", name: "archived mid-run", cwd: root });
+		const metaStopped = readMeta(root, stoppedView.id);
+		metaStopped.createdAt = T0;
+		metaStopped.archived = true;
+		writeMeta(root, metaStopped);
+		const stoppedMetaJson = JSON.parse(readFileSync(P.metaPath(root, stoppedView.id), "utf8"));
+		stoppedMetaJson.updatedAt = T0 + 40 * S;
+		writeFileSync(P.metaPath(root, stoppedView.id), JSON.stringify(stoppedMetaJson));
+		const stoppedState = readState(root, stoppedView.id);
+		stoppedState.semanticState = "stopped";
+		stoppedState.processState = "exited";
+		writeState(root, stoppedState);
+		writeFileSync(
+			metaStopped.sessionFile,
+			jsonl([
+				{ type: "message", id: "u1", parentId: null, timestamp: iso(10 * S), message: { role: "user", content: "long tool call" } },
+				{ type: "message", id: "a1", parentId: "u1", timestamp: iso(20 * S), message: { role: "assistant", content: [{ type: "toolCall", name: "bash" }], stopReason: "toolUse" } },
+			]) + "\n",
+		);
+
+		// Case 2: crashed/failed row archived 1h later — must NOT inflate agentMs to archive time.
+		const failedView = createView(root, { id: "v-failed", name: "crashed row", cwd: root });
+		const metaFailed = readMeta(root, failedView.id);
+		metaFailed.createdAt = T0;
+		metaFailed.archived = true;
+		writeMeta(root, metaFailed);
+		const failedMetaJson = JSON.parse(readFileSync(P.metaPath(root, failedView.id), "utf8"));
+		failedMetaJson.updatedAt = T0 + 1 * H;
+		writeFileSync(P.metaPath(root, failedView.id), JSON.stringify(failedMetaJson));
+		const failedState = readState(root, failedView.id);
+		failedState.semanticState = "failed";
+		failedState.processState = "exited";
+		writeState(root, failedState);
+		writeFileSync(
+			metaFailed.sessionFile,
+			jsonl([
+				{ type: "message", id: "u1", parentId: null, timestamp: iso(10 * S), message: { role: "user", content: "crash job" } },
+				{ type: "message", id: "t1", parentId: "u1", timestamp: iso(25 * S), message: { role: "toolResult", toolName: "bash", content: "boom" } },
+			]) + "\n",
+		);
+
+		const service = createService({
+			root,
+			runnerScript: "/no/runner.mjs",
+			piCommand: "pi",
+			piArgsPrefix: [],
+			defaultCwd: root,
+			now: () => T0 + 2 * H,
+			scheduleScreenLogGc: false,
+		});
+
+		const stoppedRes = service.metrics("v-stopped");
+		assert.equal(stoppedRes.ok, true);
+		assert.equal(stoppedRes.available, true);
+		assertPartitionIdentity(stoppedRes.metrics, "service-archive-while-running");
+		assert.equal(stoppedRes.metrics.lifetimeMs, 40 * S);
+		assert.equal(stoppedRes.metrics.agentMs, 30 * S, "in-flight tail [10s, 40s] counted as agentMs, not holdingMs");
+		assert.equal(stoppedRes.metrics.holdingMs, 0);
+
+		const failedRes = service.metrics("v-failed");
+		assert.equal(failedRes.ok, true);
+		assert.equal(failedRes.available, true);
+		assertPartitionIdentity(failedRes.metrics, "service-crashed-archived");
+		assert.equal(failedRes.metrics.agentMs, 15 * S, "failed row stops at lastActivity (25s), not archive time (1h)");
+		assert.equal(failedRes.metrics.holdingMs, 1 * H - 25 * S);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -3250,7 +3250,7 @@ export function createService(opts) {
 		 * Lazily derive read-only per-task time metrics for one view (live or archived),
 		 * backed by an mtime+size structural cache (issue #319, Phase 1).
 		 * @param {string} viewId
-		 * @param {{ now?: number }} [metricsOpts]
+		 * @param {{ now?: number, archivedWhileRunning?: boolean }} [metricsOpts]
 		 * @returns {import("../core/session-metrics.mjs").TaskTimeMetricsResult}
 		 */
 		metrics(viewId, metricsOpts = {}) {
@@ -3264,6 +3264,17 @@ export function createService(opts) {
 				row.state?.semanticState === "working",
 			);
 			const currentRun = row.state?.currentRunId ? readStatus(root, viewId, row.state.currentRunId) : null;
+			const archivedWhileRunning =
+				metricsOpts.archivedWhileRunning !== undefined
+					? Boolean(metricsOpts.archivedWhileRunning)
+					: Boolean(
+						row.meta.archived && (
+							row.alive ||
+							row.state?.semanticState === "working" ||
+							row.state?.semanticState === "stopped" ||
+							Boolean(currentRun?.stoppedByUser)
+						),
+					);
 			const archivedAt = typeof (/** @type {any} */ (row.meta)).archivedAt === "number"
 				? /** @type {any} */ (row.meta).archivedAt
 				: null;
@@ -3275,6 +3286,7 @@ export function createService(opts) {
 				archivedAt,
 				updatedAt: row.meta.updatedAt,
 				isRunning,
+				archivedWhileRunning,
 				steeringPath: P.steeringPath(root, viewId),
 				followUpQueuePath: P.followUpQueuePath(root, viewId),
 				dispatchRunPresent: currentRun?.kind === "dispatch",

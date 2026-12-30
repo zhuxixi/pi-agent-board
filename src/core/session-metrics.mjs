@@ -739,6 +739,7 @@ export function createTaskTimeMetricsCache(deps = {}) {
 	 *   archivedAt?: number|null,
 	 *   updatedAt?: number|null,
 	 *   isRunning?: boolean,
+	 *   archivedWhileRunning?: boolean,
 	 *   steeringPath?: string|null,
 	 *   followUpQueuePath?: string|null,
 	 *   dispatchRunPresent?: boolean,
@@ -808,6 +809,7 @@ export function createTaskTimeMetricsCache(deps = {}) {
 			updatedAt: input.updatedAt,
 			now: input.now,
 			isRunning: input.isRunning,
+			archivedWhileRunning: Boolean(input.archivedWhileRunning),
 		});
 		return { ok: true, available: true, metrics, cached: fromCache };
 	}
