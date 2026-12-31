@@ -5,7 +5,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import type { EventEmitter } from "node:events";
 import type { Component, KeybindingsManager, RgbColor, TUI, TerminalColorScheme, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { CURSOR_MARKER, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Key, getCellDimensions as getHostCellDimensions, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { resolveAttachDeleteKey } from "../core/attach-delete.mjs";
 import { classifyProofInvalidFamily, classifyProofStatus, sanitizeViewProofEnumPair } from "../core/attach-recovery.mjs";
 import { resolveAttachDetachChord } from "../core/attach-detach.mjs";
@@ -20,7 +20,7 @@ import { createJiggleRetryController } from "../core/pty-attach-jiggle-controlle
 import { createTerminalAttachClient } from "../core/terminal-attach-client.mjs";
 import { MAX_VIEW_PROOF_RECORDS } from "../core/terminal-attach-protocol.mjs";
 import { createSafeTrailingClassifier } from "../core/attach-view-proof.mjs";
-import { backgroundRgbFromTerminalColors, buildSettleSchemePatch, colorSchemeForBackgroundRgb, extractOscQuerySequences, resolveProbeApi, toColorSchemeReport } from "../core/terminal-query-sequences.mjs";
+import { backgroundRgbFromTerminalColors, buildSettleCellSizePatch, buildSettleSchemePatch, colorSchemeForBackgroundRgb, extractOscQuerySequences, resolveAttachCellSizeReport, resolveProbeApi, toColorSchemeReport } from "../core/terminal-query-sequences.mjs";
 import { REPLY_GUARD_WINDOW_MS, createReplyGuard, isReplyGuardEnabled } from "../core/terminal-reply-guard.mjs";
 import { createFullscreenSelectionSettler } from "../core/fullscreen-selection.mjs";
 import { clampInt, encodeWheelReport, fullscreenMouseEnableSequence, historyFloorAfterHydrate, hydrateOverflowed, isFullscreenSelectionEnd, resolveAttachMouseAction, resolveAttachWheelRoute, resolveFullscreenLinkClick, resolvePasteSelectionSource, resolveWheelLines, sameMousePoint, scrollableHistoryLines, scrollViewportTop, selectionDragScrollLines, selectionReleaseIsDrag, shouldOwnOuterMouseMode, splitAttachInput, wheelScrollLinesUp } from "../core/pty-scroll.mjs";
@@ -42,13 +42,13 @@ export interface FullscreenSelectionHost {
 	clearTextSelection?: () => void;
 }
 
-/** Diagnostic patch emitted at attach settle (DiagnosticEvent-compatible; built by buildSettleSchemePatch). */
+/** Diagnostic patch emitted at attach settle (DiagnosticEvent-compatible; built by buildSettleSchemePatch / buildSettleCellSizePatch). */
 export interface AttachSettleDiagnosticPatch {
 	source: string;
 	level: "info" | "warn";
 	code: string;
 	message: string;
-	details: { probeApi?: string; outcome: string; report?: string; late?: boolean };
+	details: { probeApi?: string; outcome: string; report?: string; late?: boolean; widthPx?: number; heightPx?: number };
 }
 
 /** Issue #284 §3.4 / #334 / #376: which path settled this attach (recorded as readyReason). */
@@ -150,6 +150,8 @@ export interface PtyAttachOptions {
 	useFrameWitness?: boolean;
 	/** Issue #195: injectable external link opener (default: openExternalTarget). */
 	openExternal?: (target: string) => boolean;
+	/** Issue #392: injectable host cell-size reader (default: pi-tui's getCellDimensions). */
+	getCellDimensions?: () => { widthPx: number; heightPx: number } | null | undefined;
 }
 
 /** Issue #284 attach-lifecycle clock seam: `now` plus a scheduler pair. The
@@ -697,6 +699,8 @@ export class PtyAttachComponent implements Component {
 	private childInputReady = false;
 	private childInputModeCarry = "";
 	private pendingSchemeReport: { scheme: TerminalColorScheme; api?: "colors" | "background" | "none"; late?: boolean } | null = null;
+	// Issue #392: deferred CSI 6 cell-size report awaiting child raw-mode readiness.
+	private pendingCellSizeReport: { report: string; widthPx: number; heightPx: number } | null = null;
 	// Issue #128 D2: unsubscriber for the color-scheme bridge registered at
 	// attach settle; nulled on every terminal path so the TUI never keeps a
 	// listener pointing at a dead attach surface.
@@ -2363,6 +2367,7 @@ export class PtyAttachComponent implements Component {
 		// startup, making the line discipline echo that reply as visible
 		// ^[]11;rgb:... text.
 		this.reportRealTerminalColorScheme();
+		this.reportRealTerminalCellSize();
 	}
 
 	/** Issue #128 D2: the local pi-tui consumes the child's color-scheme
@@ -2389,6 +2394,7 @@ export class PtyAttachComponent implements Component {
 	 * branch calls done() without close(), so it unsubscribes explicitly). */
 	private detachColorSchemeBridge(): void {
 		this.pendingSchemeReport = null;
+		this.pendingCellSizeReport = null;
 		this.childInputReady = false;
 		const unsubscribe = this.colorSchemeBridgeUnsubscribe;
 		this.colorSchemeBridgeUnsubscribe = null;
@@ -2510,6 +2516,58 @@ export class PtyAttachComponent implements Component {
 		if (!pending) return;
 		if (pending.api) this.deliverSettleScheme(pending.scheme, pending.api, pending.late ?? false);
 		else this.send({ type: "input", data: toColorSchemeReport(pending.scheme) });
+	}
+
+	/** Issue #392: synthesize an XTWINOPS CSI 6 cell-size report from the outer
+	 * host pi-tui's already-resolved cell dimensions so the child Pi lays out
+	 * Kitty inline images with the real terminal's pixel aspect ratio. */
+	private reportRealTerminalCellSize(): void {
+		if (this.closed) return;
+		if (process.env.AGENT_BOARD_FORWARD_TERMINAL_QUERIES === "0" || process.env.AGENT_BOARD_FORWARD_IMAGES === "0") {
+			this.opts.onDiagnostic?.(buildSettleCellSizePatch({ outcome: "suppressed" }));
+			return;
+		}
+		let dims: { widthPx: number; heightPx: number } | null | undefined;
+		try {
+			const reader = this.opts.getCellDimensions ?? (typeof getHostCellDimensions === "function" ? getHostCellDimensions : undefined);
+			dims = reader ? reader() : undefined;
+		} catch {
+			this.opts.onDiagnostic?.(buildSettleCellSizePatch({ outcome: "error" }));
+			return;
+		}
+		const resolved = resolveAttachCellSizeReport(dims);
+		if (resolved.outcome !== "ready") {
+			this.opts.onDiagnostic?.(buildSettleCellSizePatch({ outcome: resolved.outcome }));
+			return;
+		}
+		this.deliverCellSizeReport({ report: resolved.report, widthPx: resolved.widthPx, heightPx: resolved.heightPx });
+	}
+
+	private deliverCellSizeReport(entry: { report: string; widthPx: number; heightPx: number }): void {
+		if (this.closed) return;
+		if (!this.connected) {
+			this.opts.onDiagnostic?.(buildSettleCellSizePatch({ outcome: "dropped_disconnected", widthPx: entry.widthPx, heightPx: entry.heightPx }));
+			return;
+		}
+		if (!this.childInputReady) {
+			this.pendingCellSizeReport = entry;
+			return;
+		}
+		this.send({ type: "input", data: entry.report });
+		this.opts.onDiagnostic?.(buildSettleCellSizePatch({
+			outcome: "reported",
+			widthPx: entry.widthPx,
+			heightPx: entry.heightPx,
+			report: `${entry.heightPx};${entry.widthPx}`,
+		}));
+	}
+
+	private flushPendingCellSizeReport(): void {
+		if (this.closed || !this.connected || !this.childInputReady) return;
+		const pending = this.pendingCellSizeReport;
+		this.pendingCellSizeReport = null;
+		if (!pending) return;
+		this.deliverCellSizeReport(pending);
 	}
 
 	private startDesyncProbe(): void {
@@ -3656,6 +3714,7 @@ export class PtyAttachComponent implements Component {
 		if (event === "epochReset") {
 			this.childInputReady = false;
 			this.childInputModeCarry = "";
+			if (this.firstAttachSideEffectsApplied && !this.closed) this.reportRealTerminalCellSize();
 			this.committedView = null;
 			this.invalidateRecoveryView();
 			this.invalidateViewProof("epoch-reset");
@@ -3805,7 +3864,10 @@ export class PtyAttachComponent implements Component {
 					currentIdentity.generation === generation &&
 					this.term === term;
 			if (!identityValid) return;
-			if (opts.forwardProtocols || opts.authoritative) this.flushPendingSchemeReport();
+			if (opts.forwardProtocols || opts.authoritative) {
+				this.flushPendingSchemeReport();
+				this.flushPendingCellSizeReport();
+			}
 			// Issue #205: baseY is only final once this chunk parsed, and the callback
 			// has no buffer binding — re-read it. Rows past the runner-vouched
 			// scrollback are overflow the hydration itself scrolled out.

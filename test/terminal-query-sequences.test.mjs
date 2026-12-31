@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extractOscQuerySequences, toColorSchemeReport, colorSchemeForBackgroundRgb, OSC_QUERY_CARRY_MAX_BYTES, backgroundRgbFromTerminalColors, buildSettleSchemePatch, resolveProbeApi } from "../src/core/terminal-query-sequences.mjs";
-// Test-only import: round-trips our produced report through pi-tui's real
-// parser. Production code must NOT import pi-tui (see module docblock).
+import { DEFAULT_CELL_DIMENSIONS, extractOscQuerySequences, toCellSizeReport, toColorSchemeReport, colorSchemeForBackgroundRgb, OSC_QUERY_CARRY_MAX_BYTES, backgroundRgbFromTerminalColors, buildSettleCellSizePatch, buildSettleSchemePatch, resolveAttachCellSizeReport, resolveProbeApi } from "../src/core/terminal-query-sequences.mjs";
+// Test-only imports: round-trip our produced reports through pi-tui's real
+// parsers. Production code must NOT import pi-tui (see module docblock).
 import { parseOscColorResponse, parseTerminalColorSchemeReport } from "@earendil-works/pi-tui/dist/terminal-colors.js";
+import { StdinBuffer } from "@earendil-works/pi-tui/dist/stdin-buffer.js";
+import { getCellDimensions, setCellDimensions } from "@earendil-works/pi-tui/dist/terminal-image.js";
+import { TuiBase } from "@earendil-works/pi-tui/dist/tui.js";
 import { normalizeDiagnostic } from "../src/core/diagnostics.mjs";
 
 const Q_BEL = "\x1b]11;?\x07";
@@ -224,6 +227,100 @@ test("buildSettleSchemePatch maps levels and survives normalizeDiagnostic", () =
 		assert.equal(normalized.code, "attach_settle_scheme");
 		assert.equal(normalized.source, "attach");
 		assert.equal(normalized.details.outcome, patch.details.outcome);
+		assert.deepEqual(normalized.details, patch.details);
+	}
+});
+
+// Issue #392: attach settle cell-size report encoding, planner, diagnostics,
+// and round-trip against pi-tui's real StdinBuffer + TUI.consumeCellSizeResponse.
+test("issue #392 A1: toCellSizeReport formats height-then-width CSI 6 reports and rejects invalid inputs", () => {
+	assert.equal(toCellSizeReport({ widthPx: 17, heightPx: 47 }), "\x1b[6;47;17t");
+	assert.equal(toCellSizeReport({ widthPx: 9, heightPx: 18 }), "\x1b[6;18;9t");
+	for (const bad of [
+		undefined,
+		null,
+		{},
+		{ widthPx: 0, heightPx: 18 },
+		{ widthPx: 17, heightPx: 0 },
+		{ widthPx: -9, heightPx: 18 },
+		{ widthPx: 17.5, heightPx: 47 },
+		{ widthPx: 17, heightPx: Number.NaN },
+		{ widthPx: Number.POSITIVE_INFINITY, heightPx: 47 },
+		{ widthPx: "17", heightPx: "47" },
+	]) {
+		assert.equal(toCellSizeReport(bad), "", `expected empty report for ${JSON.stringify(bad)}`);
+	}
+});
+
+test("issue #392 A2: synthesized cell-size report round-trips through pi-tui StdinBuffer and TUI.consumeCellSizeResponse", () => {
+	const prior = getCellDimensions();
+	const report = toCellSizeReport({ widthPx: 17, heightPx: 47 });
+	const scheme = toColorSchemeReport("dark");
+	const emitted = [];
+	const stdin = new StdinBuffer();
+	stdin.on("data", (seq) => emitted.push(seq));
+	try {
+		// Feed back-to-back in a single chunk as a PTY read can coalesce them.
+		stdin.process(scheme + report);
+		assert.deepEqual(emitted, [scheme, report]);
+
+		setCellDimensions({ ...DEFAULT_CELL_DIMENSIONS });
+		let invalidated = 0;
+		let rendered = 0;
+		const fakeTui = {
+			invalidate() { invalidated += 1; },
+			requestRender() { rendered += 1; },
+		};
+		const consumed = TuiBase.prototype.consumeCellSizeResponse.call(fakeTui, emitted[1]);
+		assert.equal(consumed, true);
+		assert.deepEqual(getCellDimensions(), { widthPx: 17, heightPx: 47 });
+		assert.equal(invalidated, 1);
+		assert.equal(rendered, 1);
+	} finally {
+		stdin.destroy();
+		setCellDimensions(prior);
+	}
+});
+
+test("issue #392 A3: resolveAttachCellSizeReport classifies ready/default/unavailable/invalid and patch survives normalizeDiagnostic", () => {
+	assert.deepEqual(resolveAttachCellSizeReport({ widthPx: 17, heightPx: 47 }), {
+		outcome: "ready",
+		widthPx: 17,
+		heightPx: 47,
+		report: "\x1b[6;47;17t",
+	});
+	assert.deepEqual(resolveAttachCellSizeReport({ widthPx: 10, heightPx: 20 }), {
+		outcome: "ready",
+		widthPx: 10,
+		heightPx: 20,
+		report: "\x1b[6;20;10t",
+	});
+	assert.deepEqual(resolveAttachCellSizeReport({ ...DEFAULT_CELL_DIMENSIONS }), { outcome: "default_skipped" });
+	assert.deepEqual(resolveAttachCellSizeReport(undefined), { outcome: "unavailable" });
+	assert.deepEqual(resolveAttachCellSizeReport(null), { outcome: "unavailable" });
+	assert.deepEqual(resolveAttachCellSizeReport({ widthPx: 0, heightPx: 47 }), { outcome: "invalid" });
+
+	const patches = [
+		buildSettleCellSizePatch({ outcome: "reported", widthPx: 17, heightPx: 47, report: "47;17" }),
+		buildSettleCellSizePatch({ outcome: "default_skipped" }),
+		buildSettleCellSizePatch({ outcome: "unavailable" }),
+		buildSettleCellSizePatch({ outcome: "suppressed" }),
+		buildSettleCellSizePatch({ outcome: "invalid" }),
+		buildSettleCellSizePatch({ outcome: "error" }),
+		buildSettleCellSizePatch({ outcome: "dropped_disconnected", widthPx: 17, heightPx: 47 }),
+	];
+	assert.equal(patches[0].level, "info");
+	assert.equal(patches[1].level, "info");
+	assert.equal(patches[2].level, "info");
+	assert.equal(patches[3].level, "info");
+	assert.equal(patches[4].level, "warn");
+	assert.equal(patches[5].level, "warn");
+	assert.equal(patches[6].level, "warn");
+
+	for (const patch of patches) {
+		const normalized = normalizeDiagnostic("view-test", patch);
+		assert.equal(normalized.code, "attach_settle_cell_size");
+		assert.equal(normalized.source, "attach");
 		assert.deepEqual(normalized.details, patch.details);
 	}
 });
