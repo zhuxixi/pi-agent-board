@@ -38,10 +38,14 @@ test("attach settle cell-size delivery: readiness gate, default skip, epochReset
 	assert.deepEqual(out.afterEpochResetReady.sent, ["\x1b[6;47;17t", "\x1b[6;47;17t"]);
 	assert.equal(out.afterEpochResetReady.diagnostics.length, 2);
 
-	// 5. Disconnected settle drops with warn diagnostic.
-	assert.deepEqual(out.disconnected.sent, []);
-	assert.equal(out.disconnected.diagnostics[0].level, "warn");
-	assert.equal(out.disconnected.diagnostics[0].details.outcome, "dropped_disconnected");
+	// 5. Disconnected settle logs warn diagnostic, retains report, and delivers once reconnected + ready.
+	assert.deepEqual(out.disconnectedBeforeReconnect.sent, []);
+	assert.equal(out.disconnectedBeforeReconnect.diagnostics[0].level, "warn");
+	assert.equal(out.disconnectedBeforeReconnect.diagnostics[0].details.outcome, "dropped_disconnected");
+	assert.deepEqual(out.disconnectedAfterReconnect.sent, ["\x1b[6;47;17t"]);
+	assert.equal(out.disconnectedAfterReconnect.diagnostics.at(-1).level, "info");
+	assert.equal(out.disconnectedAfterReconnect.diagnostics.at(-1).details.outcome, "reported");
+	assert.deepEqual(out.disconnectedAfterExtraOutput.sent, ["\x1b[6;47;17t"], "reconnected delivery flushes once only");
 
 	// 6. Teardown discards pending report.
 	assert.deepEqual(out.closed.sent, []);

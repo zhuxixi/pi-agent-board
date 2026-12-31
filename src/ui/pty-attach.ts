@@ -2546,6 +2546,10 @@ export class PtyAttachComponent implements Component {
 	private deliverCellSizeReport(entry: { report: string; widthPx: number; heightPx: number }): void {
 		if (this.closed) return;
 		if (!this.connected) {
+			// Retain the report across a pre-connect hard-timeout settle or
+			// transient disconnect; flushPendingCellSizeReport() gates on both
+			// connected and childInputReady and delivers once reconnected.
+			this.pendingCellSizeReport = entry;
 			this.opts.onDiagnostic?.(buildSettleCellSizePatch({ outcome: "dropped_disconnected", widthPx: entry.widthPx, heightPx: entry.heightPx }));
 			return;
 		}

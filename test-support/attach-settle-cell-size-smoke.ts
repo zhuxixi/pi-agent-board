@@ -60,6 +60,7 @@ function makeFixture(opts: {
 			await new Promise((resolve) => setImmediate(resolve));
 		},
 		epochReset: () => internals.handleAttachEvent("epochReset", {}),
+		setConnected: (connected: boolean) => { internals.connected = connected; },
 		close: () => internals.close(),
 		snapshot: (): ScenarioResult => ({
 			sent: [...sent],
@@ -128,12 +129,18 @@ const out: Record<string, unknown> = {};
 	}
 }
 
-// 5. Disconnected settle drops with warn diagnostic and never sends.
+// 5. Disconnected settle records dropped_disconnected, keeps the report queued,
+// and delivers once the control socket reconnects and the child enters raw mode.
 {
 	const f = makeFixture({ getCellDimensions: () => ({ widthPx: 17, heightPx: 47 }), connected: false });
 	try {
 		await f.settle();
-		out.disconnected = f.snapshot();
+		out.disconnectedBeforeReconnect = f.snapshot();
+		f.setConnected(true);
+		await feedAttachOutput(f.attach, "\x1b[?2004h", "snapshot");
+		out.disconnectedAfterReconnect = f.snapshot();
+		await feedAttachOutput(f.attach, "more output", "live");
+		out.disconnectedAfterExtraOutput = f.snapshot();
 	} finally {
 		f.attach.dispose();
 	}
