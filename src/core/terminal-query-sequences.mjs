@@ -237,3 +237,73 @@ export function buildSettleSchemePatch(details) {
 	if (details.late !== undefined) patch.details.late = details.late;
 	return patch;
 }
+
+// --- Attach settle cell-size delivery (issue #392) -------------------------
+
+/** @typedef {{ widthPx: number, heightPx: number }} CellDimensionsLike */
+
+/**
+ * Default cell dimensions hardcoded in pi-tui's terminal-image.js before a real
+ * terminal answers CSI 16 t.
+ * @type {Readonly<CellDimensionsLike>}
+ */
+export const DEFAULT_CELL_DIMENSIONS = Object.freeze({ widthPx: 9, heightPx: 18 });
+
+/**
+ * Issue #392: format terminal cell dimensions as the XTWINOPS CSI 6 report
+ * consumed by pi-tui's TUI.consumeCellSizeResponse (`\x1b[6;<height>;<width>t`).
+ * Returns "" for missing or non-positive/non-integer dimensions so callers skip sending.
+ * @param {CellDimensionsLike | null | undefined} dims
+ * @returns {string}
+ */
+export function toCellSizeReport(dims) {
+	if (!dims || typeof dims !== "object") return "";
+	const { widthPx, heightPx } = dims;
+	if (!Number.isInteger(widthPx) || widthPx <= 0 || !Number.isInteger(heightPx) || heightPx <= 0) return "";
+	return `\x1b[6;${heightPx};${widthPx}t`;
+}
+
+/**
+ * Issue #392: decide whether host pi-tui cell dimensions should be injected into
+ * the attached child PTY. Skips missing, malformed, and unresolved default (9x18)
+ * dimensions so non-image terminals and silent terminals do not trigger spurious
+ * child redraws.
+ * @param {CellDimensionsLike | null | undefined} dims
+ * @returns {{ outcome: "ready", widthPx: number, heightPx: number, report: string } | { outcome: "unavailable" | "invalid" | "default_skipped" }}
+ */
+export function resolveAttachCellSizeReport(dims) {
+	if (dims === null || dims === undefined) return { outcome: "unavailable" };
+	const report = toCellSizeReport(dims);
+	if (!report) return { outcome: "invalid" };
+	if (dims.widthPx === DEFAULT_CELL_DIMENSIONS.widthPx && dims.heightPx === DEFAULT_CELL_DIMENSIONS.heightPx) {
+		return { outcome: "default_skipped" };
+	}
+	return { outcome: "ready", widthPx: dims.widthPx, heightPx: dims.heightPx, report };
+}
+
+const SETTLE_CELL_SIZE_WARN_OUTCOMES = new Set(["invalid", "error", "dropped_disconnected"]);
+
+/**
+ * Issue #392: build the DiagnosticEvent-compatible patch for attach settle
+ * cell-size delivery. Field names stay inside normalizeDiagnostic's whitelist
+ * (level/code/runId/source/message/details).
+ * @param {{ outcome: "reported"|"default_skipped"|"unavailable"|"invalid"|"error"|"dropped_disconnected"|"suppressed", widthPx?: number, heightPx?: number, report?: string }} details
+ * @returns {{ source: string, level: "info"|"warn", code: string, message: string, details: { outcome: string, widthPx?: number, heightPx?: number, report?: string } }}
+ */
+export function buildSettleCellSizePatch(details) {
+	const parts = [details.outcome];
+	if (details.widthPx !== undefined && details.heightPx !== undefined) parts.push(`${details.widthPx}x${details.heightPx}`);
+	if (details.report) parts.push(details.report);
+	/** @type {{ source: string, level: "info"|"warn", code: string, message: string, details: { outcome: string, widthPx?: number, heightPx?: number, report?: string } }} */
+	const patch = {
+		source: "attach",
+		level: SETTLE_CELL_SIZE_WARN_OUTCOMES.has(details.outcome) ? "warn" : "info",
+		code: "attach_settle_cell_size",
+		message: `attach settle cell size: ${parts.join(" ")}`,
+		details: { outcome: details.outcome },
+	};
+	if (details.widthPx !== undefined) patch.details.widthPx = details.widthPx;
+	if (details.heightPx !== undefined) patch.details.heightPx = details.heightPx;
+	if (details.report !== undefined) patch.details.report = details.report;
+	return patch;
+}
