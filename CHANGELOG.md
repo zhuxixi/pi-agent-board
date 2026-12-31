@@ -5,6 +5,21 @@ conventional commits by `scripts/release_helper.mjs`. Entries are
 forward-only: they begin with the first release after this file landed —
 for earlier history, see the git log and the pull-request list.
 
+## [0.17.0] - 2026-12-31
+
+### Features
+
+- **board**: add Phase 1 read-only per-task time metrics in peek and evidence (#390)
+
+### Fixes
+
+- **attach**: open links on click under pi fullscreen TUI (#389)
+- decode JSON-line sockets and chunked text streams with stateful UTF-8 decoder (#387)
+- **dashboard**: make help overlay scrollable on short terminals (#386)
+- **dashboard**: guard demote position anchor with navEpoch against poll race (#385)
+
+[0.17.0]: https://github.com/zhuxixi/pi-agent-board/compare/v0.16.0...v0.17.0
+
 ## [0.16.0] - 2026-12-30
 
 ### Features
