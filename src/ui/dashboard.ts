@@ -48,6 +48,7 @@ import { isForegroundBusy } from "../core/warm-host-sweeper.mjs";
 import { ensureCwdStatsSeeded, rankedCwdCandidates, recordCwdLaunch } from "../core/cwd-stats.mjs";
 import { filterRows, formatRemoteHostLabel, groupRowsByFolder, neighborAfterRemoval, rowState, stateGlyph } from "../core/rows.mjs";
 import { loadSessionView } from "../core/session-view.mjs";
+import { formatPeekTimeMetrics, type TaskTimeMetricsResult } from "../core/session-metrics.mjs";
 import { GROUP_LABELS } from "../core/types.mjs";
 import { buildEvidencePanel } from "./dashboard-evidence.mjs";
 import { buildHelpDialogLines, computeHelpViewport, HELP_KEY_ROWS, resolveHelpKeyAction } from "./dashboard-help.mjs";
@@ -2413,6 +2414,13 @@ export class DashboardComponent implements Component {
 		return clip(painted, width);
 	}
 
+	private resolveRowTimeMetrics(row: Row): TaskTimeMetricsResult | null {
+		if (row.meta.remote) {
+			return { ok: true, available: false, reason: "Local session file unavailable (remote)." };
+		}
+		return this.deps.service.metrics?.(row.meta.id) ?? null;
+	}
+
 	private renderPeek(width: number): string[] {
 		const t = this.theme;
 		const row = this.selectedRow();
@@ -2429,6 +2437,20 @@ export class DashboardComponent implements Component {
 		out.push("");
 		out.push(t.fg("muted", "Summary"));
 		out.push(clip(`  ${normalizeGenericStatusText(st, row.state?.summary)}`, width));
+		const metricsRes = this.resolveRowTimeMetrics(row);
+		if (metricsRes?.ok) {
+			out.push("");
+			if (metricsRes.available) {
+				const formatted = formatPeekTimeMetrics(metricsRes.metrics);
+				out.push(t.fg("muted", formatted.heading));
+				for (const metricLine of formatted.lines) {
+					out.push(clip(`  ${metricLine}`, width));
+				}
+			} else {
+				out.push(t.fg("muted", "Time metrics"));
+				out.push(clip(t.fg("dim", `  ${metricsRes.reason}`), width));
+			}
+		}
 		if (row.state?.autoState) {
 			const auto = row.state.autoState;
 			out.push("");
@@ -2484,11 +2506,13 @@ export class DashboardComponent implements Component {
 		if (!row) return [t.fg("muted", "  (no session)")];
 		const evidenceRes = this.deps.service.evidence?.(row.meta.id);
 		const diagnosticsRes = this.deps.service.diagnostics?.(row.meta.id, { limit: 50 });
+		const metricsRes = this.resolveRowTimeMetrics(row);
 		const panel = buildEvidencePanel({
 			row,
 			evidence: evidenceRes?.ok ? evidenceRes.evidence : null,
 			diagnostics: diagnosticsRes?.ok ? (diagnosticsRes.events ?? []) : [],
 			paths: evidenceRes?.ok ? evidenceRes.paths : {},
+			metrics: metricsRes,
 			width,
 		});
 		const out: string[] = [];
